@@ -1,0 +1,13 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+
+# Packaging and virtual environments
+*.egg-info/
+.venv/
+.venv*/
+venv/
+
+# Test and tooling caches
+.pytest_cache/
+.ruff_cache/
