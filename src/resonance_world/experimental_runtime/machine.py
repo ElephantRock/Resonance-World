@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import inspect
+import json
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -24,26 +25,77 @@ from .state import WorldState
 Reducer = Callable[[WorldState, WorldEvent, Any], WorldState]
 
 
+def _canonical_constant(const: Any) -> dict[str, Any]:
+    """Serialize one bytecode constant into a hash-seed-independent form.
+
+    Python stores constant set-membership targets (for example
+    ``event.kind in {'alpha', 'beta', 'gamma'}``) as ``frozenset`` objects in
+    ``co_consts``. Hashing ``repr(const)`` directly depends on
+    ``PYTHONHASHSEED`` and would break cross-process resume/replay. This
+    helper normalizes primitives, sequences, mappings, unordered sets, and
+    nested code objects into deterministic JSON-compatible structures.
+    """
+
+    nested_code = getattr(const, "co_code", None)
+    if nested_code is not None:
+        return {"kind": "code", "identity": _code_identity(const)}
+    if const is None:
+        return {"kind": "NoneType", "value": None}
+    if const is Ellipsis:
+        return {"kind": "ellipsis"}
+    if isinstance(const, bool):
+        return {"kind": "bool", "value": const}
+    if isinstance(const, int):
+        return {"kind": "int", "value": const}
+    if isinstance(const, float):
+        return {"kind": "float", "hex": const.hex()}
+    if isinstance(const, complex):
+        return {
+            "kind": "complex",
+            "real_hex": const.real.hex(),
+            "imag_hex": const.imag.hex(),
+        }
+    if isinstance(const, str):
+        return {"kind": "str", "value": const}
+    if isinstance(const, (bytes, bytearray)):
+        return {"kind": type(const).__name__, "hex": const.hex()}
+    if isinstance(const, (tuple, list)):
+        return {
+            "kind": type(const).__name__,
+            "items": [_canonical_constant(item) for item in const],
+        }
+    if isinstance(const, (frozenset, set)):
+        canonical_items = [_canonical_constant(item) for item in const]
+        canonical_items.sort(
+            key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"))
+        )
+        return {"kind": type(const).__name__, "items": canonical_items}
+    if isinstance(const, Mapping):
+        canonical_entries = [
+            [_canonical_constant(k), _canonical_constant(v)] for k, v in const.items()
+        ]
+        canonical_entries.sort(
+            key=lambda entry: json.dumps(entry, sort_keys=True, separators=(",", ":"))
+        )
+        return {"kind": type(const).__name__, "entries": canonical_entries}
+    try:
+        digest: str | None = hashlib.sha256(repr(const).encode("utf-8")).hexdigest()
+    except Exception:
+        digest = None
+    return {"kind": type(const).__name__, "repr_sha256": digest}
+
+
 def _code_identity(code: Any) -> dict[str, Any]:
     """Return a canonical identity of one code object, constants included.
 
     ``co_code`` alone is not sufficient: two functions whose bytecode is
     identical can differ in ``co_consts`` (for example ``+ 1`` versus
     ``+ 2``). The identity therefore covers the bytecode, every constant
-    (recursing into nested code objects), and the name tables.
+    (recursing into nested code objects and canonicalizing unordered
+    collections), and the name tables.
     """
 
-    constants: list[dict[str, Any]] = []
-    for const in code.co_consts:
-        nested_code = getattr(const, "co_code", None)
-        if nested_code is not None:
-            constants.append({"kind": "code", "identity": _code_identity(const)})
-            continue
-        try:
-            digest: str | None = hashlib.sha256(repr(const).encode("utf-8")).hexdigest()
-        except Exception:
-            digest = None
-        constants.append({"kind": type(const).__name__, "repr_sha256": digest})
+    constants = [_canonical_constant(const) for const in code.co_consts]
     return {
         "code_sha256": hashlib.sha256(code.co_code).hexdigest(),
         "constants": constants,

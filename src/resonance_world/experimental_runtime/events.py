@@ -178,9 +178,9 @@ class WorldEvent:
         """Return an equivalent event whose payload is read-only.
 
         Payload mappings are wrapped recursively in read-only proxies and
-        lists become tuples, so recorded history cannot be modified
-        through a returned reference. The content digests are carried
-        over unchanged.
+        lists and tuples are frozen recursively into tuples, so recorded
+        history cannot be modified through a returned reference. The
+        content digests are carried over unchanged.
         """
 
         if self.payload is None:
@@ -201,7 +201,7 @@ class WorldEvent:
 def _frozen_value(value: Any) -> Any:
     if isinstance(value, Mapping):
         return MappingProxyType({key: _frozen_value(item) for key, item in value.items()})
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return tuple(_frozen_value(item) for item in value)
     return value
 

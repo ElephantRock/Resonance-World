@@ -820,3 +820,124 @@ def test_recorded_payloads_do_not_alias_caller_state() -> None:
     assert event.payload is not None
     assert event.payload["note"] == "original"
     assert kernel.events()[event.seq].payload["note"] == "original"
+
+
+# ---------------------------------------------------------------------------
+# Review round 4 (Codex PR #311 findings): canonical frozenset constants,
+# observation watermark on resume, tuple payload freezing, genesis checkpoints
+# ---------------------------------------------------------------------------
+
+
+def test_machine_fingerprint_is_stable_across_hash_seeds_for_frozenset_consts() -> None:
+    """P1: frozenset constants in co_consts must not depend on PYTHONHASHSEED."""
+
+    import os
+    import subprocess
+    import sys
+
+    snippet = (
+        "from resonance_world.experimental_runtime.machine import StateMachine\n"
+        "def _membership_reducer(state, event, sealed):\n"
+        "    if event.kind in {'alpha', 'beta', 'gamma', 'delta'}:\n"
+        "        return state\n"
+        "    return state\n"
+        "m = StateMachine(rules_version='test-v1')\n"
+        "m.register('alpha', _membership_reducer)\n"
+        "print(m.fingerprint())\n"
+    )
+    fingerprints = []
+    for seed in ("1", "2", "42", "999"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        proc = subprocess.run(
+            [sys.executable, "-c", snippet],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+        )
+        fingerprints.append(proc.stdout.strip())
+    assert len(set(fingerprints)) == 1
+
+
+def test_pending_decision_request_survives_checkpoint_and_resume(tmp_path) -> None:
+    """P2: resume() must restore _last_observation_seq so pending requests work."""
+
+    db_path = tmp_path / "pending-decision.sqlite"
+    key = b"pending-decision-commitment-key!"
+    store = KernelStore(db_path, commitment_key=key)
+    kernel = start_kernel(store)
+    kernel.advance(ticks=1)
+    request = kernel.request_decision()
+    kernel.checkpoint("pending-decision")
+    store.close()
+
+    reopened = KernelStore(db_path, commitment_key=key)
+    try:
+        resumed = WorldKernel.resume(
+            store=reopened,
+            branch_id="main",
+            machine=build_machine(),
+            checkpoint_name="pending-decision",
+        )
+        # Watermark restored: no duplicate already-observed events in observe().
+        assert resumed.observe().new_events == ()
+        decision_event = resumed.record_decision(
+            request, {"action": "harvest"}, model_id="test-model"
+        )
+        assert decision_event.kind == "agent_decision"
+        assert decision_event.depends_on == (request.observation_seq,)
+
+        # One-answer guarantee still holds after resume (and across log-only resume).
+        with pytest.raises(ValueError, match="already answered"):
+            resumed.record_decision(request, {"action": "harvest"}, model_id="test-model")
+        resumed_log_only = WorldKernel.resume(
+            store=reopened, branch_id="main", machine=build_machine()
+        )
+        with pytest.raises(ValueError, match="already answered"):
+            resumed_log_only.record_decision(
+                request, {"action": "harvest"}, model_id="test-model"
+            )
+    finally:
+        reopened.close()
+
+
+def test_frozen_event_recursively_freezes_nested_mappings_inside_tuples() -> None:
+    """P2: tuple elements in payloads must be recursively frozen like lists."""
+
+    store = KernelStore()
+    kernel = start_kernel(store)
+
+    event = kernel.emit("world_effect", {"tick": 0, "items": ({"x": 1}, [{"y": 2}])})
+    assert event.payload is not None
+    with pytest.raises(TypeError):
+        event.payload["items"][0]["x"] = 999
+    with pytest.raises(TypeError):
+        event.payload["items"][1][0]["y"] = 999
+    assert kernel.events()[event.seq].payload["items"][0]["x"] == 1
+
+
+def test_replay_verifies_genesis_checkpoint_before_and_after_events() -> None:
+    """P2: replay_branch must verify checkpoints taken at event_count == 0."""
+
+    from resonance_world.experimental_runtime.replay import replay_branch
+
+    store = KernelStore()
+    kernel = start_kernel(store)
+    kernel.checkpoint("genesis")
+
+    # Genesis-only branch (0 events)
+    empty_replay = replay_branch(store, "main", build_machine())
+    assert empty_replay.event_count == 0
+    assert empty_replay.all_checkpoints_matched
+    assert [cp.name for cp in empty_replay.checkpoint_verifications] == ["genesis"]
+
+    # After subsequent events are recorded, genesis + later checkpoints both verify.
+    drive(kernel, ticks=3, policy=ScriptedPolicy())
+    kernel.checkpoint("after-three")
+    full_replay = replay_branch(store, "main", build_machine())
+    assert full_replay.all_checkpoints_matched
+    assert [cp.name for cp in full_replay.checkpoint_verifications] == [
+        "genesis",
+        "after-three",
+    ]
+    assert full_replay.checkpoint_verifications[0].event_count == 0

@@ -115,6 +115,16 @@ def replay_branch(store: KernelStore, branch_id: str, machine: StateMachine) -> 
     sealed = store.sealed_payloads(branch_id)
 
     verifications: list[CheckpointVerification] = []
+    genesis_checkpoint = by_watermark.get(state.event_count)
+    if genesis_checkpoint is not None:
+        verifications.append(
+            CheckpointVerification(
+                name=genesis_checkpoint.name,
+                event_count=genesis_checkpoint.event_count,
+                expected_state_sha256=genesis_checkpoint.state_sha256,
+                actual_state_sha256=store.commit_state(state),
+            )
+        )
     decisions = 0
     for event in events:
         # Same frozen representation as live execution: see _replay.

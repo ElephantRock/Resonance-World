@@ -150,6 +150,7 @@ class WorldKernel:
         kernel._events = [event.frozen() for event in store.iter_events(branch_id)]
         kernel._sealed = store.sealed_payloads(branch_id)
         kernel._answered_observations = _answered_observation_seqs(kernel._events)
+        kernel._last_observation_seq = _latest_observation_seq(kernel._events)
         _require_machine_covers(machine, kernel._events)
         return kernel
 
@@ -628,6 +629,16 @@ def _answered_observation_seqs(events: list[WorldEvent]) -> set[int]:
         if event.kind == "agent_decision":
             answered.update(event.depends_on)
     return answered
+
+
+def _latest_observation_seq(events: list[WorldEvent]) -> int:
+    """Rebuild the latest observation sequence watermark from the log."""
+
+    latest = -1
+    for event in events:
+        if event.kind == "observation":
+            latest = event.seq
+    return latest
 
 
 def _require_machine_covers(machine: StateMachine, events: list[WorldEvent]) -> None:
