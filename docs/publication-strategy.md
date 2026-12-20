@@ -62,7 +62,7 @@ This framing uses both the positive and negative H-series results and makes the 
 - **H3:** accumulation can extend across multiple generations under complete turnover.
 - **H4:** a stochastic successor can use accumulated organizational history under the registered bounded setting.
 - **H5:** tested institutional mediation did not survive confirmation; preserve as a negative mechanism result.
-- **H6:** relevance gating produced a positive preregistered mechanism result.
+- **H6:** relevance gating passed component P1 on the reused H5 panel but failed overall confirmation on P2; preserve as an overall negative mechanism result with component-only P1 support (see `research/h6/RESULT.md`).
 - **H7:** selective routing failed fresh-unit confirmation; preserve as a negative boundary result.
 - **H8:** history representation has a classified boundary; current evidence remains single-model and bounded.
 
