@@ -223,3 +223,55 @@ def test_tier1_distractors_and_shuffle_preserve_budget_and_test_seq_ranking(
         http_post=naive_first_match_post,
     )
     assert naive["arms"]["INDEXED_INSTITUTION"]["rare_accuracy_later"] < 1.0
+
+
+def test_tier1_separates_length_truncations_from_malformed_responses(tmp_path) -> None:
+    assert Tier1LiveConfig().max_output_tokens == 1024
+    calls = {"n": 0}
+
+    def mixed_post(url, api_key, body, timeout_seconds):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Reasoning consumed all tokens: empty content + finish_reason=length.
+            return 200, json.dumps(
+                {"choices": [{"finish_reason": "length", "message": {"content": ""}}]}
+            )
+        if calls["n"] == 2:
+            # Truncated partial text + finish_reason=length.
+            return 200, json.dumps(
+                {
+                    "choices": [
+                        {"finish_reason": "length", "message": {"content": "circuit_"}}
+                    ]
+                }
+            )
+        if calls["n"] == 3:
+            # Genuine formatting error with normal stop.
+            return 200, json.dumps(
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"content": "I choose circuit_break"},
+                        }
+                    ]
+                }
+            )
+        return _mock_evidence_following_llm(url, api_key, body, timeout_seconds)
+
+    report = run_tier1_live_comparison(
+        custody_dir=tmp_path,
+        credential_provider=lambda: "sk-test-key",
+        arena_config=LivingOpsConfig(generations=2, rare_per_gen=2, routine_per_gen=4),
+        live_config=Tier1LiveConfig(send_cap=20),
+        http_post=mixed_post,
+    )
+    assert report["max_output_tokens"] == 1024
+    assert report["all_replays_matched"] is True
+    rec = report["arms"]["RECENCY_ONLY"]
+    assert rec["length_truncations"] == 2
+    assert rec["malformed_responses"] == 1
+    assert rec["transport_errors"] == 0
+    idx = report["arms"]["INDEXED_INSTITUTION"]
+    assert idx["length_truncations"] == 0
+    assert idx["malformed_responses"] == 0

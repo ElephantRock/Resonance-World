@@ -78,7 +78,7 @@ class Tier1LiveConfig:
     model: str = DEFAULT_MODEL
     endpoint_url: str = DEFAULT_ENDPOINT_URL
     send_cap: int = DEFAULT_SEND_CAP
-    max_output_tokens: int = 512
+    max_output_tokens: int = 1024
     timeout_seconds: float = 30.0
     max_consecutive_errors: int = 3
     distractors_per_prompt: int = 0
@@ -299,16 +299,24 @@ class MeteredLiveClient:
 
         try:
             body = json.loads(body_text)
-            content = body["choices"][0]["message"]["content"]
-            if not isinstance(content, str) or not content.strip():
-                raise ValueError("empty content")
-        except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError):
+            choice = body["choices"][0]
+            finish_reason = choice.get("finish_reason")
+            content = choice["message"].get("content")
+        except (json.JSONDecodeError, KeyError, IndexError, TypeError, AttributeError):
             self._ledger.record_outcome(label, payload_sha, "malformed-response")
+            return None, "malformed-response"
+
+        if not isinstance(content, str) or not content.strip():
+            self._ledger.record_outcome(label, payload_sha, "malformed-response")
+            if finish_reason == "length":
+                return None, "length-truncated"
             return None, "malformed-response"
 
         action = parse_rare_action(content)
         if action is None:
             self._ledger.record_outcome(label, payload_sha, "malformed-response")
+            if finish_reason == "length":
+                return None, "length-truncated"
             return None, "malformed-action"
 
         self._ledger.record_outcome(label, payload_sha, "succeeded")
@@ -377,6 +385,7 @@ def run_tier1_live_comparison(
         transport_errors = 0
         consecutive_errors = 0
         malformed_responses = 0
+        length_truncations = 0
         rare_later_total = 0
         rare_later_successes = 0
         stale_memory_hits = 0
@@ -441,6 +450,9 @@ def run_tier1_live_comparison(
                 elif status_tag in ("timeout", "unknown-outcome"):
                     transport_errors += 1
                     consecutive_errors += 1
+                elif status_tag == "length-truncated":
+                    length_truncations += 1
+                    consecutive_errors = 0
                 elif status_tag != "succeeded":
                     malformed_responses += 1
                     consecutive_errors = 0
@@ -542,6 +554,7 @@ def run_tier1_live_comparison(
             "live_calls": live_calls,
             "transport_errors": transport_errors,
             "malformed_responses": malformed_responses,
+            "length_truncations": length_truncations,
             "rare_later_total": rare_later_total,
             "rare_later_successes": rare_later_successes,
             "rare_accuracy_later": round(rare_later_acc, 4),
@@ -575,6 +588,7 @@ def run_tier1_live_comparison(
     return {
         "mode": "tier1-lab-mode",
         "model": metered.config.model,
+        "max_output_tokens": metered.config.max_output_tokens,
         "send_cap": metered.config.send_cap,
         "sends_used": metered.sends_used,
         "sends_remaining": metered.sends_remaining,
@@ -596,7 +610,7 @@ def _main() -> int:
     parser.add_argument("--model", type=str, default=DEFAULT_MODEL)
     parser.add_argument("--endpoint-url", type=str, default=DEFAULT_ENDPOINT_URL)
     parser.add_argument("--send-cap", type=int, default=DEFAULT_SEND_CAP)
-    parser.add_argument("--max-output-tokens", type=int, default=512)
+    parser.add_argument("--max-output-tokens", type=int, default=1024)
     parser.add_argument("--max-consecutive-errors", type=int, default=3)
     parser.add_argument("--generations", type=int, default=3)
     parser.add_argument("--shift-generation", type=int, default=None)
