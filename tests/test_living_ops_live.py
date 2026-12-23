@@ -124,3 +124,22 @@ def test_tier1_cli_requires_key_and_refuses_relative_custody(
     with pytest.raises(SystemExit) as exc:
         living_ops_live._main()
     assert exc.value.code == 2
+
+
+def test_tier1_stops_early_on_consecutive_http_errors(tmp_path) -> None:
+    def failing_post(url, api_key, body, timeout_seconds):
+        return 429, '{"error":{"message":"rate limit"}}'
+
+    report = run_tier1_live_comparison(
+        custody_dir=tmp_path,
+        credential_provider=lambda: "sk-test-key",
+        arena_config=LivingOpsConfig(generations=3, rare_per_gen=6, routine_per_gen=14),
+        live_config=Tier1LiveConfig(send_cap=60, max_consecutive_errors=3),
+        http_post=failing_post,
+    )
+    assert report["stopped_early_on_errors"] is True
+    assert report["stopped_early_on_cap"] is False
+    assert report["sends_used"] == 3
+    assert report["sends_remaining"] == 57
+    assert report["http_status_counts"] == {"http-error:429": 3}
+    assert report["all_replays_matched"] is True

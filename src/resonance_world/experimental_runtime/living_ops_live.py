@@ -50,7 +50,7 @@ from .state import public_state_sha256
 from .store import KernelStore
 
 DEFAULT_ENDPOINT_URL = "https://api.z.ai/api/coding/paas/v4/chat/completions"
-DEFAULT_MODEL = "glm-5.3"
+DEFAULT_MODEL = "glm-5.4"
 DEFAULT_SEND_CAP = 60
 DEFAULT_CAMPAIGN_LABEL = "living-ops-v0.2-tier1-lab"
 VALID_RARE_ACTIONS: tuple[str, ...] = (*RARE_MITIGATIONS, DEFAULT_RARE_FALLBACK)
@@ -77,8 +77,9 @@ class Tier1LiveConfig:
     model: str = DEFAULT_MODEL
     endpoint_url: str = DEFAULT_ENDPOINT_URL
     send_cap: int = DEFAULT_SEND_CAP
-    max_output_tokens: int = 64
+    max_output_tokens: int = 512
     timeout_seconds: float = 30.0
+    max_consecutive_errors: int = 3
     campaign_label: str = DEFAULT_CAMPAIGN_LABEL
 
     def campaign_id(self) -> str:
@@ -212,10 +213,10 @@ class MeteredLiveClient:
 
         if status in (401, 403):
             self._ledger.record_outcome(label, payload_sha, "auth-failure")
-            return None, "auth-failure"
+            return None, f"auth-failure:{status}"
         if status != 200:
             self._ledger.record_outcome(label, payload_sha, "http-error")
-            return None, "http-error"
+            return None, f"http-error:{status}"
 
         try:
             body = json.loads(body_text)
@@ -265,8 +266,12 @@ def run_tier1_live_comparison(
     arm_reports: dict[str, dict[str, Any]] = {}
     all_replays_matched = True
     stopped_early = False
+    stopped_on_errors = False
+    http_status_counts: dict[str, int] = {}
 
     for arm in LIVE_ARMS:
+        if stopped_early or stopped_on_errors:
+            break
         machine = build_living_ops_machine()
         store = KernelStore(":memory:")
         branch_id = f"living-ops-tier1-{arm.lower()}"
@@ -291,6 +296,7 @@ def run_tier1_live_comparison(
         current_gen = 1
         live_calls = 0
         transport_errors = 0
+        consecutive_errors = 0
         malformed_responses = 0
         rare_later_total = 0
         rare_later_successes = 0
@@ -336,11 +342,25 @@ def run_tier1_live_comparison(
                     stopped_early = True
                     break
                 live_calls += 1
-                if status_tag in ("timeout", "unknown-outcome", "auth-failure", "http-error"):
+                if status_tag.startswith(("http-error:", "auth-failure:")):
+                    http_status_counts[status_tag] = http_status_counts.get(status_tag, 0) + 1
                     transport_errors += 1
+                    consecutive_errors += 1
+                elif status_tag in ("timeout", "unknown-outcome"):
+                    transport_errors += 1
+                    consecutive_errors += 1
                 elif status_tag != "succeeded":
                     malformed_responses += 1
+                    consecutive_errors = 0
+                else:
+                    consecutive_errors = 0
                 action = parsed_action if parsed_action is not None else DEFAULT_RARE_FALLBACK
+                if (
+                    metered.config.max_consecutive_errors > 0
+                    and consecutive_errors >= metered.config.max_consecutive_errors
+                ):
+                    stopped_on_errors = True
+                    break
 
             kernel.emit(
                 "release_decision",
@@ -421,8 +441,8 @@ def run_tier1_live_comparison(
             "replay_matched": replay_ok,
         }
 
-    rec_acc = arm_reports["RECENCY_ONLY"]["rare_accuracy_later"]
-    idx_acc = arm_reports["INDEXED_INSTITUTION"]["rare_accuracy_later"]
+    rec_acc = arm_reports.get("RECENCY_ONLY", {}).get("rare_accuracy_later", 0.0)
+    idx_acc = arm_reports.get("INDEXED_INSTITUTION", {}).get("rare_accuracy_later", 0.0)
     return {
         "mode": "tier1-lab-mode",
         "model": metered.config.model,
@@ -430,6 +450,8 @@ def run_tier1_live_comparison(
         "sends_used": metered.sends_used,
         "sends_remaining": metered.sends_remaining,
         "stopped_early_on_cap": stopped_early,
+        "stopped_early_on_errors": stopped_on_errors,
+        "http_status_counts": http_status_counts,
         "all_replays_matched": all_replays_matched,
         "arms": arm_reports,
         "indexed_minus_recency_later": round(idx_acc - rec_acc, 4),
@@ -439,7 +461,11 @@ def run_tier1_live_comparison(
 def _main() -> int:
     parser = argparse.ArgumentParser(description="Living Ops v0.2 Tier 1 live probe")
     parser.add_argument("--custody-dir", type=Path, required=True)
+    parser.add_argument("--model", type=str, default=DEFAULT_MODEL)
+    parser.add_argument("--endpoint-url", type=str, default=DEFAULT_ENDPOINT_URL)
     parser.add_argument("--send-cap", type=int, default=DEFAULT_SEND_CAP)
+    parser.add_argument("--max-output-tokens", type=int, default=512)
+    parser.add_argument("--max-consecutive-errors", type=int, default=3)
     parser.add_argument("--generations", type=int, default=3)
     args = parser.parse_args()
     if not os.environ.get("ZAI_API_KEY"):
@@ -452,7 +478,13 @@ def _main() -> int:
             rare_per_gen=6,
             routine_per_gen=14,
         ),
-        live_config=Tier1LiveConfig(send_cap=args.send_cap),
+        live_config=Tier1LiveConfig(
+            model=args.model,
+            endpoint_url=args.endpoint_url,
+            send_cap=args.send_cap,
+            max_output_tokens=args.max_output_tokens,
+            max_consecutive_errors=args.max_consecutive_errors,
+        ),
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0
