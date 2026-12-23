@@ -14,9 +14,12 @@ from resonance_world.experimental_runtime.living_ops import (
     LivingOpsConfig,
 )
 from resonance_world.experimental_runtime.living_ops_live import (
+    DEFAULT_SEED,
     MeteredLiveClient,
     Tier1LiveConfig,
+    aggregate_multi_seed_reports,
     parse_rare_action,
+    run_multi_seed_tier1_comparison,
     run_tier1_live_comparison,
 )
 from resonance_world.experimental_runtime.send_ledger import PhysicalSendCapExceeded
@@ -275,3 +278,69 @@ def test_tier1_separates_length_truncations_from_malformed_responses(tmp_path) -
     idx = report["arms"]["INDEXED_INSTITUTION"]
     assert idx["length_truncations"] == 0
     assert idx["malformed_responses"] == 0
+
+
+def test_tier1_seed_campaign_id_isolation_and_multi_seed_gate(tmp_path) -> None:
+    default_cfg = Tier1LiveConfig(
+        model="glm-5.3-Flash", distractors_per_prompt=2, shuffle_prompt_evidence=True
+    )
+    same_seed_cfg = Tier1LiveConfig(
+        model="glm-5.3-Flash",
+        distractors_per_prompt=2,
+        shuffle_prompt_evidence=True,
+        seed=DEFAULT_SEED,
+    )
+    other_seed_cfg = Tier1LiveConfig(
+        model="glm-5.3-Flash",
+        distractors_per_prompt=2,
+        shuffle_prompt_evidence=True,
+        seed=DEFAULT_SEED + 1,
+    )
+    assert default_cfg.campaign_id() == same_seed_cfg.campaign_id()
+    assert default_cfg.campaign_id() != other_seed_cfg.campaign_id()
+
+    multi = run_multi_seed_tier1_comparison(
+        seeds=[20261223, 20261224, 20261225],
+        custody_dir=tmp_path,
+        credential_provider=lambda: "sk-test-key",
+        arena_config=LivingOpsConfig(
+            generations=4, rare_per_gen=6, routine_per_gen=14, shift_generation=3
+        ),
+        live_config=Tier1LiveConfig(
+            send_cap=60, distractors_per_prompt=2, shuffle_prompt_evidence=True
+        ),
+        http_post=_mock_evidence_following_llm,
+    )
+    assert multi["mode"] == "tier1-lab-mode-multi-seed"
+    summary = multi["summary"]
+    assert summary["seed_count"] == 3
+    assert summary["seeds"] == [20261223, 20261224, 20261225]
+    assert summary["total_sends_used"] == 144
+    assert summary["operational_error_rate"] == 0.0
+    assert summary["all_replays_matched"] is True
+    assert summary["m1_gate"]["passed"] is True
+    assert len(list(tmp_path.glob("send-ledger-*.jsonl"))) == 3
+
+    failing = aggregate_multi_seed_reports(
+        [
+            {
+                "seed": 1,
+                "sends_used": 10,
+                "all_replays_matched": True,
+                "indexed_minus_recency_later": 0.25,
+                "arms": {
+                    "INDEXED_INSTITUTION": {
+                        "live_calls": 10,
+                        "transport_errors": 0,
+                        "length_truncations": 1,
+                        "malformed_responses": 0,
+                        "rare_accuracy_later": 0.25,
+                    }
+                },
+            }
+        ]
+    )
+    assert failing["operational_error_rate"] == 0.1
+    assert failing["m1_gate"]["delta_ge_threshold_all_seeds"] is False
+    assert failing["m1_gate"]["error_rate_le_threshold"] is False
+    assert failing["m1_gate"]["passed"] is False

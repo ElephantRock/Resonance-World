@@ -53,6 +53,7 @@ from .store import KernelStore
 DEFAULT_ENDPOINT_URL = "https://api.z.ai/api/coding/paas/v4/chat/completions"
 DEFAULT_MODEL = "glm-5.3-Flash"
 DEFAULT_SEND_CAP = 60
+DEFAULT_SEED = 20261223
 DEFAULT_CAMPAIGN_LABEL = "living-ops-v0.2-tier1-lab"
 VALID_RARE_ACTIONS: tuple[str, ...] = (*RARE_MITIGATIONS, DEFAULT_RARE_FALLBACK)
 LIVE_ARMS: tuple[str, ...] = ("RECENCY_ONLY", "INDEXED_INSTITUTION")
@@ -83,6 +84,7 @@ class Tier1LiveConfig:
     max_consecutive_errors: int = 3
     distractors_per_prompt: int = 0
     shuffle_prompt_evidence: bool = False
+    seed: int = DEFAULT_SEED
     campaign_label: str = DEFAULT_CAMPAIGN_LABEL
 
     def campaign_id(self) -> str:
@@ -92,6 +94,8 @@ class Tier1LiveConfig:
                 f"{base}:d{self.distractors_per_prompt}"
                 f":shuf{int(self.shuffle_prompt_evidence)}"
             )
+        if self.seed != DEFAULT_SEED:
+            base = f"{base}:seed{self.seed}"
         return hashlib.sha256(base.encode()).hexdigest()
 
 
@@ -588,6 +592,7 @@ def run_tier1_live_comparison(
     return {
         "mode": "tier1-lab-mode",
         "model": metered.config.model,
+        "seed": cfg.seed,
         "max_output_tokens": metered.config.max_output_tokens,
         "send_cap": metered.config.send_cap,
         "sends_used": metered.sends_used,
@@ -604,6 +609,138 @@ def run_tier1_live_comparison(
     }
 
 
+def aggregate_multi_seed_reports(
+    reports: list[dict[str, Any]],
+    *,
+    min_delta_gate: float = 0.35,
+    max_error_rate_gate: float = 0.05,
+) -> dict[str, Any]:
+    """Summarize multiple Tier 1 single-seed reports against the M1 exit gate."""
+
+    if not reports:
+        raise ValueError("reports must be non-empty")
+
+    deltas = [float(r["indexed_minus_recency_later"]) for r in reports]
+    seeds = [int(r.get("seed", DEFAULT_SEED)) for r in reports]
+    total_sends_used = sum(int(r.get("sends_used", 0)) for r in reports)
+    total_live_calls = 0
+    total_transport = 0
+    total_length = 0
+    total_malformed = 0
+    total_stale_hits = 0
+    arm_acc: dict[str, list[float]] = {}
+
+    for report in reports:
+        for arm_name, arm_data in report.get("arms", {}).items():
+            total_live_calls += int(arm_data.get("live_calls", 0))
+            total_transport += int(arm_data.get("transport_errors", 0))
+            total_length += int(arm_data.get("length_truncations", 0))
+            total_malformed += int(arm_data.get("malformed_responses", 0))
+            total_stale_hits += int(arm_data.get("stale_memory_hits", 0))
+            arm_acc.setdefault(arm_name, []).append(
+                float(arm_data.get("rare_accuracy_later", 0.0))
+            )
+
+    total_errors = total_transport + total_length + total_malformed
+    error_rate = total_errors / total_live_calls if total_live_calls else 0.0
+    all_replays = all(bool(r.get("all_replays_matched", False)) for r in reports)
+    any_stopped_early = any(
+        bool(r.get("stopped_early_on_cap", False))
+        or bool(r.get("stopped_early_on_errors", False))
+        for r in reports
+    )
+    delta_ok = all(d >= min_delta_gate for d in deltas)
+    error_ok = error_rate <= max_error_rate_gate
+    gate_passed = delta_ok and error_ok and all_replays and not any_stopped_early
+
+    return {
+        "seeds": seeds,
+        "seed_count": len(reports),
+        "mean_delta": round(sum(deltas) / len(deltas), 4),
+        "min_delta": round(min(deltas), 4),
+        "max_delta": round(max(deltas), 4),
+        "mean_rare_accuracy_later_by_arm": {
+            arm: round(sum(vals) / len(vals), 4) for arm, vals in sorted(arm_acc.items())
+        },
+        "total_sends_used": total_sends_used,
+        "total_live_calls": total_live_calls,
+        "total_transport_errors": total_transport,
+        "total_length_truncations": total_length,
+        "total_malformed_responses": total_malformed,
+        "total_stale_memory_hits": total_stale_hits,
+        "operational_error_rate": round(error_rate, 4),
+        "all_replays_matched": all_replays,
+        "any_stopped_early": any_stopped_early,
+        "m1_gate": {
+            "min_delta_threshold": min_delta_gate,
+            "max_error_rate_threshold": max_error_rate_gate,
+            "delta_ge_threshold_all_seeds": delta_ok,
+            "error_rate_le_threshold": error_ok,
+            "all_replays_matched": all_replays,
+            "no_early_stops": not any_stopped_early,
+            "passed": gate_passed,
+        },
+    }
+
+
+def run_multi_seed_tier1_comparison(
+    *,
+    seeds: list[int],
+    custody_dir: str | Path,
+    credential_provider: Callable[[], str],
+    arena_config: LivingOpsConfig | None = None,
+    live_config: Tier1LiveConfig | None = None,
+    http_post: HttpPost | None = None,
+) -> dict[str, Any]:
+    """Run multiple isolated seeds and return aggregated M1 gate metrics."""
+
+    if not seeds:
+        raise ValueError("seeds must be non-empty")
+    base_arena = arena_config or LivingOpsConfig(
+        generations=4, rare_per_gen=6, routine_per_gen=14, shift_generation=3
+    )
+    base_live = live_config or Tier1LiveConfig()
+    reports: list[dict[str, Any]] = []
+    for seed in seeds:
+        per_seed_arena = LivingOpsConfig(
+            seed=seed,
+            generations=base_arena.generations,
+            routine_per_gen=base_arena.routine_per_gen,
+            rare_per_gen=base_arena.rare_per_gen,
+            retrieval_budget=base_arena.retrieval_budget,
+            num_rare_patterns=base_arena.num_rare_patterns,
+            shift_generation=base_arena.shift_generation,
+            discovery_cost=base_arena.discovery_cost,
+        )
+        per_seed_live = Tier1LiveConfig(
+            model=base_live.model,
+            endpoint_url=base_live.endpoint_url,
+            send_cap=base_live.send_cap,
+            max_output_tokens=base_live.max_output_tokens,
+            timeout_seconds=base_live.timeout_seconds,
+            max_consecutive_errors=base_live.max_consecutive_errors,
+            distractors_per_prompt=base_live.distractors_per_prompt,
+            shuffle_prompt_evidence=base_live.shuffle_prompt_evidence,
+            seed=seed,
+            campaign_label=base_live.campaign_label,
+        )
+        reports.append(
+            run_tier1_live_comparison(
+                custody_dir=custody_dir,
+                credential_provider=credential_provider,
+                arena_config=per_seed_arena,
+                live_config=per_seed_live,
+                http_post=http_post,
+            )
+        )
+    return {
+        "mode": "tier1-lab-mode-multi-seed",
+        "model": base_live.model,
+        "summary": aggregate_multi_seed_reports(reports),
+        "runs": reports,
+    }
+
+
 def _main() -> int:
     parser = argparse.ArgumentParser(description="Living Ops v0.2 Tier 1 live probe")
     parser.add_argument("--custody-dir", type=Path, required=True)
@@ -616,28 +753,49 @@ def _main() -> int:
     parser.add_argument("--shift-generation", type=int, default=None)
     parser.add_argument("--distractors-per-prompt", type=int, default=0)
     parser.add_argument("--shuffle-prompt-evidence", action="store_true")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument(
+        "--seeds",
+        type=str,
+        default=None,
+        help="Comma-separated list of seeds for an aggregated multi-seed M1 run.",
+    )
     args = parser.parse_args()
     if not os.environ.get("ZAI_API_KEY"):
         parser.error("ZAI_API_KEY must be provided through the environment")
-    report = run_tier1_live_comparison(
-        custody_dir=args.custody_dir,
-        credential_provider=lambda: os.environ["ZAI_API_KEY"],
-        arena_config=LivingOpsConfig(
-            generations=args.generations,
-            rare_per_gen=6,
-            routine_per_gen=14,
-            shift_generation=args.shift_generation,
-        ),
-        live_config=Tier1LiveConfig(
-            model=args.model,
-            endpoint_url=args.endpoint_url,
-            send_cap=args.send_cap,
-            max_output_tokens=args.max_output_tokens,
-            max_consecutive_errors=args.max_consecutive_errors,
-            distractors_per_prompt=args.distractors_per_prompt,
-            shuffle_prompt_evidence=args.shuffle_prompt_evidence,
-        ),
+    arena_cfg = LivingOpsConfig(
+        seed=args.seed,
+        generations=args.generations,
+        rare_per_gen=6,
+        routine_per_gen=14,
+        shift_generation=args.shift_generation,
     )
+    live_cfg = Tier1LiveConfig(
+        model=args.model,
+        endpoint_url=args.endpoint_url,
+        send_cap=args.send_cap,
+        max_output_tokens=args.max_output_tokens,
+        max_consecutive_errors=args.max_consecutive_errors,
+        distractors_per_prompt=args.distractors_per_prompt,
+        shuffle_prompt_evidence=args.shuffle_prompt_evidence,
+        seed=args.seed,
+    )
+    if args.seeds:
+        seed_list = [int(item.strip()) for item in args.seeds.split(",") if item.strip()]
+        report = run_multi_seed_tier1_comparison(
+            seeds=seed_list,
+            custody_dir=args.custody_dir,
+            credential_provider=lambda: os.environ["ZAI_API_KEY"],
+            arena_config=arena_cfg,
+            live_config=live_cfg,
+        )
+    else:
+        report = run_tier1_live_comparison(
+            custody_dir=args.custody_dir,
+            credential_provider=lambda: os.environ["ZAI_API_KEY"],
+            arena_config=arena_cfg,
+            live_config=live_cfg,
+        )
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0
 
