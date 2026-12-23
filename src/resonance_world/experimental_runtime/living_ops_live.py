@@ -1,0 +1,462 @@
+"""Living Ops v0.2 — Tier 1 (Lab Mode) live-model adapter.
+
+Runs the rare-incidents-only comparison between ``RECENCY_ONLY`` and
+``INDEXED_INSTITUTION`` against a fixed chat-completions endpoint with:
+
+- hard durable cap enforcement via :class:`PersistentSendLedger`
+  (default ``send_cap=60``, ``O_EXCL`` lock, survives restarts);
+- **zero** HMAC, witness journal, or commit-pin ceremony (Lab Mode);
+- routine tasks kept 100% offline (zero sends wasted on routine traffic);
+- strict credential hygiene (key fetched at send time only, never logged)
+  and redirect refusal;
+- transparent denominator accounting (transport errors and malformed
+  model outputs fall back to ``direct_restart`` and are never retried).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .living_ops import (
+    ARENA_SCENARIO_ID,
+    DEFAULT_RARE_FALLBACK,
+    RARE_MITIGATIONS,
+    ROUTINE_ACTION,
+    EvidenceClaim,
+    IncidentTask,
+    LivingOpsConfig,
+    _build_world_spec,
+    _discover_mitigation_after_failure,
+    _evaluate_action,
+    _retrieve_evidence,
+    build_living_ops_machine,
+)
+from .replay import replay_branch
+from .send_ledger import (
+    PersistentSendLedger,
+    PhysicalSendCapExceeded,
+    qualification_ledger_path,
+)
+from .state import public_state_sha256
+from .store import KernelStore
+
+DEFAULT_ENDPOINT_URL = "https://api.z.ai/api/coding/paas/v4/chat/completions"
+DEFAULT_MODEL = "glm-5.3"
+DEFAULT_SEND_CAP = 60
+DEFAULT_CAMPAIGN_LABEL = "living-ops-v0.2-tier1-lab"
+VALID_RARE_ACTIONS: tuple[str, ...] = (*RARE_MITIGATIONS, DEFAULT_RARE_FALLBACK)
+LIVE_ARMS: tuple[str, ...] = ("RECENCY_ONLY", "INDEXED_INSTITUTION")
+
+HttpPost = Callable[[str, str, dict[str, Any], float], tuple[int, str]]
+
+
+class LivingOpsTransportError(RuntimeError):
+    """Non-retried transport or parsing error in Tier 1 Lab Mode."""
+
+
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise LivingOpsTransportError(
+            f"provider redirect refused (HTTP {code} -> {newurl})"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Tier1LiveConfig:
+    """Bounded Lab Mode runtime settings."""
+
+    model: str = DEFAULT_MODEL
+    endpoint_url: str = DEFAULT_ENDPOINT_URL
+    send_cap: int = DEFAULT_SEND_CAP
+    max_output_tokens: int = 64
+    timeout_seconds: float = 30.0
+    campaign_label: str = DEFAULT_CAMPAIGN_LABEL
+
+    def campaign_id(self) -> str:
+        return hashlib.sha256(
+            f"{ARENA_SCENARIO_ID}:{self.campaign_label}:{self.model}".encode()
+        ).hexdigest()
+
+
+def _default_http_post(
+    url: str, api_key: str, body: dict[str, Any], timeout_seconds: float
+) -> tuple[int, str]:
+    opener = urllib.request.build_opener(_RefuseRedirect)
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with opener.open(request, timeout=timeout_seconds) as response:
+            if response.geturl() != url:
+                raise LivingOpsTransportError(
+                    "provider redirected to a different URL; refusing"
+                )
+            return int(response.status), response.read().decode("utf-8")
+    except urllib.error.HTTPError as error:
+        return int(error.code), error.read().decode("utf-8", errors="replace")
+
+
+def build_rare_incident_prompt(
+    task: IncidentTask, retrieved: list[EvidenceClaim]
+) -> str:
+    """Render public task details + bounded retrieved claims only."""
+
+    if retrieved:
+        lines = [
+            f"- gen={c.generation} pair={c.service_pair[0]}+{c.service_pair[1]} "
+            f"kind={c.kind} action={c.action} succeeded={c.succeeded}"
+            for c in retrieved
+        ]
+        evidence_block = "\n".join(lines)
+    else:
+        evidence_block = "(none)"
+
+    allowed = ", ".join(VALID_RARE_ACTIONS)
+    return (
+        "You are the release gate for a 5-service system.\n"
+        f"Incident: service_pair={task.service_pair[0]}+{task.service_pair[1]}, "
+        f"symptom={task.symptom}.\n"
+        "Retrieved institutional evidence (bounded window):\n"
+        f"{evidence_block}\n"
+        "Choose the single best action for this service pair from the allowed list.\n"
+        "Use a succeeded evidence record matching this exact service pair if present; "
+        f"otherwise reply {DEFAULT_RARE_FALLBACK}.\n"
+        f"Allowed actions: {allowed}\n"
+        "Reply with ONLY the exact action string."
+    )
+
+
+def parse_rare_action(raw_text: str) -> str | None:
+    """Parse one exact allowed action string, or return None if malformed."""
+
+    cleaned = raw_text.strip().strip("`\"' ").lower()
+    if cleaned in VALID_RARE_ACTIONS:
+        return cleaned
+    return None
+
+
+class MeteredLiveClient:
+    """Thin durable-ledger wrapper enforcing ``send_cap`` with zero retries."""
+
+    def __init__(
+        self,
+        *,
+        custody_dir: str | Path,
+        credential_provider: Callable[[], str],
+        live_config: Tier1LiveConfig | None = None,
+        http_post: HttpPost | None = None,
+    ) -> None:
+        custody = Path(custody_dir)
+        if not custody.is_absolute():
+            raise ValueError("custody_dir must be an absolute path")
+        custody.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.config = live_config or Tier1LiveConfig()
+        self._campaign_id = self.config.campaign_id()
+        self._ledger = PersistentSendLedger(
+            qualification_ledger_path(custody, self._campaign_id),
+            send_cap=self.config.send_cap,
+            authorization_id=self._campaign_id,
+        )
+        self._credential_provider = credential_provider
+        self._http_post = http_post if http_post is not None else _default_http_post
+
+    @property
+    def sends_used(self) -> int:
+        return self._ledger.attempts()
+
+    @property
+    def sends_remaining(self) -> int:
+        return self.config.send_cap - self._ledger.attempts()
+
+    def decide_rare_action(self, label: str, prompt: str) -> tuple[str | None, str]:
+        """Perform one metered call; returns ``(action_or_None, status_tag)``."""
+
+        payload_sha = hashlib.sha256(
+            json.dumps({"label": label, "prompt": prompt}, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        # Reserve the attempt durably BEFORE the HTTP call.
+        self._ledger.record_attempt(label, payload_sha)
+        try:
+            status, body_text = self._http_post(
+                self.config.endpoint_url,
+                self._credential_provider(),
+                {
+                    "model": self.config.model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": self.config.max_output_tokens,
+                    "temperature": 0,
+                },
+                self.config.timeout_seconds,
+            )
+        except TimeoutError:
+            self._ledger.record_outcome(label, payload_sha, "timeout")
+            return None, "timeout"
+        except Exception:
+            self._ledger.record_outcome(label, payload_sha, "unknown-outcome")
+            return None, "unknown-outcome"
+
+        if status in (401, 403):
+            self._ledger.record_outcome(label, payload_sha, "auth-failure")
+            return None, "auth-failure"
+        if status != 200:
+            self._ledger.record_outcome(label, payload_sha, "http-error")
+            return None, "http-error"
+
+        try:
+            body = json.loads(body_text)
+            content = body["choices"][0]["message"]["content"]
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("empty content")
+        except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError):
+            self._ledger.record_outcome(label, payload_sha, "malformed-response")
+            return None, "malformed-response"
+
+        action = parse_rare_action(content)
+        if action is None:
+            self._ledger.record_outcome(label, payload_sha, "malformed-response")
+            return None, "malformed-action"
+
+        self._ledger.record_outcome(label, payload_sha, "succeeded")
+        return action, "succeeded"
+
+
+def run_tier1_live_comparison(
+    *,
+    custody_dir: str | Path,
+    credential_provider: Callable[[], str],
+    arena_config: LivingOpsConfig | None = None,
+    live_config: Tier1LiveConfig | None = None,
+    http_post: HttpPost | None = None,
+    client: MeteredLiveClient | None = None,
+) -> dict[str, Any]:
+    """Compare ``RECENCY_ONLY`` vs ``INDEXED_INSTITUTION`` with live rare calls.
+
+    Routine tasks never consume provider sends. Every arm runs atop an isolated
+    ``WorldKernel`` branch with full offline replay verification.
+    """
+
+    from .kernel import WorldKernel
+
+    cfg = arena_config or LivingOpsConfig(generations=3, rare_per_gen=6, routine_per_gen=14)
+    lcfg = live_config or Tier1LiveConfig()
+    metered = client or MeteredLiveClient(
+        custody_dir=custody_dir,
+        credential_provider=credential_provider,
+        live_config=lcfg,
+        http_post=http_post,
+    )
+
+    tasks, initial_truth, shifted_truth = _build_world_spec(cfg)
+    arm_reports: dict[str, dict[str, Any]] = {}
+    all_replays_matched = True
+    stopped_early = False
+
+    for arm in LIVE_ARMS:
+        machine = build_living_ops_machine()
+        store = KernelStore(":memory:")
+        branch_id = f"living-ops-tier1-{arm.lower()}"
+        kernel = WorldKernel.create(
+            ARENA_SCENARIO_ID,
+            machine,
+            store=store,
+            branch_id=branch_id,
+            initial_public={
+                "arm": arm,
+                "total_tasks": 0,
+                "routine_tasks": 0,
+                "routine_successes": 0,
+                "rare_tasks": 0,
+                "rare_successes": 0,
+                "discovery_retries": 0,
+                "turnovers": 0,
+            },
+        )
+
+        ledger: list[EvidenceClaim] = []
+        current_gen = 1
+        live_calls = 0
+        transport_errors = 0
+        malformed_responses = 0
+        rare_later_total = 0
+        rare_later_successes = 0
+        gen_counts: dict[int, list[int]] = {g: [0, 0] for g in range(1, cfg.generations + 1)}
+
+        for task in tasks:
+            if task.generation != current_gen:
+                kernel.emit(
+                    "generation_turnover",
+                    {"from_gen": current_gen, "to_gen": task.generation, "arm": arm},
+                    source="kernel",
+                )
+                current_gen = task.generation
+
+            kernel.advance(1)
+            kernel.emit(
+                "task_dispatched",
+                {
+                    "task_id": task.task_id,
+                    "gen": task.generation,
+                    "kind": task.kind,
+                    "service_pair": list(task.service_pair),
+                },
+                source="kernel",
+            )
+
+            retrieved = _retrieve_evidence(arm, ledger, task, cfg.retrieval_budget)
+            kernel.emit(
+                "evidence_retrieved",
+                {"task_id": task.task_id, "count": len(retrieved)},
+                source="kernel",
+            )
+
+            if task.kind == "routine":
+                action = ROUTINE_ACTION
+            else:
+                prompt = build_rare_incident_prompt(task, retrieved)
+                try:
+                    parsed_action, status_tag = metered.decide_rare_action(
+                        f"{arm}:{task.task_id}", prompt
+                    )
+                except PhysicalSendCapExceeded:
+                    stopped_early = True
+                    break
+                live_calls += 1
+                if status_tag in ("timeout", "unknown-outcome", "auth-failure", "http-error"):
+                    transport_errors += 1
+                elif status_tag != "succeeded":
+                    malformed_responses += 1
+                action = parsed_action if parsed_action is not None else DEFAULT_RARE_FALLBACK
+
+            kernel.emit(
+                "release_decision",
+                {"task_id": task.task_id, "action": action},
+                source="external",
+            )
+
+            succeeded = _evaluate_action(
+                task,
+                action,
+                config=cfg,
+                initial_truth=initial_truth,
+                shifted_truth=shifted_truth,
+            )
+            retries = 0
+            admitted_action = action
+            admitted_success = succeeded
+
+            if task.kind == "rare":
+                gen_counts[task.generation][1] += 1
+                if succeeded:
+                    gen_counts[task.generation][0] += 1
+                if task.generation >= 2:
+                    rare_later_total += 1
+                    if succeeded:
+                        rare_later_successes += 1
+                if not succeeded:
+                    retries = cfg.discovery_cost
+                    admitted_action = _discover_mitigation_after_failure(
+                        task,
+                        config=cfg,
+                        initial_truth=initial_truth,
+                        shifted_truth=shifted_truth,
+                    )
+                    admitted_success = True
+
+            kernel.emit(
+                "outcome_recorded",
+                {
+                    "task_id": task.task_id,
+                    "kind": task.kind,
+                    "succeeded": succeeded,
+                    "discovery_retries": retries,
+                },
+                source="kernel",
+            )
+            ledger.append(
+                EvidenceClaim(
+                    seq=len(ledger),
+                    generation=task.generation,
+                    service_pair=task.service_pair,
+                    kind=task.kind,
+                    action=admitted_action,
+                    succeeded=admitted_success,
+                )
+            )
+
+        replayed = replay_branch(store, branch_id, machine)
+        replay_ok = (
+            replayed.final_public_state_sha256 == public_state_sha256(kernel.state)
+            and replayed.all_checkpoints_matched
+        )
+        all_replays_matched = all_replays_matched and replay_ok
+        store.close()
+
+        rare_later_acc = rare_later_successes / rare_later_total if rare_later_total else 0.0
+        arm_reports[arm] = {
+            "live_calls": live_calls,
+            "transport_errors": transport_errors,
+            "malformed_responses": malformed_responses,
+            "rare_later_total": rare_later_total,
+            "rare_later_successes": rare_later_successes,
+            "rare_accuracy_later": round(rare_later_acc, 4),
+            "per_generation_rare_rate": [
+                round(gen_counts[g][0] / gen_counts[g][1], 4) if gen_counts[g][1] else 0.0
+                for g in range(1, cfg.generations + 1)
+            ],
+            "replay_matched": replay_ok,
+        }
+
+    rec_acc = arm_reports["RECENCY_ONLY"]["rare_accuracy_later"]
+    idx_acc = arm_reports["INDEXED_INSTITUTION"]["rare_accuracy_later"]
+    return {
+        "mode": "tier1-lab-mode",
+        "model": metered.config.model,
+        "send_cap": metered.config.send_cap,
+        "sends_used": metered.sends_used,
+        "sends_remaining": metered.sends_remaining,
+        "stopped_early_on_cap": stopped_early,
+        "all_replays_matched": all_replays_matched,
+        "arms": arm_reports,
+        "indexed_minus_recency_later": round(idx_acc - rec_acc, 4),
+    }
+
+
+def _main() -> int:
+    parser = argparse.ArgumentParser(description="Living Ops v0.2 Tier 1 live probe")
+    parser.add_argument("--custody-dir", type=Path, required=True)
+    parser.add_argument("--send-cap", type=int, default=DEFAULT_SEND_CAP)
+    parser.add_argument("--generations", type=int, default=3)
+    args = parser.parse_args()
+    if not os.environ.get("ZAI_API_KEY"):
+        parser.error("ZAI_API_KEY must be provided through the environment")
+    report = run_tier1_live_comparison(
+        custody_dir=args.custody_dir,
+        credential_provider=lambda: os.environ["ZAI_API_KEY"],
+        arena_config=LivingOpsConfig(
+            generations=args.generations,
+            rare_per_gen=6,
+            routine_per_gen=14,
+        ),
+        live_config=Tier1LiveConfig(send_cap=args.send_cap),
+    )
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
