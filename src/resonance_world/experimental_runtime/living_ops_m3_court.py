@@ -72,6 +72,7 @@ def _current_git_commit() -> str:
     try:
         out = subprocess.check_output(
             ["git", "rev-parse", "--short", "HEAD"],
+            cwd=Path(__file__).resolve().parent,
             text=True,
             stderr=subprocess.DEVNULL,
         )
