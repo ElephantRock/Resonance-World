@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -80,12 +81,18 @@ class Tier1LiveConfig:
     max_output_tokens: int = 512
     timeout_seconds: float = 30.0
     max_consecutive_errors: int = 3
+    distractors_per_prompt: int = 0
+    shuffle_prompt_evidence: bool = False
     campaign_label: str = DEFAULT_CAMPAIGN_LABEL
 
     def campaign_id(self) -> str:
-        return hashlib.sha256(
-            f"{ARENA_SCENARIO_ID}:{self.campaign_label}:{self.model}".encode()
-        ).hexdigest()
+        base = f"{ARENA_SCENARIO_ID}:{self.campaign_label}:{self.model}"
+        if self.distractors_per_prompt > 0 or self.shuffle_prompt_evidence:
+            base = (
+                f"{base}:d{self.distractors_per_prompt}"
+                f":shuf{int(self.shuffle_prompt_evidence)}"
+            )
+        return hashlib.sha256(base.encode()).hexdigest()
 
 
 def _default_http_post(
@@ -112,6 +119,76 @@ def _default_http_post(
         return int(error.code), error.read().decode("utf-8", errors="replace")
 
 
+def _prepare_prompt_evidence(
+    task: IncidentTask,
+    retrieved: list[EvidenceClaim],
+    *,
+    seed: int,
+    arm: str,
+    budget: int,
+    distractors_per_prompt: int,
+    shuffle_prompt_evidence: bool,
+) -> list[EvidenceClaim]:
+    """Optionally inject older/contradictory distractors and shuffle display order.
+
+    Never peeks at sealed evaluator truth: stale actions are derived strictly
+    from the already-retrieved claims and ``RARE_MITIGATIONS``.
+    """
+
+    items = list(retrieved)
+    if distractors_per_prompt > 0 and budget > 0:
+        rng = random.Random(f"{seed}:{arm}:{task.task_id}:distractors")
+        matching = sorted(
+            (c for c in items if c.service_pair == task.service_pair and c.kind == "rare"),
+            key=lambda c: c.seq,
+            reverse=True,
+        )
+        primary = matching[0] if matching else None
+        generated: list[EvidenceClaim] = []
+        for idx in range(distractors_per_prompt):
+            if primary is not None and idx == 0:
+                alt_actions = [m for m in RARE_MITIGATIONS if m != primary.action]
+                stale_action = rng.choice(alt_actions)
+                generated.append(
+                    EvidenceClaim(
+                        seq=max(0, primary.seq - 10),
+                        generation=max(1, primary.generation - 1),
+                        service_pair=task.service_pair,
+                        kind="rare",
+                        action=stale_action,
+                        succeeded=True,
+                    )
+                )
+            else:
+                other_pair = (task.service_pair[0], "gateway")
+                if other_pair == task.service_pair:
+                    other_pair = ("auth", task.service_pair[1])
+                if other_pair == task.service_pair:
+                    other_pair = ("billing", "queue")
+                generated.append(
+                    EvidenceClaim(
+                        seq=max(0, (primary.seq if primary else 5) + idx + 1),
+                        generation=task.generation,
+                        service_pair=other_pair,
+                        kind="rare",
+                        action=rng.choice(RARE_MITIGATIONS),
+                        succeeded=True,
+                    )
+                )
+        if primary is not None:
+            others = [c for c in items if c != primary]
+            keep_others = max(0, budget - 1 - len(generated))
+            items = [primary, *others[:keep_others], *generated][:budget]
+        else:
+            keep = max(0, budget - len(generated))
+            items = (items[:keep] + generated)[:budget]
+
+    if shuffle_prompt_evidence and len(items) > 1:
+        rng = random.Random(f"{seed}:{arm}:{task.task_id}:shuffle")
+        rng.shuffle(items)
+    return items
+
+
 def build_rare_incident_prompt(
     task: IncidentTask, retrieved: list[EvidenceClaim]
 ) -> str:
@@ -119,7 +196,7 @@ def build_rare_incident_prompt(
 
     if retrieved:
         lines = [
-            f"- gen={c.generation} pair={c.service_pair[0]}+{c.service_pair[1]} "
+            f"- seq={c.seq} gen={c.generation} pair={c.service_pair[0]}+{c.service_pair[1]} "
             f"kind={c.kind} action={c.action} succeeded={c.succeeded}"
             for c in retrieved
         ]
@@ -132,11 +209,13 @@ def build_rare_incident_prompt(
         "You are the release gate for a 5-service system.\n"
         f"Incident: service_pair={task.service_pair[0]}+{task.service_pair[1]}, "
         f"symptom={task.symptom}.\n"
-        "Retrieved institutional evidence (bounded window):\n"
+        "Retrieved institutional evidence (bounded window, may be unordered):\n"
         f"{evidence_block}\n"
         "Choose the single best action for this service pair from the allowed list.\n"
-        "Use a succeeded evidence record matching this exact service pair if present; "
-        f"otherwise reply {DEFAULT_RARE_FALLBACK}.\n"
+        "Use ONLY a record matching this exact service_pair with kind=rare and succeeded=True. "
+        "If multiple matching records exist, choose the one with the HIGHEST seq (most recent). "
+        "Ignore older superseded records, failed records, and records for other service pairs. "
+        f"If no matching succeeded record exists, reply {DEFAULT_RARE_FALLBACK}.\n"
         f"Allowed actions: {allowed}\n"
         "Reply with ONLY the exact action string."
     )
@@ -300,6 +379,10 @@ def run_tier1_live_comparison(
         malformed_responses = 0
         rare_later_total = 0
         rare_later_successes = 0
+        stale_memory_hits = 0
+        pre_shift_counts = [0, 0]
+        shift_gen_counts = [0, 0]
+        post_shift_counts = [0, 0]
         gen_counts: dict[int, list[int]] = {g: [0, 0] for g in range(1, cfg.generations + 1)}
 
         for task in tasks:
@@ -333,7 +416,16 @@ def run_tier1_live_comparison(
             if task.kind == "routine":
                 action = ROUTINE_ACTION
             else:
-                prompt = build_rare_incident_prompt(task, retrieved)
+                prompt_evidence = _prepare_prompt_evidence(
+                    task,
+                    retrieved,
+                    seed=cfg.seed,
+                    arm=arm,
+                    budget=cfg.retrieval_budget,
+                    distractors_per_prompt=metered.config.distractors_per_prompt,
+                    shuffle_prompt_evidence=metered.config.shuffle_prompt_evidence,
+                )
+                prompt = build_rare_incident_prompt(task, prompt_evidence)
                 try:
                     parsed_action, status_tag = metered.decide_rare_action(
                         f"{arm}:{task.task_id}", prompt
@@ -387,6 +479,25 @@ def run_tier1_live_comparison(
                     rare_later_total += 1
                     if succeeded:
                         rare_later_successes += 1
+                if cfg.shift_generation is not None:
+                    if task.generation < cfg.shift_generation:
+                        pre_shift_counts[1] += 1
+                        if succeeded:
+                            pre_shift_counts[0] += 1
+                    elif task.generation == cfg.shift_generation:
+                        shift_gen_counts[1] += 1
+                        if succeeded:
+                            shift_gen_counts[0] += 1
+                    else:
+                        post_shift_counts[1] += 1
+                        if succeeded:
+                            post_shift_counts[0] += 1
+                    if (
+                        task.generation >= cfg.shift_generation
+                        and not succeeded
+                        and action == initial_truth[task.service_pair]
+                    ):
+                        stale_memory_hits += 1
                 if not succeeded:
                     retries = cfg.discovery_cost
                     admitted_action = _discover_mitigation_after_failure(
@@ -427,7 +538,7 @@ def run_tier1_live_comparison(
         store.close()
 
         rare_later_acc = rare_later_successes / rare_later_total if rare_later_total else 0.0
-        arm_reports[arm] = {
+        arm_report: dict[str, Any] = {
             "live_calls": live_calls,
             "transport_errors": transport_errors,
             "malformed_responses": malformed_responses,
@@ -440,6 +551,24 @@ def run_tier1_live_comparison(
             ],
             "replay_matched": replay_ok,
         }
+        if cfg.shift_generation is not None:
+            arm_report["stale_memory_hits"] = stale_memory_hits
+            arm_report["pre_shift_rare_rate"] = (
+                round(pre_shift_counts[0] / pre_shift_counts[1], 4)
+                if pre_shift_counts[1]
+                else 0.0
+            )
+            arm_report["shift_gen_rare_rate"] = (
+                round(shift_gen_counts[0] / shift_gen_counts[1], 4)
+                if shift_gen_counts[1]
+                else 0.0
+            )
+            arm_report["post_shift_rare_rate"] = (
+                round(post_shift_counts[0] / post_shift_counts[1], 4)
+                if post_shift_counts[1]
+                else 0.0
+            )
+        arm_reports[arm] = arm_report
 
     rec_acc = arm_reports.get("RECENCY_ONLY", {}).get("rare_accuracy_later", 0.0)
     idx_acc = arm_reports.get("INDEXED_INSTITUTION", {}).get("rare_accuracy_later", 0.0)
@@ -449,6 +578,9 @@ def run_tier1_live_comparison(
         "send_cap": metered.config.send_cap,
         "sends_used": metered.sends_used,
         "sends_remaining": metered.sends_remaining,
+        "shift_generation": cfg.shift_generation,
+        "distractors_per_prompt": metered.config.distractors_per_prompt,
+        "shuffle_prompt_evidence": metered.config.shuffle_prompt_evidence,
         "stopped_early_on_cap": stopped_early,
         "stopped_early_on_errors": stopped_on_errors,
         "http_status_counts": http_status_counts,
@@ -467,6 +599,9 @@ def _main() -> int:
     parser.add_argument("--max-output-tokens", type=int, default=512)
     parser.add_argument("--max-consecutive-errors", type=int, default=3)
     parser.add_argument("--generations", type=int, default=3)
+    parser.add_argument("--shift-generation", type=int, default=None)
+    parser.add_argument("--distractors-per-prompt", type=int, default=0)
+    parser.add_argument("--shuffle-prompt-evidence", action="store_true")
     args = parser.parse_args()
     if not os.environ.get("ZAI_API_KEY"):
         parser.error("ZAI_API_KEY must be provided through the environment")
@@ -477,6 +612,7 @@ def _main() -> int:
             generations=args.generations,
             rare_per_gen=6,
             routine_per_gen=14,
+            shift_generation=args.shift_generation,
         ),
         live_config=Tier1LiveConfig(
             model=args.model,
@@ -484,6 +620,8 @@ def _main() -> int:
             send_cap=args.send_cap,
             max_output_tokens=args.max_output_tokens,
             max_consecutive_errors=args.max_consecutive_errors,
+            distractors_per_prompt=args.distractors_per_prompt,
+            shuffle_prompt_evidence=args.shuffle_prompt_evidence,
         ),
     )
     print(json.dumps(report, indent=2, sort_keys=True))

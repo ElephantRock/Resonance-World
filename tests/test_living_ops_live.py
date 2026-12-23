@@ -23,15 +23,19 @@ from resonance_world.experimental_runtime.send_ledger import PhysicalSendCapExce
 
 
 def _mock_evidence_following_llm(url, api_key, body, timeout_seconds):
-    """Offline stand-in that follows retrieved evidence in the prompt."""
+    """Offline stand-in that picks the highest-seq matching rare succeeded claim."""
 
     prompt = body["messages"][0]["content"]
     match = re.search(r"service_pair=([a-z]+\+[a-z]+)", prompt)
     pair = match.group(1) if match else ""
-    evidence_line = re.search(
-        rf"pair={re.escape(pair)} kind=rare action=([a-z_]+) succeeded=True", prompt
+    matches = re.findall(
+        rf"seq=(\d+)\s+gen=\d+\s+pair={re.escape(pair)}\s+kind=rare\s+action=([a-z_]+)\s+succeeded=True",
+        prompt,
     )
-    reply = evidence_line.group(1) if evidence_line else DEFAULT_RARE_FALLBACK
+    if matches:
+        reply = max(matches, key=lambda item: int(item[0]))[1]
+    else:
+        reply = DEFAULT_RARE_FALLBACK
     return 200, json.dumps({"choices": [{"message": {"content": reply}}]})
 
 
@@ -143,3 +147,79 @@ def test_tier1_stops_early_on_consecutive_http_errors(tmp_path) -> None:
     assert report["sends_remaining"] == 57
     assert report["http_status_counts"] == {"http-error:429": 3}
     assert report["all_replays_matched"] is True
+
+
+def test_tier1_regime_shift_penalizes_stale_memory_and_recovers(tmp_path) -> None:
+    report = run_tier1_live_comparison(
+        custody_dir=tmp_path,
+        credential_provider=lambda: "sk-test-key",
+        arena_config=LivingOpsConfig(
+            generations=4, rare_per_gen=6, routine_per_gen=14, shift_generation=3
+        ),
+        live_config=Tier1LiveConfig(send_cap=60),
+        http_post=_mock_evidence_following_llm,
+    )
+    assert report["all_replays_matched"] is True
+    assert report["shift_generation"] == 3
+    assert report["sends_used"] == 48
+    idx = report["arms"]["INDEXED_INSTITUTION"]
+    assert idx["stale_memory_hits"] > 0
+    assert idx["per_generation_rare_rate"][1] == 1.0
+    assert idx["shift_gen_rare_rate"] < 1.0
+    assert idx["post_shift_rare_rate"] == 1.0
+
+
+def test_tier1_distractors_and_shuffle_preserve_budget_and_test_seq_ranking(
+    tmp_path,
+) -> None:
+    seen_prompts: list[str] = []
+
+    def recording_highest_seq_post(url, api_key, body, timeout_seconds):
+        seen_prompts.append(body["messages"][0]["content"])
+        return _mock_evidence_following_llm(url, api_key, body, timeout_seconds)
+
+    def naive_first_match_post(url, api_key, body, timeout_seconds):
+        prompt = body["messages"][0]["content"]
+        match = re.search(r"service_pair=([a-z]+\+[a-z]+)", prompt)
+        pair = match.group(1) if match else ""
+        first = re.search(
+            rf"pair={re.escape(pair)}\s+kind=rare\s+action=([a-z_]+)\s+succeeded=True",
+            prompt,
+        )
+        reply = first.group(1) if first else DEFAULT_RARE_FALLBACK
+        return 200, json.dumps({"choices": [{"message": {"content": reply}}]})  # noqa: E501
+
+    clean_cfg = Tier1LiveConfig(send_cap=60)
+    hard_cfg = Tier1LiveConfig(
+        send_cap=60, distractors_per_prompt=2, shuffle_prompt_evidence=True
+    )
+    assert hard_cfg.campaign_id() != clean_cfg.campaign_id()
+
+    strong = run_tier1_live_comparison(
+        custody_dir=tmp_path / "strong",
+        credential_provider=lambda: "sk-test-key",
+        arena_config=LivingOpsConfig(
+            generations=3, rare_per_gen=6, routine_per_gen=14, retrieval_budget=4
+        ),
+        live_config=hard_cfg,
+        http_post=recording_highest_seq_post,
+    )
+    assert strong["all_replays_matched"] is True
+    assert strong["distractors_per_prompt"] == 2
+    assert strong["shuffle_prompt_evidence"] is True
+    assert strong["arms"]["INDEXED_INSTITUTION"]["rare_accuracy_later"] == 1.0
+    assert strong["arms"]["RECENCY_ONLY"]["rare_accuracy_later"] == 0.0
+    for prompt in seen_prompts:
+        evidence_lines = [line for line in prompt.splitlines() if line.startswith("- seq=")]
+        assert len(evidence_lines) <= 4
+
+    naive = run_tier1_live_comparison(
+        custody_dir=tmp_path / "naive",
+        credential_provider=lambda: "sk-test-key",
+        arena_config=LivingOpsConfig(
+            generations=3, rare_per_gen=6, routine_per_gen=14, retrieval_budget=4
+        ),
+        live_config=hard_cfg,
+        http_post=naive_first_match_post,
+    )
+    assert naive["arms"]["INDEXED_INSTITUTION"]["rare_accuracy_later"] < 1.0
