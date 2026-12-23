@@ -50,7 +50,7 @@ from .state import public_state_sha256
 from .store import KernelStore
 
 DEFAULT_ENDPOINT_URL = "https://api.z.ai/api/coding/paas/v4/chat/completions"
-DEFAULT_MODEL = "glm-5.4"
+DEFAULT_MODEL = "glm-5.3-Flash"
 DEFAULT_SEND_CAP = 60
 DEFAULT_CAMPAIGN_LABEL = "living-ops-v0.2-tier1-lab"
 VALID_RARE_ACTIONS: tuple[str, ...] = (*RARE_MITIGATIONS, DEFAULT_RARE_FALLBACK)
