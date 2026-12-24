@@ -319,6 +319,96 @@ def test_m4_lmstudio_rejects_non_loopback_base_url() -> None:
     with pytest.raises(ValueError, match="refusing non-loopback"):
         LMStudioOpenAIBackend(artifact=artifact, base_url=remote_url)
 
+    allowed = LMStudioOpenAIBackend(
+        artifact=artifact,
+        base_url=remote_url,
+        allow_remote=True,
+    )
+    assert allowed.is_closed is False
+    allowed.close()
+    assert allowed.is_closed is True
+
+
+def test_m4_lmstudio_disable_thinking_passes_chat_template_kwargs() -> None:
+    seen_requests: list[dict[str, object]] = []
+
+    class _MockChatHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_requests.append(body)
+            response_payload = {
+                "id": "chatcmpl-nothink",
+                "object": "chat.completion",
+                "model": body["model"],
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "drain_queue"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+            }
+            raw = json.dumps(response_payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MockChatHandler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        artifact = ASRIModelArtifact(
+            model_id="qwen/qwen3.5-9b",
+            architecture_version="lmstudio-openai-local",
+            checkpoint_digest="gguf-local:mock",
+            training_manifest_digest="lmstudio:loopback",
+            total_parameters=9_000_000_000,
+            active_parameter_policy="openai-local-greedy-nonthinking",
+        )
+        base_url = _default_lmstudio_base_url("127.0.0.1", port)
+        with LMStudioOpenAIBackend(
+            artifact=artifact,
+            base_url=base_url,
+            model="qwen/qwen3.5-9b",
+            disable_thinking=True,
+        ) as backend_nothink:
+            res = backend_nothink.invoke(
+                run_id="nothink-1",
+                policy_id="s0",
+                prompt="symptom: auth+billing",
+                retrieval_count=1,
+            )
+            assert res.raw_answer == "drain_queue"
+
+        with LMStudioOpenAIBackend(
+            artifact=artifact,
+            base_url=base_url,
+            model="qwen/qwen3.5-9b",
+            disable_thinking=False,
+        ) as backend_default:
+            backend_default.invoke(
+                run_id="default-1",
+                policy_id="s0",
+                prompt="symptom: auth+billing",
+                retrieval_count=1,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+    assert len(seen_requests) == 2
+    assert seen_requests[0].get("chat_template_kwargs") == {"enable_thinking": False}
+    assert "chat_template_kwargs" not in seen_requests[1]
+
 
 def test_m4_lmstudio_openai_backend_full_comparison_and_cleanup(tmp_path: Path) -> None:
     seen_requests: list[dict[str, object]] = []

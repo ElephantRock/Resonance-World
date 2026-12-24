@@ -614,6 +614,7 @@ class LMStudioOpenAIBackend:
         max_tokens: int = 256,
         request_timeout_seconds: float = 120.0,
         strip_thinking: bool = True,
+        disable_thinking: bool = False,
         allow_remote: bool = False,
         unload_command: Sequence[str] | None = None,
         specialist_tag: str = "s0-lmstudio-local",
@@ -627,6 +628,7 @@ class LMStudioOpenAIBackend:
         self._max_tokens = int(max_tokens)
         self._request_timeout_seconds = float(request_timeout_seconds)
         self._strip_thinking = bool(strip_thinking)
+        self._disable_thinking = bool(disable_thinking)
         self._unload_command = tuple(unload_command) if unload_command is not None else None
         self._specialist_tag = specialist_tag
         self._closed = False
@@ -677,13 +679,15 @@ class LMStudioOpenAIBackend:
         if self._closed:
             raise RuntimeError("LMStudioOpenAIBackend is closed")
         endpoint = f"{self._base_url}/v1/chat/completions"
-        payload = {
+        payload: dict[str, Any] = {
             "model": self._model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": self._temperature,
             "max_tokens": self._max_tokens,
             "stream": False,
         }
+        if self._disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         body = json.dumps(payload).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -1225,6 +1229,8 @@ def _main() -> int:
     parser.add_argument("--base-url", type=str, default="")
     parser.add_argument("--request-timeout", type=float, default=120.0)
     parser.add_argument("--no-strip-thinking", action="store_true")
+    parser.add_argument("--disable-thinking", action="store_true")
+    parser.add_argument("--allow-remote", action="store_true")
     parser.add_argument("--total-parameters", type=int, default=4_000_000_000)
     parser.add_argument("--unload-lms-model", type=str, default="")
     args = parser.parse_args()
@@ -1254,9 +1260,13 @@ def _main() -> int:
             training_manifest_digest=f"lmstudio:{base_url.rstrip('/')}",
             total_parameters=args.total_parameters,
             active_parameter_policy=(
-                "openai-local-greedy-strip-think"
-                if not args.no_strip_thinking
-                else "openai-local-greedy-raw"
+                "openai-local-greedy-nonthinking"
+                if args.disable_thinking
+                else (
+                    "openai-local-greedy-strip-think"
+                    if not args.no_strip_thinking
+                    else "openai-local-greedy-raw"
+                )
             ),
         )
         unload_cmd = (
@@ -1269,6 +1279,8 @@ def _main() -> int:
             max_tokens=args.max_new_tokens,
             request_timeout_seconds=args.request_timeout,
             strip_thinking=not args.no_strip_thinking,
+            disable_thinking=args.disable_thinking,
+            allow_remote=args.allow_remote,
             unload_command=unload_cmd,
         ) as backend:
             report = run_m4_asri_comparison(
