@@ -1,0 +1,182 @@
+"""Offline tests for Living Ops v0.2 Phase M4 (ASRI capability adapter)."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from resonance_world.experimental_runtime.living_ops_m2 import MultiHopConfig
+from resonance_world.experimental_runtime.living_ops_m4_asri import (
+    ASRI_CONTRACT_VERSION,
+    ASRIExecutionReceipt,
+    ASRIModelArtifact,
+    MockASRIBackend,
+    SubprocessASRIBackend,
+    receipt_from_asri_dict,
+    run_m4_asri_comparison,
+    verify_m4_asri_manifest,
+)
+
+
+def test_m4_asri_offline_comparison_and_compute_accounting() -> None:
+    backend = MockASRIBackend()
+    report = run_m4_asri_comparison(
+        backend,
+        MultiHopConfig(seed=20270201, generations=4, shift_generation=3, enable_multi_hop=True),
+    )
+
+    assert report["contract_version"] == ASRI_CONTRACT_VERSION
+    assert report["all_replays_matched"] is True
+    assert report["total_compute"]["estimated_cloud_cost_usd"] == 0.0
+    assert report["total_compute"]["calls"] == 72  # 3 arms * 24 rare tasks
+    assert report["contextgraph_minus_recency_later"] >= 0.50
+    assert report["contextgraph_minus_flat_later"] >= 0.40
+    cg = report["arms"]["CONTEXTGRAPH_TOPOLOGY"]
+    assert cg["stale_memory_hits"] > 0
+    assert cg["post_shift_rare_rate"] > cg["shift_gen_rare_rate"]
+    assert cg["compute"]["input_tokens"] > 0
+    assert cg["compute"]["output_tokens"] > 0
+    assert cg["compute"]["successes_per_1k_output_tokens"] > 0.0
+
+
+def test_m4_asri_negative_control_ties_when_multihop_disabled() -> None:
+    backend = MockASRIBackend()
+    report = run_m4_asri_comparison(
+        backend,
+        MultiHopConfig(seed=20270201, generations=4, shift_generation=None, enable_multi_hop=False),
+    )
+    assert report["all_replays_matched"] is True
+    assert report["contextgraph_minus_flat_later"] == 0.0
+
+
+def test_m4_asri_privacy_boundary_rejects_chain_of_thought() -> None:
+    with pytest.raises(ValueError, match="privacy boundary violation"):
+        ASRIExecutionReceipt(
+            run_id="r1",
+            model_id="asri-mock",
+            policy_id="s0",
+            input_digest="abc",
+            reasoning_iterations=1,
+            specialists_activated=(),
+            retrieval_count=2,
+            verifier_count=0,
+            tool_calls=0,
+            input_tokens=10,
+            output_tokens=2,
+            latency_ms=5.0,
+            resource_metrics={"chain_of_thought": 1.0},
+        )
+
+
+def test_m4_asri_receipt_adapter_normalizes_asri_contracts_schema() -> None:
+    raw_asri_receipt = {
+        "run_id": "run-01",
+        "request_id": "req-01",
+        "policy_id": "s0-adaptive",
+        "model_id": "Qwen/Qwen3-4B@1cfa9a720891",
+        "answer": "drain_queue",
+        "specialists_activated": ["s0-direct"],
+        "usage": {
+            "input_tokens": 120,
+            "output_tokens": 4,
+            "provider_calls": 1,
+            "reasoning_iterations": 2,
+            "retrieval_count": 4,
+            "verifier_count": 1,
+            "tool_calls": 0,
+            "latency_ms": 42.5,
+            "estimated_cost_usd": 0.0,
+        },
+        "outcome_metrics": {"confidence": 0.9},
+    }
+    normalized = receipt_from_asri_dict(raw_asri_receipt, input_digest="deadbeef")
+    assert normalized.model_id == "Qwen/Qwen3-4B@1cfa9a720891"
+    assert normalized.input_digest == "deadbeef"
+    assert normalized.reasoning_iterations == 2
+    assert normalized.verifier_count == 1
+    assert normalized.input_tokens == 120
+    assert normalized.output_tokens == 4
+    assert normalized.resource_metrics["provider_calls"] == 1.0
+
+
+def test_m4_asri_disk_custody_and_offline_verification(tmp_path: Path) -> None:
+    backend = MockASRIBackend()
+    report = run_m4_asri_comparison(
+        backend,
+        MultiHopConfig(seed=20270202, generations=4, shift_generation=3, enable_multi_hop=True),
+        custody_dir=tmp_path,
+    )
+    manifest_path = Path(report["manifest_path"])
+    assert manifest_path.exists()
+
+    verified = verify_m4_asri_manifest(manifest_path)
+    assert verified["verified"] is True
+    assert verified["checked_sqlite_files"] == 3
+    assert verified["checked_receipt_files"] == 3
+    assert verified["checked_receipts"] == 72
+    assert verified["mismatches"] == []
+
+    # Tamper with one receipt file and confirm verifier catches it.
+    receipts_file = Path(report["arms"]["CONTEXTGRAPH_TOPOLOGY"]["receipts_jsonl"])
+    receipts_file.write_text(receipts_file.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    tampered = verify_m4_asri_manifest(manifest_path)
+    assert tampered["verified"] is False
+    assert any("receipts SHA-256 mismatch" in msg for msg in tampered["mismatches"])
+
+
+def test_m4_asri_subprocess_bridge_zero_import_boundary(tmp_path: Path) -> None:
+    bridge_script = tmp_path / "fake_asri_bridge.py"
+    bridge_script.write_text(
+        "import hashlib, json, sys\n"
+        "req = json.loads(sys.stdin.read())\n"
+        "digest = hashlib.sha256(req['prompt'].encode('utf-8')).hexdigest()\n"
+        "out = {\n"
+        "  'answer': 'drain_queue',\n"
+        "  'receipt': {\n"
+        "    'run_id': req['run_id'],\n"
+        "    'model_id': 'local/subprocess-test@1234',\n"
+        "    'policy_id': req['policy_id'],\n"
+        "    'input_digest': digest,\n"
+        "    'specialists_activated': ['s0-subprocess'],\n"
+        "    'usage': {\n"
+        "      'input_tokens': 32,\n"
+        "      'output_tokens': 1,\n"
+        "      'provider_calls': 1,\n"
+        "      'reasoning_iterations': 1,\n"
+        "      'retrieval_count': req['retrieval_count'],\n"
+        "      'verifier_count': 0,\n"
+        "      'tool_calls': 0,\n"
+        "      'latency_ms': 3.2,\n"
+        "      'estimated_cost_usd': 0.0,\n"
+        "    },\n"
+        "  },\n"
+        "}\n"
+        "print(json.dumps(out))\n",
+        encoding="utf-8",
+    )
+    artifact = ASRIModelArtifact(
+        model_id="local/subprocess-test@1234",
+        architecture_version="asri-s0-bridge",
+        checkpoint_digest="sha256:bridge-test",
+        training_manifest_digest="sha256:bridge-manifest",
+        total_parameters=4_000_000_000,
+        active_parameter_policy="s0-greedy",
+    )
+    backend = SubprocessASRIBackend(
+        artifact=artifact,
+        command=[sys.executable, str(bridge_script)],
+    )
+    result = backend.invoke(
+        run_id="bridge-1",
+        policy_id="s0",
+        prompt="Current rare incident symptom pair: auth+billing",
+        retrieval_count=2,
+    )
+    assert result.raw_answer == "drain_queue"
+    assert result.receipt.model_id == "local/subprocess-test@1234"
+    assert result.receipt.retrieval_count == 2
+    assert result.receipt.output_tokens == 1
+    assert json.loads(json.dumps(result.receipt.to_dict()))["run_id"] == "bridge-1"
