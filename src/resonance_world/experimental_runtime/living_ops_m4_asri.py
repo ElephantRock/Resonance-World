@@ -20,10 +20,12 @@ Implements the artifact- and receipt-based boundary specified in
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import random
 import subprocess
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -411,6 +413,141 @@ class SubprocessASRIBackend:
             check=True,
         )
         parsed = json.loads(completed.stdout)
+        receipt = receipt_from_asri_dict(
+            parsed["receipt"],
+            input_digest=_sha256_text(prompt),
+        )
+        return ASRIInvocationResult(
+            raw_answer=str(parsed["answer"]),
+            receipt=receipt,
+        )
+
+
+class PersistentSubprocessASRIBackend:
+    """Ephemeral per-run JSONL worker keeping a local model loaded for one run.
+
+    Spawns a single child process (e.g. ``asri_qwen_worker.py`` inside the
+    ``Resonance-ASRI`` venv), sends one JSON request line per rare incident,
+    and guarantees full process termination and VRAM release on ``close()`` or
+    context-manager ``__exit__``.
+    """
+
+    def __init__(
+        self,
+        *,
+        artifact: ASRIModelArtifact,
+        command: Sequence[str],
+        env: Mapping[str, str] | None = None,
+        shutdown_timeout_seconds: float = 15.0,
+    ) -> None:
+        if not command:
+            raise ValueError("command must be non-empty")
+        self._artifact = artifact
+        self._command = tuple(command)
+        self._env = dict(env) if env is not None else None
+        self._shutdown_timeout_seconds = shutdown_timeout_seconds
+        self._proc: subprocess.Popen[str] | None = None
+
+    @property
+    def artifact(self) -> ASRIModelArtifact:
+        return self._artifact
+
+    @property
+    def worker_pid(self) -> int | None:
+        return self._proc.pid if self._proc is not None else None
+
+    @property
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def start(self) -> None:
+        if self.is_running:
+            return
+        self._proc = subprocess.Popen(
+            list(self._command),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+            env=self._env,
+        )
+
+    def close(self) -> None:
+        proc = self._proc
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(json.dumps({"command": "shutdown"}) + "\n")
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=self._shutdown_timeout_seconds)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5.0)
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            self._proc = None
+
+    def __enter__(self) -> PersistentSubprocessASRIBackend:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.close()
+
+    def invoke(
+        self,
+        *,
+        run_id: str,
+        policy_id: str,
+        prompt: str,
+        retrieval_count: int,
+    ) -> ASRIInvocationResult:
+        if not self.is_running:
+            self.start()
+        proc = self._proc
+        assert proc is not None and proc.stdin is not None and proc.stdout is not None
+        request_line = json.dumps(
+            {
+                "run_id": run_id,
+                "policy_id": policy_id,
+                "prompt": prompt,
+                "retrieval_count": retrieval_count,
+            },
+            separators=(",", ":"),
+        )
+        proc.stdin.write(request_line + "\n")
+        proc.stdin.flush()
+        response_line = proc.stdout.readline()
+        if not response_line:
+            stderr_text = proc.stderr.read() if proc.stderr is not None else ""
+            raise RuntimeError(
+                f"ASRI persistent worker exited unexpectedly (rc={proc.poll()}): "
+                f"{stderr_text.strip()}"
+            )
+        parsed = json.loads(response_line)
+        if "error" in parsed:
+            raise RuntimeError(f"ASRI worker error: {parsed['error']}")
         receipt = receipt_from_asri_dict(
             parsed["receipt"],
             input_digest=_sha256_text(prompt),
@@ -885,3 +1022,102 @@ def verify_m4_asri_manifest(manifest_path: str | Path) -> dict[str, Any]:
         "checked_receipts": checked_receipts,
         "mismatches": mismatches,
     }
+
+
+def _main() -> int:
+    parser = argparse.ArgumentParser(description="Living Ops v0.2 M4 Local ASRI runner")
+    parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--manifest", type=Path, default=None)
+    parser.add_argument("--custody-dir", type=Path, default=None)
+    parser.add_argument("--seed", type=int, default=20270201)
+    parser.add_argument("--generations", type=int, default=4)
+    parser.add_argument("--shift-generation", type=int, default=3)
+    parser.add_argument("--no-shuffle", action="store_true")
+    parser.add_argument("--mode", choices=("mock", "qwen-local"), default="mock")
+    parser.add_argument("--worker-python", type=str, default=sys.executable)
+    parser.add_argument("--asri-src", type=str, default=r"C:\AI\Resonance-ASRI\src")
+    parser.add_argument("--hf-home", type=str, default=r"D:\huggingface_cache")
+    parser.add_argument("--model-id", type=str, default="Qwen/Qwen3-4B-Instruct-2507")
+    parser.add_argument("--revision", type=str, default="")
+    parser.add_argument("--max-new-tokens", type=int, default=64)
+    args = parser.parse_args()
+
+    if args.verify_only:
+        if args.manifest is None:
+            parser.error("--manifest is required with --verify-only")
+        result = verify_m4_asri_manifest(args.manifest)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result["verified"] else 1
+
+    cfg = MultiHopConfig(
+        seed=args.seed,
+        generations=args.generations,
+        shift_generation=args.shift_generation,
+        enable_multi_hop=True,
+    )
+    worker_script = Path(__file__).resolve().with_name("asri_qwen_worker.py")
+    rev_tag = args.revision[:12] if args.revision else "local"
+    if args.mode == "mock":
+        artifact = ASRIModelArtifact(
+            model_id=f"{args.model_id}@{rev_tag}",
+            architecture_version="asri-s0-mock-worker",
+            checkpoint_digest=f"sha256:{args.revision or 'offline-mock'}",
+            training_manifest_digest="sha256:offline-mock-manifest",
+            total_parameters=4_000_000_000,
+            active_parameter_policy="s0-greedy-nonthinking",
+        )
+        command = [
+            args.worker_python,
+            str(worker_script),
+            "--mode",
+            "mock",
+            "--model-id",
+            artifact.model_id,
+        ]
+    else:
+        from .asri_qwen_worker import resolve_local_hf_snapshot
+
+        snapshot_path, resolved_rev = resolve_local_hf_snapshot(
+            hf_home=Path(args.hf_home),
+            model_id=args.model_id,
+            revision=args.revision or None,
+        )
+        artifact = ASRIModelArtifact(
+            model_id=f"{args.model_id}@{resolved_rev[:12]}",
+            architecture_version="asri-s0-qwen-local",
+            checkpoint_digest=f"hf-snapshot:{resolved_rev}",
+            training_manifest_digest=f"hf-cache:{snapshot_path.name}",
+            total_parameters=4_000_000_000,
+            active_parameter_policy="s0-greedy-nonthinking",
+        )
+        command = [
+            args.worker_python,
+            str(worker_script),
+            "--mode",
+            "qwen-local",
+            "--asri-src",
+            args.asri_src,
+            "--hf-home",
+            args.hf_home,
+            "--model-id",
+            args.model_id,
+            "--revision",
+            resolved_rev,
+            "--max-new-tokens",
+            str(args.max_new_tokens),
+        ]
+
+    with PersistentSubprocessASRIBackend(artifact=artifact, command=command) as backend:
+        report = run_m4_asri_comparison(
+            backend,
+            cfg,
+            policy_id=f"asri-s0-{args.mode}",
+            shuffle_prompt_evidence=not args.no_shuffle,
+            custody_dir=args.custody_dir,
+        )
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

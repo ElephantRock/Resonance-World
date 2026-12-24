@@ -8,12 +8,16 @@ from pathlib import Path
 
 import pytest
 
+from resonance_world.experimental_runtime.asri_qwen_worker import (
+    resolve_local_hf_snapshot,
+)
 from resonance_world.experimental_runtime.living_ops_m2 import MultiHopConfig
 from resonance_world.experimental_runtime.living_ops_m4_asri import (
     ASRI_CONTRACT_VERSION,
     ASRIExecutionReceipt,
     ASRIModelArtifact,
     MockASRIBackend,
+    PersistentSubprocessASRIBackend,
     SubprocessASRIBackend,
     receipt_from_asri_dict,
     run_m4_asri_comparison,
@@ -180,3 +184,108 @@ def test_m4_asri_subprocess_bridge_zero_import_boundary(tmp_path: Path) -> None:
     assert result.receipt.retrieval_count == 2
     assert result.receipt.output_tokens == 1
     assert json.loads(json.dumps(result.receipt.to_dict()))["run_id"] == "bridge-1"
+
+
+def test_m4_persistent_worker_reuses_single_pid_and_exits_cleanly(tmp_path: Path) -> None:
+    worker_script = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "resonance_world"
+        / "experimental_runtime"
+        / "asri_qwen_worker.py"
+    )
+    artifact = ASRIModelArtifact(
+        model_id="Qwen/Qwen3-4B-Instruct-2507@mock",
+        architecture_version="asri-s0-mock-worker",
+        checkpoint_digest="sha256:mock",
+        training_manifest_digest="sha256:mock",
+        total_parameters=4_000_000_000,
+        active_parameter_policy="s0-greedy-nonthinking",
+    )
+    backend = PersistentSubprocessASRIBackend(
+        artifact=artifact,
+        command=[
+            sys.executable,
+            str(worker_script),
+            "--mode",
+            "mock",
+            "--model-id",
+            artifact.model_id,
+        ],
+    )
+    with backend:
+        pid_before = backend.worker_pid
+        assert pid_before is not None
+        assert backend.is_running is True
+        report = run_m4_asri_comparison(
+            backend,
+            MultiHopConfig(seed=20270203, generations=4, shift_generation=3, enable_multi_hop=True),
+            custody_dir=tmp_path,
+        )
+        assert backend.worker_pid == pid_before
+
+    assert backend.is_running is False
+    assert backend.worker_pid is None
+    assert report["all_replays_matched"] is True
+    assert report["total_compute"]["calls"] == 72
+    assert report["contextgraph_minus_recency_later"] >= 0.50
+    assert report["contextgraph_minus_flat_later"] >= 0.40
+
+    # Confirm every persisted receipt across all 3 arms came from one single worker PID.
+    all_pids: set[float] = set()
+    for arm_data in report["arms"].values():
+        receipts_file = Path(arm_data["receipts_jsonl"])
+        for line in receipts_file.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                all_pids.add(json.loads(line)["resource_metrics"]["worker_pid"])
+    assert len(all_pids) == 1
+    verified = verify_m4_asri_manifest(report["manifest_path"])
+    assert verified["verified"] is True
+
+
+def test_m4_persistent_worker_closes_on_exception() -> None:
+    worker_script = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "resonance_world"
+        / "experimental_runtime"
+        / "asri_qwen_worker.py"
+    )
+    artifact = ASRIModelArtifact(
+        model_id="Qwen/Qwen3-4B-Instruct-2507@mock",
+        architecture_version="asri-s0-mock-worker",
+        checkpoint_digest="sha256:mock",
+        training_manifest_digest="sha256:mock",
+        total_parameters=4_000_000_000,
+        active_parameter_policy="s0-greedy-nonthinking",
+    )
+    backend = PersistentSubprocessASRIBackend(
+        artifact=artifact,
+        command=[
+            sys.executable,
+            str(worker_script),
+            "--mode",
+            "mock",
+            "--model-id",
+            artifact.model_id,
+        ],
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        with backend:
+            assert backend.is_running is True
+            raise RuntimeError("boom")
+    assert backend.is_running is False
+
+
+def test_m4_resolve_local_hf_snapshot(tmp_path: Path) -> None:
+    snap = tmp_path / "hub" / "models--Qwen--Qwen3-4B-Instruct-2507" / "snapshots" / "cdbee75f17c0"
+    snap.mkdir(parents=True)
+    resolved_path, rev = resolve_local_hf_snapshot(
+        hf_home=tmp_path,
+        model_id="Qwen/Qwen3-4B-Instruct-2507",
+    )
+    assert resolved_path == snap
+    assert rev == "cdbee75f17c0"
+
+    with pytest.raises(FileNotFoundError):
+        resolve_local_hf_snapshot(hf_home=tmp_path, model_id="Qwen/Missing-Model")
