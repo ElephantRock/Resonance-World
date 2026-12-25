@@ -90,4 +90,52 @@ Executed locally via Qantara + LM Studio (`127.0.0.1:1234`, RTX 3080 Ti `12 GB V
 1. **Beyond-baseline & above-cloud-reference performance with small local models:** `A4_COMP_DIV` (`M1 + M2`) lifted `gemma-4-12b-it` + `qwen3-14b` from `21/54 (0.3889)` to **`38/54 (0.7037)`** (`+0.3148`), surpassing the M3 cloud reference ceiling (`glm-5.3-Flash` / `glm-5.4` = `35/54 = 0.6481`) at `$0.00` cloud cost and nearly doubling token efficiency (`109.51` vs `58.66` successes/1k output tokens). `A6_FULL_GI` (`36/54 = 0.6667`) also surpassed the cloud reference while using the fewest output tokens (`340`).
 2. **Variance collapse via M1 Conceptual Compression:** Raw `BASE` swung wildly across seeds (`[14, 1, 6]`), whereas `A1_COMPRESSION` stabilized at `[12, 11, 11]` and `A4_COMP_DIV` at `[13, 13, 12]`, lifting post-shift recovery (`G4`) from `0.4444` to `0.8333` (`M1`) and **`0.9444` (`17/18`)** (`M1 + M2`).
 3. **Positive super-additive synergy between M1 and M2:** `Δ(M1) = +0.2407` and `Δ(M2) = +0.0370` sum to `+0.2778`, while observed `Δ(M1 + M2) = +0.3148` (**`+0.0370` positive synergy**). Cross-family diversity adds modest lift on noisy raw logs alone, but compounds sharply once M1 distills the ledger into clean conceptual laws.
-4. **Remaining bottleneck (`GI-v0.2` target):** `M3` (`v0.1` per-task prompt reframing) added slight lift alone (`+0.0370`) and trimmed stale hits in `A6` (`15 -> 13`), but caused mild prompt friction on top of `M1`. Meanwhile, all `M1` arms suffered an institutional-dogma lag during the exact shift generation (`G3 = 0.1667`, `stale = 13–15`). `GI-v0.2` will target this directly with a public-signal **Generation-Level Regime-Shift Detector** inside `ConceptualLawBook`.
+4. **Remaining bottleneck (`GI-v0.2` target):** `M3` (`v0.1` per-task prompt reframing) added slight lift alone (`+0.0370`) and trimmed stale hits in `A6` (`15 -> 13`), but caused mild prompt friction on top of `M1`. Meanwhile, all `M1` arms suffered an institutional-dogma lag during the exact shift generation (`G3 = 0.1667`, `stale = 13–15`). `GI-v0.2` targets this directly with a public-signal **Generation-Level Regime-Shift Detector (`M4`)** inside `ConceptualLawBook`.
+
+## 6. `GI-v0.2` — Generation-Level Regime-Shift Detector (`M4`)
+
+To break the `G3` institutional-dogma bottleneck without ground-truth leakage or extra calls, `GI-v0.2` adds an optional fourth orthogonal mechanism (`enable_shift_detector: bool = False`, default `False` to preserve full `GI-v0.1` backward compatibility):
+
+| Arm ID | M1 (Compression) | M2 (Diversity) | M3 (Reframing) | M4 (Shift Detector) | What It Isolates |
+|---|:---:|:---:|:---:|:---:|---|
+| `A7_COMP_SHIFT` | 1 | 0 | 0 | 1 | Marginal effect of `M4` on top of `M1` (`A7 − A1`) |
+| `A8_COMP_DIV_SHIFT` | 1 | 1 | 0 | 1 | `M4` combined with the `GI-v0.1` winner (`A8 − A4`) |
+
+### Mechanism Design (Zero Ground-Truth Leakage)
+
+1. **Public failure observation:** After each rare task outcome, `ConceptualLawBook.record_law_outcome(...)` checks whether the executed action matched an active pre-shift law (`valid_since_gen < current_generation`) and failed (`succeeded == False`).
+2. **Generation-level suspension:** Once failures against pre-shift active laws in a generation reach `shift_failure_threshold` (default `1`), `ConceptualLawBook` marks `suspected_shift_gen = generation`. Any law with `valid_since_gen < suspected_shift_gen` is immediately suspended (`is_law_suspended(law) == True`).
+3. **Prompt-level dogma break:** When `enable_shift_detector` is enabled and a symptom's active law is suspended, `build_gi_prompt` replaces `[ACTIVE LAW ... -> USE ACTION: X]` with `[SUSPECTED REGIME SHIFT at gen_X | PRIOR LAW SUSPENDED] DO NOT USE suspended pre-shift action: X`, instructing the model to avoid the stale pre-shift action and explore a fresh candidate.
+4. **Automatic post-shift restoration:** As soon as a new outcome in `generation >= suspected_shift_gen` is verified and distilled into `ConceptualLawBook`, its `valid_since_gen >= suspected_shift_gen` so `is_law_suspended` automatically becomes `False` and `M1` compression resumes at full strength.
+5. **False-alarm & collision guards:** Already-suspended laws (`is_law_suspended(existing)`) never re-trigger shift alerts in later generations, and `is_unbridged_edge_target(symptom_pair)` prevents unbridged 2-hop symptoms from colliding with another symptom's `root_pair` law.
+
+### Verified 3-Seed Live Ablation Results (`GI-v0.2`, 2026-12-25)
+
+Executed locally via Qantara + LM Studio (`127.0.0.1:1234`, RTX 3080 Ti `12 GB VRAM`, `$0.00` cloud cost, `4251.8s`) across **3 seeds** (`20270201`, `20270202`, `20270203`) using `gemma-4-12b-it` (primary, `RB=0`) and `qwen3-14b` (secondary, `RB=0`), `--max-new-tokens 128`, `--request-timeout 300`, `--disable-thinking`:
+
+- **Total live calls:** `288` (`96` per seed, `72` per arm across 3 seeds), **`0/288` malformed responses**.
+- **Offline cryptographic verification (`--verify-only`):** `3/3` manifests **`verified: true`**, `mismatches: []`, `12/12` SQLite replays matched, `288/288` receipts verified.
+
+| Arm | Mechanisms | Per-Seed Later (`s1, s2, s3` / 18) | Total Later (`G2–G4`) | `G2` | Shift Gen (`G3`) | Post-Shift (`G4`) | Stale Hits | `M4` Det / Susp | Out Tokens | Succ / 1k Out |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `A1_COMPRESSION` | `M1` | `[12, 11, 11]` | `34/54 (0.6296)` | `0.8889` | `0.1667` | `0.8333` | `15` | `0 / 0` | `359` | `94.71` |
+| `A4_COMP_DIV` | `M1 + M2` | `[13, 13, 12]` | `38/54 (0.7037)` | `1.0000` | `0.1667` | `0.9444` | `15` | `0 / 0` | `347` | `109.51` |
+| **`A7_COMP_SHIFT`** | **`M1 + M4`** | `[13, 11, 12]` | **`36/54 (0.6667)`** | `0.8889` | **`0.2778`** | `0.8333` | **`4`** (`-73%`) | `3 / 11` | `358` | `100.56` |
+| **`A8_COMP_DIV_SHIFT`** | **`M1 + M2 + M4`** | **`[15, 13, 14]`** | **`42/54 (0.7778)`** | **`1.0000`** | **`0.3889`** | **`0.9444`** | **`6`** (`-60%`) | `3 / 10` | **`342`** | **`122.81`** |
+
+### Key Verified `GI-v0.2` Findings
+
+1. **New verified ceiling (`42/54 = 0.7778`, `2.00×` `BASE`):** `A8_COMP_DIV_SHIFT` (`M1 + M2 + M4`) lifted 3-seed later-generation accuracy from `21/54 (0.3889)` (`BASE`) and `38/54 (0.7037)` (`A4_COMP_DIV`) to **`42/54 (0.7778)`** (`+0.3889` over `BASE`, `+0.0741` over `A4`), while using fewer output tokens (`342` vs `347`) and reaching **`122.81` successes/1k output tokens** (`2.09×` `BASE`).
+2. **`G3` institutional-dogma bottleneck broken with zero `G2`/`G4` regression:** `G3` jumped from `0.1667` to **`0.2778`** (`A7`, `+67%` relative) and **`0.3889`** (`A8`, `+133%` relative, hitting `0.50` on seeds `20270201` and `20270203`), while `stale_memory_hits` dropped from `15` to **`4`** (`A7`) and **`6`** (`A8`) with **`0` false alarms** (`m4_shift_detections = 3` across 3 seeds).
+3. **Super-additive `M2 × M4` synergy:** Adding `M4` to `M1` alone gained `+2` tasks (`+0.0371`), whereas adding `M4` to `M1 + M2` gained **`+4` tasks (`+0.0741`)** — suspending stale pre-shift laws during `G3` compounds with cross-family diversity (`gemma-4-12b-it` + `qwen3-14b`) to explore uncorrelated alternatives.
+4. **Bit-for-bit control reproducibility:** `A1_COMPRESSION` (`34/54`) and `A4_COMP_DIV` (`38/54`) matched `GI-v0.1` results identically across all 3 seeds, confirming zero side effects on `GI-v0.1` presets.
+
+### Independent Audit Findings, Fixes, & Methodological Scope (`GI-v0.2` Hardening)
+
+An independent audit of `GI-v0.1` + `GI-v0.2` (`792` recorded GI decisions verified via prompt-digest reconstruction and SQLite replay) surfaced two concrete engineering bugs (now fixed in this branch) and three methodological boundaries that directly shape `GI-v0.3`:
+
+1. **Fixed — Partial-shift law restoration (`last_verified_gen`):** Previously, `ConceptualLawBook` judged suspension solely by origin `valid_since_gen`, which left unchanged laws permanently suspended even after re-confirmation in Gen 3+. `CompressedCausalLaw` now tracks `last_verified_gen` separately from `valid_since_gen` so unchanged laws re-confirmed at or after `suspected_shift_gen` are immediately restored.
+2. **Fixed — Verifier completeness & score recomputation:** `verify_gi_ablation_manifest` now rejects empty/missing `arms`, verifies non-zero SQLite and receipt counts against `calls` / `receipt_count`, and recomputes `calls`, `rare_later_total`, `rare_later_successes`, and `rare_accuracy_later` directly from SQLite `events` to catch any tampered summary metric.
+3. **Boundary — Non-apples-to-apples cloud reference:** The historical M3 cloud reference (`glm-5.3-Flash` / `glm-5.4 = 35/54 = 0.6481`) was measured on different seeds (`20270101–20270103`) and raw `CONTEXTGRAPH_TOPOLOGY` prompts without `M1` or `M4` (matching the deterministic optimal policy `72/72`). Comparing `A8 (42/54)` directly against `35/54` does **not** prove local models outperform cloud models under identical conditions.
+4. **Boundary — Symbolic rule control (`public_rule`):** In an exploratory read-only control reading only the visible `A1`/`A7` prompt instructions without any LLM, simple fixed-rank symbolic policies scored **`39/54`** on `A1` and **`41`, `43`, `45` / 54** (mean `43/54`, `stale = 3`) on `A7` — matching `A8` (`42/54`). This shows that in the current closed-vocabulary arena with immediate simulator-revealed truth after one failure, the institutional scaffold (`M1 + M4`) supplies most of the gain.
+5. **Next (`GI-v0.3`) priorities:** Unify evidence shuffle keys across arms (independent of `arm_name`), separate the unbridged-target collision guard from `M4`, include a mandatory `SYMBOLIC_RULE` control arm, and evaluate four regimes (stability, random failure noise without shift, partial shift, and variable-timing full shift) with delayed or incomplete feedback to isolate genuine LLM-plus-institution value.
