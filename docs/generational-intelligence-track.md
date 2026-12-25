@@ -90,4 +90,20 @@ Executed locally via Qantara + LM Studio (`127.0.0.1:1234`, RTX 3080 Ti `12 GB V
 1. **Beyond-baseline & above-cloud-reference performance with small local models:** `A4_COMP_DIV` (`M1 + M2`) lifted `gemma-4-12b-it` + `qwen3-14b` from `21/54 (0.3889)` to **`38/54 (0.7037)`** (`+0.3148`), surpassing the M3 cloud reference ceiling (`glm-5.3-Flash` / `glm-5.4` = `35/54 = 0.6481`) at `$0.00` cloud cost and nearly doubling token efficiency (`109.51` vs `58.66` successes/1k output tokens). `A6_FULL_GI` (`36/54 = 0.6667`) also surpassed the cloud reference while using the fewest output tokens (`340`).
 2. **Variance collapse via M1 Conceptual Compression:** Raw `BASE` swung wildly across seeds (`[14, 1, 6]`), whereas `A1_COMPRESSION` stabilized at `[12, 11, 11]` and `A4_COMP_DIV` at `[13, 13, 12]`, lifting post-shift recovery (`G4`) from `0.4444` to `0.8333` (`M1`) and **`0.9444` (`17/18`)** (`M1 + M2`).
 3. **Positive super-additive synergy between M1 and M2:** `Δ(M1) = +0.2407` and `Δ(M2) = +0.0370` sum to `+0.2778`, while observed `Δ(M1 + M2) = +0.3148` (**`+0.0370` positive synergy**). Cross-family diversity adds modest lift on noisy raw logs alone, but compounds sharply once M1 distills the ledger into clean conceptual laws.
-4. **Remaining bottleneck (`GI-v0.2` target):** `M3` (`v0.1` per-task prompt reframing) added slight lift alone (`+0.0370`) and trimmed stale hits in `A6` (`15 -> 13`), but caused mild prompt friction on top of `M1`. Meanwhile, all `M1` arms suffered an institutional-dogma lag during the exact shift generation (`G3 = 0.1667`, `stale = 13–15`). `GI-v0.2` will target this directly with a public-signal **Generation-Level Regime-Shift Detector** inside `ConceptualLawBook`.
+4. **Remaining bottleneck (`GI-v0.2` target):** `M3` (`v0.1` per-task prompt reframing) added slight lift alone (`+0.0370`) and trimmed stale hits in `A6` (`15 -> 13`), but caused mild prompt friction on top of `M1`. Meanwhile, all `M1` arms suffered an institutional-dogma lag during the exact shift generation (`G3 = 0.1667`, `stale = 13–15`). `GI-v0.2` targets this directly with a public-signal **Generation-Level Regime-Shift Detector (`M4`)** inside `ConceptualLawBook`.
+
+## 6. `GI-v0.2` — Generation-Level Regime-Shift Detector (`M4`)
+
+To break the `G3` institutional-dogma bottleneck without ground-truth leakage or extra calls, `GI-v0.2` adds an optional fourth orthogonal mechanism (`enable_shift_detector: bool = False`, default `False` to preserve full `GI-v0.1` backward compatibility):
+
+| Arm ID | M1 (Compression) | M2 (Diversity) | M3 (Reframing) | M4 (Shift Detector) | What It Isolates |
+|---|:---:|:---:|:---:|:---:|---|
+| `A7_COMP_SHIFT` | 1 | 0 | 0 | 1 | Marginal effect of `M4` on top of `M1` (`A7 − A1`) |
+| `A8_COMP_DIV_SHIFT` | 1 | 1 | 0 | 1 | `M4` combined with the `GI-v0.1` winner (`A8 − A4`) |
+
+### Mechanism Design (Zero Ground-Truth Leakage)
+
+1. **Public failure observation:** After each rare task outcome, `ConceptualLawBook.record_law_outcome(...)` checks whether the executed action matched an active pre-shift law (`valid_since_gen < current_generation`) and failed (`succeeded == False`).
+2. **Generation-level suspension:** Once failures against pre-shift active laws in a generation reach `shift_failure_threshold` (default `1`), `ConceptualLawBook` marks `suspected_shift_gen = generation`. Any law with `valid_since_gen < suspected_shift_gen` is immediately suspended (`is_law_suspended(law) == True`).
+3. **Prompt-level dogma break:** When `enable_shift_detector` is enabled and a symptom's active law is suspended, `build_gi_prompt` replaces `[ACTIVE LAW ... -> USE ACTION: X]` with `[SUSPECTED REGIME SHIFT at gen_X | PRIOR LAW SUSPENDED] DO NOT USE suspended pre-shift action: X`, instructing the model to avoid the stale pre-shift action and explore a fresh candidate.
+4. **Automatic post-shift restoration:** As soon as a new outcome in `generation >= suspected_shift_gen` is verified and distilled into `ConceptualLawBook`, its `valid_since_gen >= suspected_shift_gen` so `is_law_suspended` automatically becomes `False` and `M1` compression resumes at full strength.

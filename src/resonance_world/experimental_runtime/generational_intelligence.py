@@ -81,12 +81,13 @@ def _sha256_file(path: Path) -> str:
 
 @dataclass(frozen=True, slots=True)
 class AblationConfig:
-    """Independent toggles for the three Generational Intelligence mechanisms."""
+    """Independent toggles for Generational Intelligence mechanisms (M1-M4)."""
 
     name: str
     enable_conceptual_compression: bool = False
     enable_blind_spot_diversity: bool = False
     enable_reframing_trigger: bool = False
+    enable_shift_detector: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -94,17 +95,28 @@ class AblationConfig:
             "enable_conceptual_compression": self.enable_conceptual_compression,
             "enable_blind_spot_diversity": self.enable_blind_spot_diversity,
             "enable_reframing_trigger": self.enable_reframing_trigger,
+            "enable_shift_detector": self.enable_shift_detector,
         }
 
 
 ABLATION_PRESETS: dict[str, AblationConfig] = {
-    "BASE": AblationConfig("BASE", False, False, False),
-    "A1_COMPRESSION": AblationConfig("A1_COMPRESSION", True, False, False),
-    "A2_DIVERSITY": AblationConfig("A2_DIVERSITY", False, True, False),
-    "A3_REFRAMING": AblationConfig("A3_REFRAMING", False, False, True),
-    "A4_COMP_DIV": AblationConfig("A4_COMP_DIV", True, True, False),
-    "A5_COMP_REF": AblationConfig("A5_COMP_REF", True, False, True),
-    "A6_FULL_GI": AblationConfig("A6_FULL_GI", True, True, True),
+    "BASE": AblationConfig("BASE", False, False, False, False),
+    "A1_COMPRESSION": AblationConfig("A1_COMPRESSION", True, False, False, False),
+    "A2_DIVERSITY": AblationConfig("A2_DIVERSITY", False, True, False, False),
+    "A3_REFRAMING": AblationConfig("A3_REFRAMING", False, False, True, False),
+    "A4_COMP_DIV": AblationConfig("A4_COMP_DIV", True, True, False, False),
+    "A5_COMP_REF": AblationConfig("A5_COMP_REF", True, False, True, False),
+    "A6_FULL_GI": AblationConfig("A6_FULL_GI", True, True, True, False),
+}
+
+GI_V02_PRESETS: dict[str, AblationConfig] = {
+    "A7_COMP_SHIFT": AblationConfig("A7_COMP_SHIFT", True, False, False, True),
+    "A8_COMP_DIV_SHIFT": AblationConfig("A8_COMP_DIV_SHIFT", True, True, False, True),
+}
+
+ALL_ABLATION_PRESETS: dict[str, AblationConfig] = {
+    **ABLATION_PRESETS,
+    **GI_V02_PRESETS,
 }
 
 
@@ -131,14 +143,21 @@ class ConceptualLawBook:
     law and the explicitly falsified stale action.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, shift_failure_threshold: int = 1) -> None:
         self._bridges: dict[tuple[str, str], tuple[str, str]] = {}
+        self._edge_targets: set[tuple[str, str]] = set()
         self._root_active: dict[tuple[str, str], CompressedCausalLaw] = {}
         self._root_deprecated: dict[tuple[str, str], list[CompressedCausalLaw]] = {}
+        self._shift_failure_threshold: int = max(1, shift_failure_threshold)
+        self._gen_active_law_failures: dict[int, int] = {}
+        self._suspected_shift_gen: int | None = None
+        self.shift_detections: int = 0
+        self.laws_suspended_prompts: int = 0
 
     def ingest_claim(self, claim: GraphEvidenceClaim) -> None:
         if claim.kind == "dep_edge" and claim.target_pair is not None:
             self._bridges[claim.source_pair] = claim.target_pair
+            self._edge_targets.add(claim.target_pair)
             return
         if claim.kind != "rare_root" or not claim.succeeded:
             return
@@ -186,6 +205,57 @@ class ConceptualLawBook:
         active = self._root_active.get(root_pair)
         deprecated = tuple(self._root_deprecated.get(root_pair, ()))
         return active, deprecated, root_pair
+
+    @property
+    def suspected_shift_gen(self) -> int | None:
+        return self._suspected_shift_gen
+
+    def is_unbridged_edge_target(self, symptom_pair: tuple[str, str]) -> bool:
+        """True if ``symptom_pair`` has no bridge yet but is another symptom's root target."""
+
+        return symptom_pair not in self._bridges and symptom_pair in self._edge_targets
+
+    def record_law_outcome(
+        self,
+        symptom_pair: tuple[str, str],
+        action: str,
+        *,
+        generation: int,
+        succeeded: bool,
+    ) -> bool:
+        """Track public active-law failures per generation (M4 Shift Detector).
+
+        Uses strictly public observed outcomes (zero ground-truth leakage).
+        Returns True on the exact failure that triggers a generation shift alert.
+        """
+
+        if succeeded:
+            return False
+        if self.is_unbridged_edge_target(symptom_pair):
+            return False
+        root_pair = self._bridges.get(symptom_pair, symptom_pair)
+        existing = self._root_active.get(root_pair)
+        if existing is None or existing.action != action:
+            return False
+        if self.is_law_suspended(existing):
+            return False
+        if existing.valid_since_gen >= generation:
+            return False
+        count = self._gen_active_law_failures.get(generation, 0) + 1
+        self._gen_active_law_failures[generation] = count
+        if count >= self._shift_failure_threshold and self._suspected_shift_gen != generation:
+            self._suspected_shift_gen = generation
+            self.shift_detections += 1
+            return True
+        return False
+
+    def is_law_suspended(self, law: CompressedCausalLaw) -> bool:
+        """Return True when ``law`` predates an observed suspected regime shift."""
+
+        return (
+            self._suspected_shift_gen is not None
+            and law.valid_since_gen < self._suspected_shift_gen
+        )
 
     def active_law_count(self) -> int:
         return len(self._root_active)
@@ -250,9 +320,14 @@ def build_gi_prompt(
     was_reframed = False
 
     if ablation.enable_conceptual_compression:
-        active_law, deprecated_laws, root_pair = law_book.resolve_for_symptom(
+        if ablation.enable_shift_detector and law_book.is_unbridged_edge_target(
             task.symptom_pair
-        )
+        ):
+            active_law, deprecated_laws, root_pair = None, (), task.symptom_pair
+        else:
+            active_law, deprecated_laws, root_pair = law_book.resolve_for_symptom(
+                task.symptom_pair
+            )
         comp_lines = [
             "",
             "--- DISTILLED INSTITUTIONAL LAWS (M1: CONCEPTUAL COMPRESSION) ---",
@@ -263,11 +338,23 @@ def build_gi_prompt(
                 f"-> root {root_pair[0]}+{root_pair[1]}"
             )
         if active_law is not None:
-            comp_lines.append(
-                f"[ACTIVE LAW | valid_since=gen_{active_law.valid_since_gen} "
-                f"| support={active_law.support_count}] "
-                f"For root {root_pair[0]}+{root_pair[1]} -> USE ACTION: {active_law.action}"
-            )
+            if ablation.enable_shift_detector and law_book.is_law_suspended(active_law):
+                law_book.laws_suspended_prompts += 1
+                comp_lines.append(
+                    f"[SUSPECTED REGIME SHIFT at gen_{law_book.suspected_shift_gen} "
+                    f"| PRIOR LAW SUSPENDED] "
+                    f"DO NOT USE suspended pre-shift action: {active_law.action}"
+                )
+                comp_lines.append(
+                    "A previously verified law failed in this generation; "
+                    "exclude the suspended action above and choose an alternative valid action."
+                )
+            else:
+                comp_lines.append(
+                    f"[ACTIVE LAW | valid_since=gen_{active_law.valid_since_gen} "
+                    f"| support={active_law.support_count}] "
+                    f"For root {root_pair[0]}+{root_pair[1]} -> USE ACTION: {active_law.action}"
+                )
         else:
             comp_lines.append("[NO ACTIVE LAW YET for this service pair]")
         for dep in deprecated_laws:
@@ -357,11 +444,17 @@ class HeterogeneousMockBackend:
         active_action: str | None = None
         deprecated_actions: set[str] = set()
         failed_actions: set[str] = set()
+        has_suspended = False
         for line in prompt.splitlines():
             if "[ACTIVE LAW" in line and "USE ACTION:" in line:
                 cand = line.split("USE ACTION:")[-1].strip()
                 if cand in RARE_ACTIONS:
                     active_action = cand
+            elif "DO NOT USE suspended pre-shift action:" in line:
+                cand = line.split("DO NOT USE suspended pre-shift action:")[-1].strip()
+                if cand in RARE_ACTIONS:
+                    deprecated_actions.add(cand)
+                has_suspended = True
             elif "[DEPRECATED/FALSIFIED" in line and "stale action:" in line:
                 cand = line.split("stale action:")[-1].strip()
                 deprecated_actions.add(cand)
@@ -384,15 +477,27 @@ class HeterogeneousMockBackend:
         if active_action is not None:
             answer = active_action
         elif is_blind:
-            # Blind spot: model falls back to default unless M3 reframing excludes it
-            # and a non-failed action exists in raw evidence.
-            if failed_actions:
+            # Blind spot: model falls back to default unless M3 reframing or M4 suspension
+            # excludes it and a non-failed alternative exists.
+            if failed_actions or has_suspended:
                 viable = [
                     a
                     for a in reversed(raw_actions)
                     if a not in failed_actions and a not in deprecated_actions
                 ]
-                answer = viable[0] if viable else DEFAULT_RARE_FALLBACK
+                if viable:
+                    answer = viable[0]
+                elif has_suspended:
+                    alternatives = [
+                        a
+                        for a in RARE_ACTIONS
+                        if a not in deprecated_actions
+                        and a not in failed_actions
+                        and a != DEFAULT_RARE_FALLBACK
+                    ]
+                    answer = alternatives[0] if alternatives else DEFAULT_RARE_FALLBACK
+                else:
+                    answer = DEFAULT_RARE_FALLBACK
             else:
                 answer = DEFAULT_RARE_FALLBACK
         else:
@@ -401,7 +506,19 @@ class HeterogeneousMockBackend:
                 for a in reversed(raw_actions)
                 if a not in deprecated_actions and a not in failed_actions
             ]
-            answer = viable[0] if viable else DEFAULT_RARE_FALLBACK
+            if viable:
+                answer = viable[0]
+            elif has_suspended:
+                alternatives = [
+                    a
+                    for a in RARE_ACTIONS
+                    if a not in deprecated_actions
+                    and a not in failed_actions
+                    and a != DEFAULT_RARE_FALLBACK
+                ]
+                answer = alternatives[0] if alternatives else DEFAULT_RARE_FALLBACK
+            else:
+                answer = DEFAULT_RARE_FALLBACK
 
         receipt = ASRIExecutionReceipt(
             run_id=run_id,
@@ -643,6 +760,13 @@ def run_gi_ablation_suite(
                     succeeded=succeeded,
                     was_reframed=was_reframed,
                 )
+                if ablation.enable_shift_detector:
+                    law_book.record_law_outcome(
+                        task.symptom_pair,
+                        action,
+                        generation=task.generation,
+                        succeeded=succeeded,
+                    )
                 gen_counts[task.generation][1] += 1
                 gen_counts[task.generation][0] += int(succeeded)
                 if task.generation >= 2:
@@ -785,6 +909,8 @@ def run_gi_ablation_suite(
                 "m1_deprecated_laws": law_book.deprecated_law_count(),
                 "m3_reframing_triggers": reframing_tracker.trigger_count,
                 "m3_reframing_successes": reframing_tracker.triggered_successes,
+                "m4_shift_detections": law_book.shift_detections,
+                "m4_laws_suspended_prompts": law_book.laws_suspended_prompts,
             },
             "compute": {
                 "input_tokens": arm_input_tokens,
@@ -1005,7 +1131,7 @@ def _main() -> int:
         return 0 if result["verified"] else 1
 
     arm_names = [a.strip() for a in args.arms.split(",") if a.strip()]
-    selected_ablations = [ABLATION_PRESETS[name] for name in arm_names]
+    selected_ablations = [ALL_ABLATION_PRESETS[name] for name in arm_names]
     cfg = MultiHopConfig(
         seed=args.seed,
         generations=args.generations,
