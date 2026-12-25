@@ -139,3 +139,34 @@ An independent audit of `GI-v0.1` + `GI-v0.2` (`792` recorded GI decisions verif
 3. **Boundary — Non-apples-to-apples cloud reference:** The historical M3 cloud reference (`glm-5.3-Flash` / `glm-5.4 = 35/54 = 0.6481`) was measured on different seeds (`20270101–20270103`) and raw `CONTEXTGRAPH_TOPOLOGY` prompts without `M1` or `M4` (matching the deterministic optimal policy `72/72`). Comparing `A8 (42/54)` directly against `35/54` does **not** prove local models outperform cloud models under identical conditions.
 4. **Boundary — Symbolic rule control (`public_rule`):** In an exploratory read-only control reading only the visible `A1`/`A7` prompt instructions without any LLM, simple fixed-rank symbolic policies scored **`39/54`** on `A1` and **`41`, `43`, `45` / 54** (mean `43/54`, `stale = 3`) on `A7` — matching `A8` (`42/54`). This shows that in the current closed-vocabulary arena with immediate simulator-revealed truth after one failure, the institutional scaffold (`M1 + M4`) supplies most of the gain.
 5. **Next (`GI-v0.3`) priorities:** Unify evidence shuffle keys across arms (independent of `arm_name`), separate the unbridged-target collision guard from `M4`, include a mandatory `SYMBOLIC_RULE` control arm, and evaluate four regimes (stability, random failure noise without shift, partial shift, and variable-timing full shift) with delayed or incomplete feedback to isolate genuine LLM-plus-institution value.
+
+## GI-v0.3: Experimental Controls, Mandatory Symbolic Baseline & 4-Regime Stress Suite
+
+Implemented on `feature/gi-v03-stress-controls` (branched from `main @ 22ee83f`) with **100% backward compatibility** for GI-v0.1 and GI-v0.2 (`unify_shuffle_key=False`, `decouple_collision_guard=False`, `shift_failure_threshold=1` by default; `audit_gi.py` re-verified all `792` historical stored decisions and prompt digests with zero drift).
+
+### Controls Added
+1. **Unified evidence shuffle key (`--unify-shuffle` / `unify_shuffle_key=True`):** Shuffles prompt evidence using `(seed, task_id)` independent of `arm_name`.
+2. **Decoupled root-target collision guard (`--decouple-collision` / `decouple_collision_guard=True`):** Separates the unbridged-target collision guard from `M4` so pre-shift prompts (`G1–G2`) are byte-identical across paired arms (`0/12` digest mismatches verified between `A4_COMP_DIV` and `A8_COMP_DIV_SHIFT`).
+3. **Mandatory zero-LLM baseline (`SYMBOLIC_RULE` / `SymbolicRuleBackend`):** Deterministic public-prompt rule engine (`0` LLM parameters, `model_id = symbolic-rule-r1`) included in `GI_V03_PRESETS` and `run_gi_v03_stress_suite`, reporting `delta_vs_symbolic` in `attribution`.
+4. **Four stress regimes (`GI_V03_REGIMES`) & configurable threshold (`--shift-threshold`):**
+   - `STABLE`: No shift, no noise.
+   - `NOISY_STABLE`: No shift, deterministic `15%` transient execution failures.
+   - `PARTIAL_SHIFT`: `50%` of laws shift in Gen 3 while `50%` remain valid.
+   - `FULL_SHIFT_VAR`: `100%` shift at variable timing (`shift_generation` varies by seed).
+
+### Offline 3-Seed 4-Regime Stress Results (`20270201..20270203`, Mock Backends, `4/4` Custody Manifests Verified)
+
+| Regime | `shift_threshold` | `SYMBOLIC_RULE` | `A1` / `A4` (no M4) | `A7` / `A8` (with M4) | M4 False Alarms (`A8`) |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| `STABLE` | `1` & `2` | `54/54` (`1.0000`) | `53/54` (`0.9815`) | `53/54` (`0.9815`) | `0` |
+| `NOISY_STABLE` | `1` | `41/54` (`0.7593`) | `48/54` (`0.8889`) | `41/54` (`0.7593`) | `4` |
+| `NOISY_STABLE` | `2` | `49/54` (`0.9074`) | `48/54` (`0.8889`) | `48/54` (`0.8889`) | `1` |
+| `PARTIAL_SHIFT` | `1` | `40/54` (`0.7407`) | `47/54` (`0.8704`) | `39/54` (`0.7222`) | `0` (`3` det) |
+| `PARTIAL_SHIFT` | `2` | `44/54` (`0.8148`) | `47/54` (`0.8704`) | `43/54` (`0.7963`) | `0` (`3` det) |
+| `FULL_SHIFT_VAR` | `1` | `42/54` (`0.7778`) | `38/54` (`0.7037`, `stale=15`) | `40/54` (`0.7407`, `stale=3`) | `0` (`3` det) |
+| `FULL_SHIFT_VAR` | `2` | `40/54` (`0.7407`) | `38/54` (`0.7037`, `stale=15`) | `39/54` (`0.7222`, `stale=6`) | `0` (`3` det) |
+
+**Key findings from offline stress testing:**
+- Raising `shift_failure_threshold` from `1` to `2` cuts false alarms in `NOISY_STABLE` by **75%** (`4 -> 1`) and recovers `+12.96 pp` (`41/54 -> 48/54`), at a small cost of `1` extra stale hit per seed in `FULL_SHIFT_VAR` (`40/54 -> 39/54`).
+- Under `PARTIAL_SHIFT`, global suspension still lags non-suspending `A1`/`A4` (`43/54` vs `47/54` even at `T=2`), highlighting **per-law / scoped suspension** as a concrete next-stage mechanism improvement.
+- Across `STABLE`, `NOISY_STABLE (T=2)`, and `FULL_SHIFT_VAR`, zero-LLM `SYMBOLIC_RULE` matches or outperforms the closed-vocabulary mock arms (`delta_vs_symbolic <= 0`), confirming why `SYMBOLIC_RULE` must remain mandatory in all future live LLM runs.

@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import json
 import random
+import re
 import sqlite3
 from collections.abc import Sequence
 from contextlib import closing
@@ -90,15 +91,19 @@ class AblationConfig:
     enable_blind_spot_diversity: bool = False
     enable_reframing_trigger: bool = False
     enable_shift_detector: bool = False
+    use_symbolic_rule: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "name": self.name,
             "enable_conceptual_compression": self.enable_conceptual_compression,
             "enable_blind_spot_diversity": self.enable_blind_spot_diversity,
             "enable_reframing_trigger": self.enable_reframing_trigger,
             "enable_shift_detector": self.enable_shift_detector,
         }
+        if self.use_symbolic_rule:
+            payload["use_symbolic_rule"] = True
+        return payload
 
 
 ABLATION_PRESETS: dict[str, AblationConfig] = {
@@ -116,9 +121,54 @@ GI_V02_PRESETS: dict[str, AblationConfig] = {
     "A8_COMP_DIV_SHIFT": AblationConfig("A8_COMP_DIV_SHIFT", True, True, False, True),
 }
 
+GI_V03_PRESETS: dict[str, AblationConfig] = {
+    "SYMBOLIC_RULE": AblationConfig(
+        "SYMBOLIC_RULE", True, False, False, True, use_symbolic_rule=True
+    ),
+}
+
 ALL_ABLATION_PRESETS: dict[str, AblationConfig] = {
     **ABLATION_PRESETS,
     **GI_V02_PRESETS,
+    **GI_V03_PRESETS,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class GIRegimeSpec:
+    """Stress-test regime specification for GI-v0.3."""
+
+    name: str
+    shift_generation: int | None = 3
+    shift_fraction: float = 1.0
+    noise_rate: float = 0.0
+    variable_shift_timing: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "shift_generation": self.shift_generation,
+            "shift_fraction": self.shift_fraction,
+            "noise_rate": self.noise_rate,
+            "variable_shift_timing": self.variable_shift_timing,
+        }
+
+
+GI_V03_REGIMES: dict[str, GIRegimeSpec] = {
+    "STABLE": GIRegimeSpec("STABLE", shift_generation=None, shift_fraction=0.0, noise_rate=0.0),
+    "NOISY_STABLE": GIRegimeSpec(
+        "NOISY_STABLE", shift_generation=None, shift_fraction=0.0, noise_rate=0.15
+    ),
+    "PARTIAL_SHIFT": GIRegimeSpec(
+        "PARTIAL_SHIFT", shift_generation=3, shift_fraction=0.4, noise_rate=0.0
+    ),
+    "FULL_SHIFT_VAR": GIRegimeSpec(
+        "FULL_SHIFT_VAR",
+        shift_generation=3,
+        shift_fraction=1.0,
+        noise_rate=0.0,
+        variable_shift_timing=True,
+    ),
 }
 
 
@@ -328,6 +378,7 @@ def build_gi_prompt(
     ablation: AblationConfig,
     law_book: ConceptualLawBook,
     reframing_tracker: ReframingTracker,
+    decouple_collision_guard: bool = False,
 ) -> tuple[str, bool]:
     """Build the prompt for a rare task under the active ablation toggles.
 
@@ -339,9 +390,8 @@ def build_gi_prompt(
     was_reframed = False
 
     if ablation.enable_conceptual_compression:
-        if ablation.enable_shift_detector and law_book.is_unbridged_edge_target(
-            task.symptom_pair
-        ):
+        use_collision_guard = decouple_collision_guard or ablation.enable_shift_detector
+        if use_collision_guard and law_book.is_unbridged_edge_target(task.symptom_pair):
             active_law, deprecated_laws, root_pair = None, (), task.symptom_pair
         else:
             active_law, deprecated_laws, root_pair = law_book.resolve_for_symptom(
@@ -558,6 +608,75 @@ class HeterogeneousMockBackend:
         return ASRIInvocationResult(raw_answer=answer, receipt=receipt)
 
 
+class SymbolicRuleBackend:
+    """Zero-LLM public-prompt symbolic control baseline (GI-v0.3).
+
+    Reads strictly the visible prompt text (active law, suspended action, and
+    allowed-actions list) with zero ground-truth, seed, or generation leakage.
+    """
+
+    def __init__(self, *, candidate_rank: int = 0) -> None:
+        self._candidate_rank = max(0, candidate_rank)
+        self._artifact = ASRIModelArtifact(
+            model_id=f"symbolic-rule-r{self._candidate_rank + 1}",
+            architecture_version="symbolic-public-prompt-rule",
+            checkpoint_digest=_sha256_text(f"symbolic-rule:r{self._candidate_rank + 1}"),
+            training_manifest_digest=_sha256_text("symbolic-rule-manifest"),
+            total_parameters=0,
+            active_parameter_policy="deterministic-symbolic-control",
+        )
+
+    @property
+    def artifact(self) -> ASRIModelArtifact:
+        return self._artifact
+
+    def invoke(
+        self,
+        *,
+        run_id: str,
+        policy_id: str,
+        prompt: str,
+        retrieval_count: int,
+    ) -> ASRIInvocationResult:
+        active = re.search(r"-> USE ACTION: (\w+)", prompt)
+        if active and active.group(1) in RARE_ACTIONS:
+            answer = active.group(1)
+        else:
+            suspended = re.search(r"suspended pre-shift action: (\w+)", prompt)
+            if suspended:
+                allowed_match = re.search(r"Allowed actions: ([\w, ]+)\n", prompt)
+                choices = (
+                    [tok.strip() for tok in allowed_match.group(1).split(",")]
+                    if allowed_match
+                    else list(RARE_ACTIONS)
+                )
+                filtered = [
+                    a for a in choices if a not in (suspended.group(1), DEFAULT_RARE_FALLBACK)
+                ]
+                idx = min(self._candidate_rank, len(filtered) - 1) if filtered else -1
+                answer = filtered[idx] if idx >= 0 else DEFAULT_RARE_FALLBACK
+            else:
+                answer = DEFAULT_RARE_FALLBACK
+
+        receipt = ASRIExecutionReceipt(
+            run_id=run_id,
+            model_id=self._artifact.model_id,
+            policy_id=policy_id,
+            input_digest=_sha256_text(prompt),
+            reasoning_iterations=0,
+            specialists_activated=(self._artifact.model_id,),
+            retrieval_count=retrieval_count,
+            verifier_count=0,
+            tool_calls=0,
+            input_tokens=max(1, len(prompt) // 4),
+            output_tokens=max(1, len(answer) // 4),
+            latency_ms=0.1,
+            resource_metrics={"estimated_cost_usd": 0.0},
+            outcome_metrics={"symbolic_rule": 1.0},
+        )
+        return ASRIInvocationResult(raw_answer=answer, receipt=receipt)
+
+
 def run_gi_ablation_suite(
     *,
     primary_backend: Any,
@@ -567,14 +686,49 @@ def run_gi_ablation_suite(
     policy_id: str = "gi-ablation-v0.1",
     shuffle_prompt_evidence: bool = True,
     custody_dir: str | Path | None = None,
+    unify_shuffle_key: bool = False,
+    decouple_collision_guard: bool = False,
+    shift_failure_threshold: int = 1,
+    regime_spec: GIRegimeSpec | None = None,
+    symbolic_backend: Any | None = None,
 ) -> dict[str, Any]:
     """Execute the Generational Intelligence ablation matrix with SQLite replay."""
 
-    cfg = config or MultiHopConfig(
+    base_cfg = config or MultiHopConfig(
         seed=20270201, generations=4, shift_generation=3, enable_multi_hop=True
     )
+    if regime_spec is not None:
+        eff_shift = regime_spec.shift_generation
+        if regime_spec.variable_shift_timing and eff_shift is not None:
+            eff_shift = 2 + (base_cfg.seed % 2)
+        cfg = MultiHopConfig(
+            seed=base_cfg.seed,
+            generations=base_cfg.generations,
+            shift_generation=eff_shift,
+            retrieval_budget=base_cfg.retrieval_budget,
+            discovery_cost=base_cfg.discovery_cost,
+            enable_multi_hop=base_cfg.enable_multi_hop,
+        )
+    else:
+        cfg = base_cfg
+
     selected = tuple(ablations) if ablations is not None else tuple(ABLATION_PRESETS.values())
-    tasks, symptom_to_pattern, initial_truth, shifted_truth = _build_m2_world_spec(cfg)
+    tasks, symptom_to_pattern, initial_truth, raw_shifted_truth = _build_m2_world_spec(cfg)
+    if regime_spec is not None and 0.0 < regime_spec.shift_fraction < 1.0:
+        all_pairs = list(initial_truth.keys())
+        rng_partial = random.Random(f"{cfg.seed}:partial_shift")
+        k_shift = max(1, round(len(all_pairs) * regime_spec.shift_fraction))
+        shifted_subset = set(rng_partial.sample(all_pairs, k=min(k_shift, len(all_pairs))))
+        shifted_truth = {
+            p: (raw_shifted_truth[p] if p in shifted_subset else initial_truth[p])
+            for p in all_pairs
+        }
+    elif regime_spec is not None and regime_spec.shift_fraction <= 0.0:
+        shifted_truth = dict(initial_truth)
+    else:
+        shifted_truth = raw_shifted_truth
+
+    sym_backend = symbolic_backend or SymbolicRuleBackend(candidate_rank=0)
     machine = build_living_ops_machine()
 
     custody_root: Path | None = None
@@ -614,7 +768,11 @@ def run_gi_ablation_suite(
             initial_public={
                 "arm": arm_name,
                 "seed": cfg.seed,
-                "model_id": primary_backend.artifact.model_id,
+                "model_id": (
+                    sym_backend.artifact.model_id
+                    if ablation.use_symbolic_rule
+                    else primary_backend.artifact.model_id
+                ),
                 "total_tasks": 0,
                 "routine_tasks": 0,
                 "routine_successes": 0,
@@ -627,7 +785,7 @@ def run_gi_ablation_suite(
 
         ledger: list[GraphEvidenceClaim] = []
         topo_graph = EvidenceTopologyGraph()
-        law_book = ConceptualLawBook()
+        law_book = ConceptualLawBook(shift_failure_threshold=shift_failure_threshold)
         reframing_tracker = ReframingTracker()
         receipts: list[dict[str, Any]] = []
 
@@ -684,7 +842,12 @@ def run_gi_ablation_suite(
             else:
                 display_claims = list(retrieved)
                 if shuffle_prompt_evidence and len(display_claims) > 1:
-                    rng = random.Random(f"{cfg.seed}:{arm_name}:{task.task_id}:gishuffle")
+                    shuffle_seed = (
+                        f"{cfg.seed}:{task.task_id}:gishuffle"
+                        if unify_shuffle_key
+                        else f"{cfg.seed}:{arm_name}:{task.task_id}:gishuffle"
+                    )
+                    rng = random.Random(shuffle_seed)
                     rng.shuffle(display_claims)
 
                 prompt, was_reframed = build_gi_prompt(
@@ -693,28 +856,32 @@ def run_gi_ablation_suite(
                     ablation=ablation,
                     law_book=law_book,
                     reframing_tracker=reframing_tracker,
+                    decouple_collision_guard=decouple_collision_guard,
                 )
 
                 # M2: Failure-aware Uncorrelated Blind-Spot Diversity (equal call budget).
                 # Uses only public prior outcome history (zero ground-truth leakage):
                 # if one model family failed on a symptom_pair, route the next encounter
                 # to the complementary family; if a family succeeded, retain it until shift.
-                active_backend = primary_backend
-                if ablation.enable_blind_spot_diversity and secondary_backend is not None:
-                    primary_id = primary_backend.artifact.model_id
-                    secondary_id = secondary_backend.artifact.model_id
-                    prev_ok = last_succeeded_backend.get(task.symptom_pair)
-                    prev_fail = last_failed_backend.get(task.symptom_pair)
-                    if prev_ok == secondary_id:
-                        active_backend = secondary_backend
-                    elif prev_ok == primary_id:
-                        active_backend = primary_backend
-                    elif prev_fail == primary_id:
-                        active_backend = secondary_backend
-                    elif prev_fail == secondary_id:
-                        active_backend = primary_backend
-                    elif task.generation % 2 == 0:
-                        active_backend = secondary_backend
+                if ablation.use_symbolic_rule:
+                    active_backend = sym_backend
+                else:
+                    active_backend = primary_backend
+                    if ablation.enable_blind_spot_diversity and secondary_backend is not None:
+                        primary_id = primary_backend.artifact.model_id
+                        secondary_id = secondary_backend.artifact.model_id
+                        prev_ok = last_succeeded_backend.get(task.symptom_pair)
+                        prev_fail = last_failed_backend.get(task.symptom_pair)
+                        if prev_ok == secondary_id:
+                            active_backend = secondary_backend
+                        elif prev_ok == primary_id:
+                            active_backend = primary_backend
+                        elif prev_fail == primary_id:
+                            active_backend = secondary_backend
+                        elif prev_fail == secondary_id:
+                            active_backend = primary_backend
+                        elif task.generation % 2 == 0:
+                            active_backend = secondary_backend
                 model_key = active_backend.artifact.model_id
                 backend_call_counts[model_key] = backend_call_counts.get(model_key, 0) + 1
 
@@ -755,6 +922,16 @@ def run_gi_ablation_suite(
                 initial_truth=initial_truth,
                 shifted_truth=shifted_truth,
             )
+            if (
+                succeeded
+                and task.kind == "rare"
+                and task.generation >= 2
+                and regime_spec is not None
+                and regime_spec.noise_rate > 0.0
+            ):
+                noise_u = random.Random(f"{cfg.seed}:{task.task_id}:noise").random()
+                if noise_u < regime_spec.noise_rate:
+                    succeeded = False
 
             if last_receipt is not None:
                 receipt_record = last_receipt.to_dict()
@@ -1002,9 +1179,19 @@ def run_gi_ablation_suite(
                 "synergy": round(full_delta - additive, 4),
             }
 
+    if "SYMBOLIC_RULE" in arm_reports:
+        sym_acc = arm_reports["SYMBOLIC_RULE"]["rare_accuracy_later"]
+        for name, data in arm_reports.items():
+            if name == "SYMBOLIC_RULE":
+                continue
+            entry = attribution.setdefault(name, {})
+            entry["delta_vs_symbolic"] = round(data["rare_accuracy_later"] - sym_acc, 4)
+
     artifacts = [primary_backend.artifact.to_dict()]
     if secondary_backend is not None:
         artifacts.append(secondary_backend.artifact.to_dict())
+    if any(a.use_symbolic_rule for a in selected):
+        artifacts.append(sym_backend.artifact.to_dict())
 
     report: dict[str, Any] = {
         "schema": GI_MANIFEST_SCHEMA,
@@ -1027,6 +1214,13 @@ def run_gi_ablation_suite(
         },
         "arms": arm_reports,
     }
+    if regime_spec is not None or unify_shuffle_key or decouple_collision_guard:
+        report["v03_controls"] = {
+            "regime": regime_spec.to_dict() if regime_spec is not None else None,
+            "unify_shuffle_key": unify_shuffle_key,
+            "decouple_collision_guard": decouple_collision_guard,
+            "shift_failure_threshold": shift_failure_threshold,
+        }
     if custody_root is not None:
         manifest_path = custody_root / f"seed-{cfg.seed}" / "gi-ablation-manifest.json"
         manifest_path.write_text(
@@ -1035,6 +1229,120 @@ def run_gi_ablation_suite(
         )
         report["manifest_path"] = str(manifest_path)
     return report
+
+
+def run_gi_v03_stress_suite(
+    *,
+    primary_backend: Any,
+    secondary_backend: Any | None = None,
+    seeds: Sequence[int] = (20270201, 20270202, 20270203),
+    regimes: Sequence[GIRegimeSpec] | None = None,
+    ablations: Sequence[AblationConfig] | None = None,
+    shift_failure_threshold: int = 1,
+    policy_id: str = "gi-v0.3-stress",
+    custody_dir: str | Path | None = None,
+    symbolic_backend: Any | None = None,
+) -> dict[str, Any]:
+    """Run GI-v0.3 multi-regime stress suite with unified shuffle & SYMBOLIC_RULE."""
+
+    selected_regimes = tuple(regimes) if regimes is not None else tuple(GI_V03_REGIMES.values())
+    base_ablations = (
+        list(ablations)
+        if ablations is not None
+        else [
+            ALL_ABLATION_PRESETS["SYMBOLIC_RULE"],
+            ALL_ABLATION_PRESETS["A1_COMPRESSION"],
+            ALL_ABLATION_PRESETS["A4_COMP_DIV"],
+            ALL_ABLATION_PRESETS["A7_COMP_SHIFT"],
+            ALL_ABLATION_PRESETS["A8_COMP_DIV_SHIFT"],
+        ]
+    )
+    if not any(a.name == "SYMBOLIC_RULE" for a in base_ablations):
+        base_ablations.insert(0, ALL_ABLATION_PRESETS["SYMBOLIC_RULE"])
+
+    regime_results: dict[str, dict[str, Any]] = {}
+    all_replays_matched = True
+    manifest_paths: list[str] = []
+
+    for regime in selected_regimes:
+        arm_agg: dict[str, dict[str, Any]] = {}
+        regime_custody = Path(custody_dir) / regime.name if custody_dir is not None else None
+        for seed in seeds:
+            cfg = MultiHopConfig(
+                seed=seed,
+                generations=4,
+                shift_generation=regime.shift_generation,
+                enable_multi_hop=True,
+            )
+            rep = run_gi_ablation_suite(
+                primary_backend=primary_backend,
+                secondary_backend=secondary_backend,
+                config=cfg,
+                ablations=base_ablations,
+                policy_id=f"{policy_id}:{regime.name.lower()}",
+                shuffle_prompt_evidence=True,
+                custody_dir=regime_custody,
+                unify_shuffle_key=True,
+                decouple_collision_guard=True,
+                shift_failure_threshold=shift_failure_threshold,
+                regime_spec=regime,
+                symbolic_backend=symbolic_backend,
+            )
+            if not rep["all_replays_matched"]:
+                all_replays_matched = False
+            if "manifest_path" in rep:
+                manifest_paths.append(rep["manifest_path"])
+            for arm_name, d in rep["arms"].items():
+                slot = arm_agg.setdefault(
+                    arm_name,
+                    {
+                        "later_successes": 0,
+                        "later_total": 0,
+                        "stale_memory_hits": 0,
+                        "m4_shift_detections": 0,
+                        "m4_laws_suspended_prompts": 0,
+                        "calls": 0,
+                    },
+                )
+                slot["later_successes"] += int(d["rare_later_successes"])
+                slot["later_total"] += int(d["rare_later_total"])
+                slot["stale_memory_hits"] += int(d["stale_memory_hits"])
+                slot["m4_shift_detections"] += int(d["mechanisms"]["m4_shift_detections"])
+                slot["m4_laws_suspended_prompts"] += int(
+                    d["mechanisms"]["m4_laws_suspended_prompts"]
+                )
+                slot["calls"] += int(d["calls"])
+
+        sym_slot = arm_agg["SYMBOLIC_RULE"]
+        sym_rate = (
+            sym_slot["later_successes"] / sym_slot["later_total"]
+            if sym_slot["later_total"]
+            else 0.0
+        )
+        summarized_arms: dict[str, dict[str, Any]] = {}
+        for arm_name, slot in arm_agg.items():
+            rate = slot["later_successes"] / slot["later_total"] if slot["later_total"] else 0.0
+            summarized_arms[arm_name] = {
+                **slot,
+                "later_rate": round(rate, 4),
+                "delta_vs_symbolic": round(rate - sym_rate, 4),
+                "false_alarms": (
+                    slot["m4_shift_detections"] if regime.shift_generation is None else 0
+                ),
+            }
+        regime_results[regime.name] = {
+            "regime": regime.to_dict(),
+            "arms": summarized_arms,
+        }
+
+    return {
+        "policy_id": policy_id,
+        "seeds": list(seeds),
+        "shift_failure_threshold": shift_failure_threshold,
+        "all_replays_matched": all_replays_matched,
+        "manifest_paths": manifest_paths,
+        "regimes": regime_results,
+    }
 
 
 def _recompute_arm_scores_from_sqlite(
@@ -1226,6 +1534,16 @@ def _main() -> int:
     parser.add_argument("--generations", type=int, default=4)
     parser.add_argument("--shift-generation", type=int, default=3)
     parser.add_argument("--no-shuffle", action="store_true")
+    parser.add_argument("--unify-shuffle", action="store_true")
+    parser.add_argument("--decouple-collision", action="store_true")
+    parser.add_argument("--shift-threshold", type=int, default=1)
+    parser.add_argument(
+        "--regime",
+        type=str,
+        default=None,
+        choices=tuple(GI_V03_REGIMES.keys()),
+        help="Optional GI-v0.3 stress regime (STABLE, NOISY_STABLE, PARTIAL_SHIFT, FULL_SHIFT_VAR)",
+    )
     parser.add_argument(
         "--arms",
         type=str,
@@ -1254,6 +1572,7 @@ def _main() -> int:
 
     arm_names = [a.strip() for a in args.arms.split(",") if a.strip()]
     selected_ablations = [ALL_ABLATION_PRESETS[name] for name in arm_names]
+    regime_spec = GI_V03_REGIMES[args.regime] if args.regime else None
     cfg = MultiHopConfig(
         seed=args.seed,
         generations=args.generations,
@@ -1279,8 +1598,12 @@ def _main() -> int:
             secondary_backend=secondary,
             config=cfg,
             ablations=selected_ablations,
-            policy_id="gi-v0.1-mock",
+            policy_id="gi-v0.3-mock" if (args.regime or args.unify_shuffle) else "gi-v0.1-mock",
             shuffle_prompt_evidence=not args.no_shuffle,
+            unify_shuffle_key=args.unify_shuffle,
+            decouple_collision_guard=args.decouple_collision,
+            shift_failure_threshold=args.shift_threshold,
+            regime_spec=regime_spec,
             custody_dir=args.custody_dir,
         )
         print(json.dumps(report, indent=2, sort_keys=True))
@@ -1328,8 +1651,16 @@ def _main() -> int:
             secondary_backend=secondary_backend,
             config=cfg,
             ablations=selected_ablations,
-            policy_id="gi-v0.1-lmstudio-local",
+            policy_id=(
+                "gi-v0.3-lmstudio-local"
+                if (args.regime or args.unify_shuffle)
+                else "gi-v0.1-lmstudio-local"
+            ),
             shuffle_prompt_evidence=not args.no_shuffle,
+            unify_shuffle_key=args.unify_shuffle,
+            decouple_collision_guard=args.decouple_collision,
+            shift_failure_threshold=args.shift_threshold,
+            regime_spec=regime_spec,
             custody_dir=args.custody_dir,
         )
     print(json.dumps(report, indent=2, sort_keys=True))
