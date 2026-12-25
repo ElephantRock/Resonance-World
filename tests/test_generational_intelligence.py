@@ -564,3 +564,60 @@ def test_gi_v03_per_law_suspension_isolates_failed_laws_and_improves_partial_shi
     g_part = g_suite["regimes"]["PARTIAL_SHIFT"]["arms"]["A8_COMP_DIV_SHIFT"]["later_rate"]
     p_part = p_suite["regimes"]["PARTIAL_SHIFT"]["arms"]["A8_COMP_DIV_SHIFT"]["later_rate"]
     assert p_part > g_part
+
+
+def test_gi_v03_escalating_suspension_starts_per_law_then_escalates_global() -> None:
+    """escalating suspends only the 1st failing law, then escalates globally on 2nd distinct law."""
+
+    book = ConceptualLawBook(shift_failure_threshold=2, suspension_scope="escalating")
+    pairs = [
+        (("auth", "gateway"), "quarantine_shard"),
+        (("billing", "storage"), "rollback_epoch"),
+        (("search", "cache"), "drain_replica"),
+    ]
+    for seq, (root, act) in enumerate(pairs):
+        book.ingest_claim(
+            GraphEvidenceClaim(f"g1_{seq}", seq, 1, "rare_root", root, None, act, True)
+        )
+
+    # 1st failure (pair 0): ONLY pair 0 suspended; pairs 1 & 2 remain active; no global escalation.
+    assert book.record_law_outcome(pairs[0][0], pairs[0][1], generation=3, succeeded=False) is True
+    law0, _, _ = book.resolve_for_symptom(pairs[0][0])
+    law1, _, _ = book.resolve_for_symptom(pairs[1][0])
+    law2, _, _ = book.resolve_for_symptom(pairs[2][0])
+    assert law0 is not None and book.is_law_suspended(law0) is True
+    assert law1 is not None and book.is_law_suspended(law1) is False
+    assert law2 is not None and book.is_law_suspended(law2) is False
+    assert book.suspected_shift_gen is None
+    assert book.shift_detections == 0
+
+    # 2nd distinct law fails (pair 1) in Gen 3 -> escalates globally, suspending pair 2 as well.
+    assert book.record_law_outcome(pairs[1][0], pairs[1][1], generation=3, succeeded=False) is True
+    assert book.suspected_shift_gen == 3
+    assert book.shift_detections == 1
+    assert book.is_law_suspended(law1) is True
+    assert book.is_law_suspended(law2) is True
+
+    # Re-confirming unchanged pair 2 in Gen 3 restores it cleanly.
+    book.ingest_claim(
+        GraphEvidenceClaim("g3_2", 20, 3, "rare_root", pairs[2][0], None, pairs[2][1], True)
+    )
+    law2_after, _, _ = book.resolve_for_symptom(pairs[2][0])
+    assert law2_after is not None and book.is_law_suspended(law2_after) is False
+
+    # 4-regime offline stress check with escalating scope.
+    cfg = MultiHopConfig(seed=20270201, generations=4, shift_generation=3, enable_multi_hop=True)
+    _, symptom_to_pattern, _, _ = _build_m2_world_spec(cfg)
+    all_pairs = list(symptom_to_pattern.keys())
+    primary = HeterogeneousMockBackend(model_id="mock-alpha", blind_pairs=frozenset(all_pairs[:3]))
+    secondary = HeterogeneousMockBackend(model_id="mock-beta", blind_pairs=frozenset(all_pairs[3:]))
+    e_suite = run_gi_v03_stress_suite(
+        primary_backend=primary,
+        secondary_backend=secondary,
+        seeds=(20270201,),
+        shift_failure_threshold=2,
+        suspension_scope="escalating",
+    )
+    assert e_suite["all_replays_matched"] is True
+    assert e_suite["suspension_scope"] == "escalating"
+    assert e_suite["regimes"]["STABLE"]["arms"]["A8_COMP_DIV_SHIFT"]["false_alarms"] == 0

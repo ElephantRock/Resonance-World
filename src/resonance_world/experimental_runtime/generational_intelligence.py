@@ -202,9 +202,10 @@ class ConceptualLawBook:
         shift_failure_threshold: int = 1,
         suspension_scope: str = "global",
     ) -> None:
-        if suspension_scope not in ("global", "per_law"):
+        if suspension_scope not in ("global", "per_law", "escalating"):
             raise ValueError(
-                f"suspension_scope must be 'global' or 'per_law', got {suspension_scope!r}"
+                "suspension_scope must be 'global', 'per_law', or 'escalating', "
+                f"got {suspension_scope!r}"
             )
         self._bridges: dict[tuple[str, str], tuple[str, str]] = {}
         self._edge_targets: set[tuple[str, str]] = set()
@@ -213,6 +214,7 @@ class ConceptualLawBook:
         self._shift_failure_threshold: int = max(1, shift_failure_threshold)
         self._suspension_scope: str = suspension_scope
         self._gen_active_law_failures: dict[int, int] = {}
+        self._gen_failed_roots: dict[int, set[tuple[str, str]]] = {}
         self._root_law_failures: dict[tuple[str, str], dict[int, int]] = {}
         self._root_suspended_gen: dict[tuple[str, str], int] = {}
         self._suspected_shift_gen: int | None = None
@@ -331,6 +333,19 @@ class ConceptualLawBook:
                 self.shift_detections += 1
                 return True
             return False
+        if self._suspension_scope == "escalating":
+            triggered = False
+            if self._root_suspended_gen.get(root_pair) != generation:
+                self._root_suspended_gen[root_pair] = generation
+                triggered = True
+            failed_roots = self._gen_failed_roots.setdefault(generation, set())
+            failed_roots.add(root_pair)
+            escalate_at = max(2, self._shift_failure_threshold)
+            if len(failed_roots) >= escalate_at and self._suspected_shift_gen != generation:
+                self._suspected_shift_gen = generation
+                self.shift_detections += 1
+                return True
+            return triggered
         count = self._gen_active_law_failures.get(generation, 0) + 1
         self._gen_active_law_failures[generation] = count
         if count >= self._shift_failure_threshold and self._suspected_shift_gen != generation:
@@ -344,6 +359,12 @@ class ConceptualLawBook:
 
         if self._suspension_scope == "per_law":
             return self._root_suspended_gen.get(law.root_pair)
+        if self._suspension_scope == "escalating":
+            per_gen = self._root_suspended_gen.get(law.root_pair)
+            glob_gen = self._suspected_shift_gen
+            if per_gen is not None and glob_gen is not None:
+                return max(per_gen, glob_gen)
+            return per_gen if per_gen is not None else glob_gen
         return self._suspected_shift_gen
 
     def is_law_suspended(self, law: CompressedCausalLaw) -> bool:
@@ -1581,7 +1602,7 @@ def _main() -> int:
     parser.add_argument("--shift-threshold", type=int, default=1)
     parser.add_argument(
         "--suspension-scope",
-        choices=("global", "per_law"),
+        choices=("global", "per_law", "escalating"),
         default="global",
     )
     parser.add_argument(
