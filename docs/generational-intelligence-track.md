@@ -107,3 +107,25 @@ To break the `G3` institutional-dogma bottleneck without ground-truth leakage or
 2. **Generation-level suspension:** Once failures against pre-shift active laws in a generation reach `shift_failure_threshold` (default `1`), `ConceptualLawBook` marks `suspected_shift_gen = generation`. Any law with `valid_since_gen < suspected_shift_gen` is immediately suspended (`is_law_suspended(law) == True`).
 3. **Prompt-level dogma break:** When `enable_shift_detector` is enabled and a symptom's active law is suspended, `build_gi_prompt` replaces `[ACTIVE LAW ... -> USE ACTION: X]` with `[SUSPECTED REGIME SHIFT at gen_X | PRIOR LAW SUSPENDED] DO NOT USE suspended pre-shift action: X`, instructing the model to avoid the stale pre-shift action and explore a fresh candidate.
 4. **Automatic post-shift restoration:** As soon as a new outcome in `generation >= suspected_shift_gen` is verified and distilled into `ConceptualLawBook`, its `valid_since_gen >= suspected_shift_gen` so `is_law_suspended` automatically becomes `False` and `M1` compression resumes at full strength.
+5. **False-alarm & collision guards:** Already-suspended laws (`is_law_suspended(existing)`) never re-trigger shift alerts in later generations, and `is_unbridged_edge_target(symptom_pair)` prevents unbridged 2-hop symptoms from colliding with another symptom's `root_pair` law.
+
+### Verified 3-Seed Live Ablation Results (`GI-v0.2`, 2026-12-25)
+
+Executed locally via Qantara + LM Studio (`127.0.0.1:1234`, RTX 3080 Ti `12 GB VRAM`, `$0.00` cloud cost, `4251.8s`) across **3 seeds** (`20270201`, `20270202`, `20270203`) using `gemma-4-12b-it` (primary, `RB=0`) and `qwen3-14b` (secondary, `RB=0`), `--max-new-tokens 128`, `--request-timeout 300`, `--disable-thinking`:
+
+- **Total live calls:** `288` (`96` per seed, `72` per arm across 3 seeds), **`0/288` malformed responses**.
+- **Offline cryptographic verification (`--verify-only`):** `3/3` manifests **`verified: true`**, `mismatches: []`, `12/12` SQLite replays matched, `288/288` receipts verified.
+
+| Arm | Mechanisms | Per-Seed Later (`s1, s2, s3` / 18) | Total Later (`G2–G4`) | `G2` | Shift Gen (`G3`) | Post-Shift (`G4`) | Stale Hits | `M4` Det / Susp | Out Tokens | Succ / 1k Out |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `A1_COMPRESSION` | `M1` | `[12, 11, 11]` | `34/54 (0.6296)` | `0.8889` | `0.1667` | `0.8333` | `15` | `0 / 0` | `359` | `94.71` |
+| `A4_COMP_DIV` | `M1 + M2` | `[13, 13, 12]` | `38/54 (0.7037)` | `1.0000` | `0.1667` | `0.9444` | `15` | `0 / 0` | `347` | `109.51` |
+| **`A7_COMP_SHIFT`** | **`M1 + M4`** | `[13, 11, 12]` | **`36/54 (0.6667)`** | `0.8889` | **`0.2778`** | `0.8333` | **`4`** (`-73%`) | `3 / 11` | `358` | `100.56` |
+| **`A8_COMP_DIV_SHIFT`** | **`M1 + M2 + M4`** | **`[15, 13, 14]`** | **`42/54 (0.7778)`** | **`1.0000`** | **`0.3889`** | **`0.9444`** | **`6`** (`-60%`) | `3 / 10` | **`342`** | **`122.81`** |
+
+### Key Verified `GI-v0.2` Findings
+
+1. **New verified ceiling (`42/54 = 0.7778`, `2.00×` `BASE`):** `A8_COMP_DIV_SHIFT` (`M1 + M2 + M4`) lifted 3-seed later-generation accuracy from `21/54 (0.3889)` (`BASE`) and `38/54 (0.7037)` (`A4_COMP_DIV`) to **`42/54 (0.7778)`** (`+0.3889` over `BASE`, `+0.0741` over `A4`, and **`+0.1297`** above the M3 cloud reference `glm-5.3-Flash` / `glm-5.4 = 35/54 = 0.6481`), while using fewer output tokens (`342` vs `347`) and reaching **`122.81` successes/1k output tokens** (`2.09×` `BASE`).
+2. **`G3` institutional-dogma bottleneck broken with zero `G2`/`G4` regression:** `G3` jumped from `0.1667` to **`0.2778`** (`A7`, `+67%` relative) and **`0.3889`** (`A8`, `+133%` relative, hitting `0.50` on seeds `20270201` and `20270203`), while `stale_memory_hits` dropped from `15` to **`4`** (`A7`) and **`6`** (`A8`) with **`0` false alarms** (`m4_shift_detections = 3` across 3 seeds).
+3. **Super-additive `M2 × M4` synergy:** Adding `M4` to `M1` alone gained `+2` tasks (`+0.0371`), whereas adding `M4` to `M1 + M2` gained **`+4` tasks (`+0.0741`)** — suspending stale pre-shift laws during `G3` compounds with cross-family diversity (`gemma-4-12b-it` + `qwen3-14b`) to explore uncorrelated alternatives.
+4. **Bit-for-bit control reproducibility:** `A1_COMPRESSION` (`34/54`) and `A4_COMP_DIV` (`38/54`) matched `GI-v0.1` results identically across all 3 seeds, confirming zero side effects on `GI-v0.1` presets.
