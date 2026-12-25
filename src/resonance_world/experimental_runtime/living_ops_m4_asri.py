@@ -688,6 +688,7 @@ class LMStudioOpenAIBackend:
         }
         if self._disable_thinking:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
+            payload["reasoning_effort"] = "none"
         body = json.dumps(payload).encode("utf-8")
         headers = {
             "Content-Type": "application/json",

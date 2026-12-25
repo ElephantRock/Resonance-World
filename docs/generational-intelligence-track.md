@@ -1,0 +1,93 @@
+# Generational Intelligence Track (`GI-v0.1`) — Mechanism Ablation Charter
+
+**Branch:** `feature/generational-intelligence-track` (from `main` @ `a5359b1`)  
+**Date:** 2026-12-25  
+**Status:** Track Opened — Offline Ablation Harness Implemented & Verified (`$0.00` compute)
+
+## 1. Core Research Question
+
+> Can small local models (`12B–14B`, `Reasoning Budget = 0`) paired with structured generational mechanisms in `Resonance-World` solve multi-hop, regime-shifting problems beyond their individual baseline ceiling (`gemma-4-12b-it` `0.4259`, `qwen3-14b` `0.3889`), and **which specific mechanism drives the gain**?
+
+Rather than treating "multi-generation intelligence" as a black box, `GI-v0.1` isolates **three orthogonal, independently toggleable mechanisms** modeled on human cultural/scientific accumulation:
+
+| Code | Mechanism | Toggle Flag | Core Hypothesis |
+|---|---|---|---|
+| **M1** | **Conceptual Compression** | `enable_conceptual_compression` | Distilling raw incident logs into falsifiable 2-hop causal laws (`ConceptualLawBook`) and explicitly deprecating falsified laws after regime shifts reduces noise and `stale_memory_hits`. |
+| **M2** | **Uncorrelated Blind-Spot Diversity** | `enable_blind_spot_diversity` | Rotating independent model families (`gemma-4-12b-it` + `qwen3-14b`) under an identical call budget breaks correlated single-model blind spots (e.g., `seed=20270203` vs `20270202`). |
+| **M3** | **Problem Reframing Trigger** | `enable_reframing_trigger` | Triggering an explicit assumption-breaking decomposition prompt after observed failures prevents small models from repeating stale frames without adding extra calls. |
+
+## 2. Controlled 7-Arm Ablation Matrix
+
+Every arm runs the exact same `MultiHopConfig` task stream, seed, retrieval cap (`k=4`), total live call count (`24` rare calls/seed/arm), and `KernelStore` SQLite replay:
+
+| Arm ID | M1 (Compression) | M2 (Diversity) | M3 (Reframing) | What It Isolates |
+|---|:---:|:---:|:---:|---|
+| `BASE` | 0 | 0 | 0 | Exact M4 `CONTEXTGRAPH_TOPOLOGY` baseline (single model, raw claims) |
+| `A1_COMPRESSION` | 1 | 0 | 0 | Marginal effect of M1 (`Δ_M1 = A1 − BASE`) |
+| `A2_DIVERSITY` | 0 | 1 | 0 | Marginal effect of M2 (`Δ_M2 = A2 − BASE`) |
+| `A3_REFRAMING` | 0 | 0 | 1 | Marginal effect of M3 (`Δ_M3 = A3 − BASE`) |
+| `A4_COMP_DIV` | 1 | 1 | 0 | Interaction between compressed laws & cross-family diversity |
+| `A5_COMP_REF` | 1 | 0 | 1 | Interaction between law invalidation & problem reframing |
+| `A6_FULL_GI` | 1 | 1 | 1 | Full stack lift (`Δ_FULL`) & synergy (`Δ_FULL − (Δ_M1 + Δ_M2 + Δ_M3)`) |
+
+## 3. Non-Negotiable Scientific Controls
+
+1. **Zero ground-truth leakage:** `ConceptualLawBook` (M1) and `ReframingTracker` (M3) read strictly from public observed outcomes already recorded in the arm's own ledger—never from sealed `initial_truth` or `shifted_truth`.
+2. **Equal call budget:** Enabling M2 (`enable_blind_spot_diversity`) routes calls across primary and secondary backends without increasing total calls per arm (`24` rare calls/seed).
+3. **Transparent denominator & offline verification:** Every arm persists `kernel.sqlite`, `receipts.jsonl`, and `gi-ablation-manifest.json` verified offline via `--verify-only` (`verified: true`, `mismatches: []`), tracking `malformed_responses`, `stale_memory_hits`, `post_shift_rare_rate`, and `successes_per_1k_output_tokens`.
+4. **Strict boundary preservation:** Lives inside `src/resonance_world/experimental_runtime/generational_intelligence.py`; never modifies frozen `v0.1` artifacts or production `observer-only` boundaries.
+
+## 4. Running the Ablation Suite
+
+Offline deterministic mock ablation (all 7 arms, `$0.00`, zero GPU):
+
+```bash
+python -m resonance_world.experimental_runtime.generational_intelligence \
+  --mode mock \
+  --seed 20270201 \
+  --custody-dir "/abs/path/to/gi_mock_ablation"
+```
+
+Live local LM Studio ablation (`gemma-4-12b-it` primary + `qwen3-14b` secondary, `RB=0`, `$0.00` cloud cost):
+
+```bash
+python -m resonance_world.experimental_runtime.generational_intelligence \
+  --mode openai-local \
+  --host 127.0.0.1 --port 1234 \
+  --primary-model gemma-4-12b-it --primary-params 12000000000 \
+  --secondary-model qwen3-14b --secondary-params 14000000000 \
+  --seed 20270201 --max-new-tokens 128 --disable-thinking \
+  --custody-dir "/abs/path/to/gi_live_ablation"
+```
+
+Offline cryptographic verification:
+
+```bash
+python -m resonance_world.experimental_runtime.generational_intelligence \
+  --verify-only \
+  --manifest "/abs/path/to/gi_live_ablation/seed-20270201/gi-ablation-manifest.json"
+```
+
+## 5. Verified 3-Seed Live Ablation Results (`GI-v0.1`, 2026-12-25)
+
+Executed locally via Qantara + LM Studio (`127.0.0.1:1234`, RTX 3080 Ti `12 GB VRAM`, `$0.00` cloud cost) across **3 seeds** (`20270201`, `20270202`, `20270203`) using **`gemma-4-12b-it`** (primary, `Q4_K_M`, `RB=0` via `reasoning_effort="none"`) and **`qwen3-14b`** (secondary, `Q4_K_M`, `RB=0` via `chat_template_kwargs.enable_thinking=False`), `--max-new-tokens 128`, `--request-timeout 300`:
+
+- **Total live calls:** `504` (`168` per seed, `72` per arm across 3 seeds), **`0/504` malformed responses**.
+- **Offline cryptographic verification (`--verify-only`):** `3/3` manifests **`verified: true`**, `mismatches: []`, `21/21` SQLite replays matched, `504/504` receipts verified.
+
+| Arm | Mechanisms | Per-Seed Later (`s1, s2, s3` / 18) | Total Later (`G2–G4`) | Delta vs `BASE` | Pre-Shift (`G1–G2`) | Shift Gen (`G3`) | Post-Shift (`G4`) | Stale Hits | Out Tokens | Succ / 1k Out |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `BASE` | Baseline (M4) | `[14, 1, 6]` | `21/54 (0.3889)` | `0.0000` | `0.3889` | `0.2222` | `0.4444` | `8` | `358` | `58.66` |
+| `A2_DIVERSITY` | `M2` only | `[13, 5, 5]` | `23/54 (0.4259)` | `+0.0370` | `0.4722` | `0.2222` | `0.3333` | `10` | `352` | `65.34` |
+| `A3_REFRAMING` | `M3` only | `[12, 4, 7]` | `23/54 (0.4259)` | `+0.0370` | `0.4167` | `0.1667` | `0.5556` | `10` | `362` | `63.54` |
+| `A5_COMP_REF` | `M1 + M3` | `[12, 10, 11]` | `33/54 (0.6111)` | `+0.2222` | `0.6111` | `0.1667` | `0.8333` | `15` | `360` | `91.67` |
+| `A1_COMPRESSION` | `M1` only | `[12, 11, 11]` | `34/54 (0.6296)` | `+0.2407` | `0.6389` | `0.1667` | `0.8333` | `15` | `359` | `94.71` |
+| `A6_FULL_GI` | `M1 + M2 + M3` | `[13, 12, 11]` | `36/54 (0.6667)` | `+0.2778` | `0.6667` | `0.1667` | `0.9444` | `13` | `340` | `105.88` |
+| **`A4_COMP_DIV`** | **`M1 + M2`** | **`[13, 13, 12]`** | **`38/54 (0.7037)`** | **`+0.3148`** | `0.6111` | `0.1667` | **`0.9444`** | `15` | `347` | **`109.51`** |
+
+### Key Verified Findings
+
+1. **Beyond-baseline & above-cloud-reference performance with small local models:** `A4_COMP_DIV` (`M1 + M2`) lifted `gemma-4-12b-it` + `qwen3-14b` from `21/54 (0.3889)` to **`38/54 (0.7037)`** (`+0.3148`), surpassing the M3 cloud reference ceiling (`glm-5.3-Flash` / `glm-5.4` = `35/54 = 0.6481`) at `$0.00` cloud cost and nearly doubling token efficiency (`109.51` vs `58.66` successes/1k output tokens). `A6_FULL_GI` (`36/54 = 0.6667`) also surpassed the cloud reference while using the fewest output tokens (`340`).
+2. **Variance collapse via M1 Conceptual Compression:** Raw `BASE` swung wildly across seeds (`[14, 1, 6]`), whereas `A1_COMPRESSION` stabilized at `[12, 11, 11]` and `A4_COMP_DIV` at `[13, 13, 12]`, lifting post-shift recovery (`G4`) from `0.4444` to `0.8333` (`M1`) and **`0.9444` (`17/18`)** (`M1 + M2`).
+3. **Positive super-additive synergy between M1 and M2:** `Δ(M1) = +0.2407` and `Δ(M2) = +0.0370` sum to `+0.2778`, while observed `Δ(M1 + M2) = +0.3148` (**`+0.0370` positive synergy**). Cross-family diversity adds modest lift on noisy raw logs alone, but compounds sharply once M1 distills the ledger into clean conceptual laws.
+4. **Remaining bottleneck (`GI-v0.2` target):** `M3` (`v0.1` per-task prompt reframing) added slight lift alone (`+0.0370`) and trimmed stale hits in `A6` (`15 -> 13`), but caused mild prompt friction on top of `M1`. Meanwhile, all `M1` arms suffered an institutional-dogma lag during the exact shift generation (`G3 = 0.1667`, `stale = 13–15`). `GI-v0.2` will target this directly with a public-signal **Generation-Level Regime-Shift Detector** inside `ConceptualLawBook`.

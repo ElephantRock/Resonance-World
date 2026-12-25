@@ -1,0 +1,1092 @@
+"""Generational Intelligence Track (GI-v0.1) — Mechanism Ablation Harness.
+
+Tests whether small local models paired with three independently toggleable
+generational mechanisms outperform their single-model baseline on multi-hop,
+regime-shifting tasks, with full KernelStore SQLite replay and offline verification:
+
+- M1 (``enable_conceptual_compression``): Distills raw observed claims into
+  falsifiable causal laws (``ConceptualLawBook``) and explicitly marks
+  contradicted laws as ``DEPRECATED`` after regime shifts.
+- M2 (``enable_blind_spot_diversity``): Rotates calls across two independent
+  model backends under a strictly equal call budget to break correlated
+  single-model blind spots.
+- M3 (``enable_reframing_trigger``): Triggers an assumption-breaking
+  decomposition prompt after observed failures on a service pair.
+
+All mechanisms consume strictly public observed outcomes (zero truth leakage)
+and remain isolated inside ``experimental_runtime``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import random
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from resonance_world.experimental_runtime.kernel import (
+    WorldKernel,
+    public_state_sha256,
+)
+from resonance_world.experimental_runtime.living_ops import (
+    ROUTINE_ACTION,
+    build_living_ops_machine,
+)
+from resonance_world.experimental_runtime.living_ops_live import (
+    DEFAULT_RARE_FALLBACK,
+    parse_rare_action,
+)
+from resonance_world.experimental_runtime.living_ops_live import (
+    VALID_RARE_ACTIONS as RARE_ACTIONS,
+)
+from resonance_world.experimental_runtime.living_ops_m2 import (
+    EvidenceTopologyGraph,
+    GraphEvidenceClaim,
+    MultiHopConfig,
+    MultiHopTask,
+    _build_m2_world_spec,
+    _escaped_claim_id,
+    _evaluate_m2_action,
+    _retrieve_m2_evidence,
+)
+from resonance_world.experimental_runtime.living_ops_m2_live import (
+    build_m2_rare_prompt,
+)
+from resonance_world.experimental_runtime.living_ops_m4_asri import (
+    ASRI_CONTRACT_VERSION,
+    ASRIExecutionReceipt,
+    ASRIInvocationResult,
+    ASRIModelArtifact,
+    LMStudioOpenAIBackend,
+    receipt_from_asri_dict,
+)
+from resonance_world.experimental_runtime.replay import replay_branch
+from resonance_world.experimental_runtime.store import KernelStore
+
+GI_MANIFEST_SCHEMA = "generational-intelligence-v0.1-ablation-manifest"
+GI_ARENA_SCENARIO_ID = "living-ops-v0.2-m2-multihop"
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class AblationConfig:
+    """Independent toggles for the three Generational Intelligence mechanisms."""
+
+    name: str
+    enable_conceptual_compression: bool = False
+    enable_blind_spot_diversity: bool = False
+    enable_reframing_trigger: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "enable_conceptual_compression": self.enable_conceptual_compression,
+            "enable_blind_spot_diversity": self.enable_blind_spot_diversity,
+            "enable_reframing_trigger": self.enable_reframing_trigger,
+        }
+
+
+ABLATION_PRESETS: dict[str, AblationConfig] = {
+    "BASE": AblationConfig("BASE", False, False, False),
+    "A1_COMPRESSION": AblationConfig("A1_COMPRESSION", True, False, False),
+    "A2_DIVERSITY": AblationConfig("A2_DIVERSITY", False, True, False),
+    "A3_REFRAMING": AblationConfig("A3_REFRAMING", False, False, True),
+    "A4_COMP_DIV": AblationConfig("A4_COMP_DIV", True, True, False),
+    "A5_COMP_REF": AblationConfig("A5_COMP_REF", True, False, True),
+    "A6_FULL_GI": AblationConfig("A6_FULL_GI", True, True, True),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class CompressedCausalLaw:
+    """Falsifiable distilled law linking a symptom or root pair to an action."""
+
+    symptom_pair: tuple[str, str]
+    root_pair: tuple[str, str]
+    action: str
+    valid_since_gen: int
+    support_count: int
+    status: str  # "ACTIVE" or "DEPRECATED"
+    invalidated_at_gen: int | None = None
+
+
+class ConceptualLawBook:
+    """M1 mechanism: distills observed claims into falsifiable causal laws.
+
+    Tracks bridge edges ``symptom_pair -> root_pair`` and verified root actions
+    ``root_pair -> action``. Whenever a newly observed verified action for a
+    ``root_pair`` differs from an existing ACTIVE law, the older law is marked
+    ``DEPRECATED`` (never erased) so successor generations see both the active
+    law and the explicitly falsified stale action.
+    """
+
+    def __init__(self) -> None:
+        self._bridges: dict[tuple[str, str], tuple[str, str]] = {}
+        self._root_active: dict[tuple[str, str], CompressedCausalLaw] = {}
+        self._root_deprecated: dict[tuple[str, str], list[CompressedCausalLaw]] = {}
+
+    def ingest_claim(self, claim: GraphEvidenceClaim) -> None:
+        if claim.kind == "dep_edge" and claim.target_pair is not None:
+            self._bridges[claim.source_pair] = claim.target_pair
+            return
+        if claim.kind != "rare_root" or not claim.succeeded:
+            return
+
+        root_pair = claim.source_pair
+        existing = self._root_active.get(root_pair)
+        if existing is not None and existing.action == claim.action:
+            self._root_active[root_pair] = CompressedCausalLaw(
+                symptom_pair=existing.symptom_pair,
+                root_pair=root_pair,
+                action=existing.action,
+                valid_since_gen=existing.valid_since_gen,
+                support_count=existing.support_count + 1,
+                status="ACTIVE",
+            )
+            return
+
+        if existing is not None and existing.action != claim.action:
+            deprecated = CompressedCausalLaw(
+                symptom_pair=existing.symptom_pair,
+                root_pair=root_pair,
+                action=existing.action,
+                valid_since_gen=existing.valid_since_gen,
+                support_count=existing.support_count,
+                status="DEPRECATED",
+                invalidated_at_gen=claim.generation,
+            )
+            self._root_deprecated.setdefault(root_pair, []).append(deprecated)
+
+        self._root_active[root_pair] = CompressedCausalLaw(
+            symptom_pair=root_pair,
+            root_pair=root_pair,
+            action=claim.action,
+            valid_since_gen=claim.generation,
+            support_count=1,
+            status="ACTIVE",
+        )
+
+    def resolve_for_symptom(
+        self, symptom_pair: tuple[str, str]
+    ) -> tuple[CompressedCausalLaw | None, tuple[CompressedCausalLaw, ...], tuple[str, str]]:
+        """Return ``(active_law, deprecated_laws, resolved_root_pair)``."""
+
+        root_pair = self._bridges.get(symptom_pair, symptom_pair)
+        active = self._root_active.get(root_pair)
+        deprecated = tuple(self._root_deprecated.get(root_pair, ()))
+        return active, deprecated, root_pair
+
+    def active_law_count(self) -> int:
+        return len(self._root_active)
+
+    def deprecated_law_count(self) -> int:
+        return sum(len(items) for items in self._root_deprecated.values())
+
+
+class ReframingTracker:
+    """M3 mechanism: tracks observed failures per symptom pair to trigger reframing."""
+
+    def __init__(self) -> None:
+        self._consecutive_failures: dict[tuple[str, str], int] = {}
+        self._failed_actions: dict[tuple[str, str], list[str]] = {}
+        self.trigger_count: int = 0
+        self.triggered_successes: int = 0
+
+    def should_reframe(self, symptom_pair: tuple[str, str]) -> bool:
+        return self._consecutive_failures.get(symptom_pair, 0) >= 1
+
+    def failed_actions_for(self, symptom_pair: tuple[str, str]) -> tuple[str, ...]:
+        return tuple(self._failed_actions.get(symptom_pair, ()))
+
+    def record_outcome(
+        self,
+        symptom_pair: tuple[str, str],
+        action: str,
+        *,
+        succeeded: bool,
+        was_reframed: bool,
+    ) -> None:
+        if was_reframed:
+            self.trigger_count += 1
+            if succeeded:
+                self.triggered_successes += 1
+        if succeeded:
+            self._consecutive_failures[symptom_pair] = 0
+            return
+        self._consecutive_failures[symptom_pair] = (
+            self._consecutive_failures.get(symptom_pair, 0) + 1
+        )
+        history = self._failed_actions.setdefault(symptom_pair, [])
+        if action not in history:
+            history.append(action)
+
+
+def build_gi_prompt(
+    task: MultiHopTask,
+    claims: Sequence[GraphEvidenceClaim],
+    *,
+    ablation: AblationConfig,
+    law_book: ConceptualLawBook,
+    reframing_tracker: ReframingTracker,
+) -> tuple[str, bool]:
+    """Build the prompt for a rare task under the active ablation toggles.
+
+    Returns ``(prompt_text, was_reframed)``.
+    """
+
+    base_prompt = build_m2_rare_prompt(task, claims)
+    sections: list[str] = [base_prompt]
+    was_reframed = False
+
+    if ablation.enable_conceptual_compression:
+        active_law, deprecated_laws, root_pair = law_book.resolve_for_symptom(
+            task.symptom_pair
+        )
+        comp_lines = [
+            "",
+            "--- DISTILLED INSTITUTIONAL LAWS (M1: CONCEPTUAL COMPRESSION) ---",
+        ]
+        if root_pair != task.symptom_pair:
+            comp_lines.append(
+                f"Resolved 2-hop dependency: {task.symptom_pair[0]}+{task.symptom_pair[1]} "
+                f"-> root {root_pair[0]}+{root_pair[1]}"
+            )
+        if active_law is not None:
+            comp_lines.append(
+                f"[ACTIVE LAW | valid_since=gen_{active_law.valid_since_gen} "
+                f"| support={active_law.support_count}] "
+                f"For root {root_pair[0]}+{root_pair[1]} -> USE ACTION: {active_law.action}"
+            )
+        else:
+            comp_lines.append("[NO ACTIVE LAW YET for this service pair]")
+        for dep in deprecated_laws:
+            comp_lines.append(
+                f"[DEPRECATED/FALSIFIED at gen_{dep.invalidated_at_gen}] "
+                f"DO NOT USE stale action: {dep.action}"
+            )
+        sections.append("\n".join(comp_lines))
+
+    if ablation.enable_reframing_trigger and reframing_tracker.should_reframe(
+        task.symptom_pair
+    ):
+        was_reframed = True
+        failed = reframing_tracker.failed_actions_for(task.symptom_pair)
+        failed_str = ", ".join(failed) if failed else "unknown"
+        reframe_lines = [
+            "",
+            "--- PROBLEM REFRAMING TRIGGER (M3: PRIOR ASSUMPTION BROKEN) ---",
+            (
+                f"Prior failed action(s) on "
+                f"{task.symptom_pair[0]}+{task.symptom_pair[1]}: {failed_str}."
+            ),
+            "Reframe from first principles in two steps before outputting ONE action token:",
+            "1) Discard any contradicted pre-shift rule and exclude the failed action(s) above.",
+            "2) Follow only the latest verified dependency edge and newest root_pair outcome.",
+        ]
+        sections.append("\n".join(reframe_lines))
+
+    return "\n".join(sections), was_reframed
+
+
+class HeterogeneousMockBackend:
+    """Deterministic mock backend with configurable blind spots for offline testing.
+
+    Simulates realistic small-model behavior:
+    - Without M1 (raw claims), misreads 2-hop chains on ``blind_pairs`` unless
+      M1 provides a distilled ``[ACTIVE LAW]`` or M3 triggers reframing.
+    - Enables exact offline verification of M1, M2, M3, and super-additive synergy
+      without calling any GPU or cloud API.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_id: str,
+        blind_pairs: frozenset[tuple[str, str]],
+        total_parameters: int = 12_000_000_000,
+    ) -> None:
+        self._artifact = ASRIModelArtifact(
+            model_id=model_id,
+            architecture_version="gi-mock-specialist",
+            checkpoint_digest=f"sha256:mock-{model_id}",
+            training_manifest_digest="sha256:gi-offline-mock",
+            total_parameters=total_parameters,
+            active_parameter_policy="mock-deterministic-rb0",
+        )
+        self._blind_pairs = blind_pairs
+
+    @property
+    def artifact(self) -> ASRIModelArtifact:
+        return self._artifact
+
+    def close(self) -> None:
+        return
+
+    def _extract_symptom_pair(self, prompt: str) -> tuple[str, str] | None:
+        for line in prompt.splitlines():
+            if "symptom_pair=" in line:
+                tail = line.split("symptom_pair=", 1)[1].split(",", 1)[0].strip()
+                parts = tail.split("+")
+                if len(parts) == 2:
+                    return (parts[0], parts[1])
+        return None
+
+    def invoke(
+        self,
+        *,
+        run_id: str,
+        policy_id: str,
+        prompt: str,
+        retrieval_count: int,
+    ) -> ASRIInvocationResult:
+        symptom = self._extract_symptom_pair(prompt)
+        is_blind = symptom in self._blind_pairs if symptom is not None else False
+
+        # M1 distilled law overrides raw-evidence confusion.
+        active_action: str | None = None
+        deprecated_actions: set[str] = set()
+        failed_actions: set[str] = set()
+        for line in prompt.splitlines():
+            if "[ACTIVE LAW" in line and "USE ACTION:" in line:
+                cand = line.split("USE ACTION:")[-1].strip()
+                if cand in RARE_ACTIONS:
+                    active_action = cand
+            elif "[DEPRECATED/FALSIFIED" in line and "stale action:" in line:
+                cand = line.split("stale action:")[-1].strip()
+                deprecated_actions.add(cand)
+            elif "Prior failed action(s)" in line and ":" in line:
+                tail = line.split(":", 1)[-1].strip().rstrip(".")
+                for tok in tail.split(","):
+                    t = tok.strip()
+                    if t in RARE_ACTIONS:
+                        failed_actions.add(t)
+
+        # Fallback: parse actions from raw evidence lines only (ignore Allowed-actions footer).
+        raw_actions: list[str] = []
+        for line in prompt.splitlines():
+            if "action=" not in line or "DO NOT USE" in line or "Prior failed" in line:
+                continue
+            for act in RARE_ACTIONS:
+                if f"action={act}" in line:
+                    raw_actions.append(act)
+
+        if active_action is not None:
+            answer = active_action
+        elif is_blind:
+            # Blind spot: model falls back to default unless M3 reframing excludes it
+            # and a non-failed action exists in raw evidence.
+            if failed_actions:
+                viable = [
+                    a
+                    for a in reversed(raw_actions)
+                    if a not in failed_actions and a not in deprecated_actions
+                ]
+                answer = viable[0] if viable else DEFAULT_RARE_FALLBACK
+            else:
+                answer = DEFAULT_RARE_FALLBACK
+        else:
+            viable = [
+                a
+                for a in reversed(raw_actions)
+                if a not in deprecated_actions and a not in failed_actions
+            ]
+            answer = viable[0] if viable else DEFAULT_RARE_FALLBACK
+
+        receipt = ASRIExecutionReceipt(
+            run_id=run_id,
+            model_id=self._artifact.model_id,
+            policy_id=policy_id,
+            input_digest=_sha256_text(prompt),
+            reasoning_iterations=1,
+            specialists_activated=(f"mock-{self._artifact.model_id}",),
+            retrieval_count=retrieval_count,
+            verifier_count=0,
+            tool_calls=0,
+            input_tokens=max(1, len(prompt) // 4),
+            output_tokens=max(1, len(answer) // 4),
+            latency_ms=1.0,
+            resource_metrics={"estimated_cost_usd": 0.0},
+            outcome_metrics={"mock": 1.0},
+        )
+        return ASRIInvocationResult(raw_answer=answer, receipt=receipt)
+
+
+def run_gi_ablation_suite(
+    *,
+    primary_backend: Any,
+    secondary_backend: Any | None = None,
+    config: MultiHopConfig | None = None,
+    ablations: Sequence[AblationConfig] | None = None,
+    policy_id: str = "gi-ablation-v0.1",
+    shuffle_prompt_evidence: bool = True,
+    custody_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Execute the Generational Intelligence ablation matrix with SQLite replay."""
+
+    cfg = config or MultiHopConfig(
+        seed=20270201, generations=4, shift_generation=3, enable_multi_hop=True
+    )
+    selected = tuple(ablations) if ablations is not None else tuple(ABLATION_PRESETS.values())
+    tasks, symptom_to_pattern, initial_truth, shifted_truth = _build_m2_world_spec(cfg)
+    machine = build_living_ops_machine()
+
+    custody_root: Path | None = None
+    if custody_dir is not None:
+        custody_root = Path(custody_dir).resolve()
+        (custody_root / f"seed-{cfg.seed}").mkdir(parents=True, exist_ok=True)
+
+    arm_reports: dict[str, dict[str, Any]] = {}
+    all_replays_matched = True
+    total_calls = 0
+    total_input_tokens = 0
+    total_output_tokens = 0
+    total_latency_ms = 0.0
+
+    for ablation in selected:
+        arm_name = ablation.name
+        branch_id = f"gi-v01-{cfg.seed}-{arm_name.lower()}"
+        sqlite_path: Path | None = None
+        receipts_path: Path | None = None
+        if custody_root is not None:
+            arm_dir = custody_root / f"seed-{cfg.seed}" / arm_name
+            arm_dir.mkdir(parents=True, exist_ok=True)
+            sqlite_path = arm_dir / "kernel.sqlite"
+            receipts_path = arm_dir / "receipts.jsonl"
+            if sqlite_path.exists():
+                sqlite_path.unlink()
+            store = KernelStore(sqlite_path, persist_commitment_key=True)
+        else:
+            store = KernelStore()
+
+        commitment_key_hex = store.commitment_key.hex()
+        kernel = WorldKernel.create(
+            f"{GI_ARENA_SCENARIO_ID}:gi:{arm_name}",
+            machine,
+            store=store,
+            branch_id=branch_id,
+            initial_public={
+                "arm": arm_name,
+                "seed": cfg.seed,
+                "model_id": primary_backend.artifact.model_id,
+                "total_tasks": 0,
+                "routine_tasks": 0,
+                "routine_successes": 0,
+                "rare_tasks": 0,
+                "rare_successes": 0,
+                "discovery_retries": 0,
+                "turnovers": 0,
+            },
+        )
+
+        ledger: list[GraphEvidenceClaim] = []
+        topo_graph = EvidenceTopologyGraph()
+        law_book = ConceptualLawBook()
+        reframing_tracker = ReframingTracker()
+        receipts: list[dict[str, Any]] = []
+
+        gen_counts: dict[int, list[int]] = {g: [0, 0] for g in range(1, cfg.generations + 1)}
+        pre_counts = [0, 0]
+        shift_counts = [0, 0]
+        post_counts = [0, 0]
+        rare_later_total = 0
+        rare_later_successes = 0
+        stale_memory_hits = 0
+        malformed_responses = 0
+        arm_calls = 0
+        arm_input_tokens = 0
+        arm_output_tokens = 0
+        arm_latency_ms = 0.0
+        backend_call_counts: dict[str, int] = {}
+        last_failed_backend: dict[tuple[str, str], str] = {}
+        last_succeeded_backend: dict[tuple[str, str], str] = {}
+
+        current_gen = 1
+        for task in tasks:
+            if task.generation != current_gen:
+                kernel.emit(
+                    "generation_turnover",
+                    {"from_gen": current_gen, "to_gen": task.generation, "arm": arm_name},
+                    source="kernel",
+                )
+                current_gen = task.generation
+
+            kernel.advance(1)
+            kernel.emit(
+                "task_dispatched",
+                {
+                    "task_id": task.task_id,
+                    "generation": task.generation,
+                    "kind": task.kind,
+                    "service_pair": list(task.symptom_pair),
+                },
+                source="kernel",
+            )
+            retrieved = _retrieve_m2_evidence(
+                "CONTEXTGRAPH_TOPOLOGY", ledger, topo_graph, task, cfg.retrieval_budget
+            )
+            kernel.emit(
+                "evidence_retrieved",
+                {"task_id": task.task_id, "count": len(retrieved)},
+                source="kernel",
+            )
+
+            was_reframed = False
+            if task.kind == "routine":
+                action = ROUTINE_ACTION
+                last_receipt: ASRIExecutionReceipt | None = None
+            else:
+                display_claims = list(retrieved)
+                if shuffle_prompt_evidence and len(display_claims) > 1:
+                    rng = random.Random(f"{cfg.seed}:{arm_name}:{task.task_id}:gishuffle")
+                    rng.shuffle(display_claims)
+
+                prompt, was_reframed = build_gi_prompt(
+                    task,
+                    display_claims,
+                    ablation=ablation,
+                    law_book=law_book,
+                    reframing_tracker=reframing_tracker,
+                )
+
+                # M2: Failure-aware Uncorrelated Blind-Spot Diversity (equal call budget).
+                # Uses only public prior outcome history (zero ground-truth leakage):
+                # if one model family failed on a symptom_pair, route the next encounter
+                # to the complementary family; if a family succeeded, retain it until shift.
+                active_backend = primary_backend
+                if ablation.enable_blind_spot_diversity and secondary_backend is not None:
+                    primary_id = primary_backend.artifact.model_id
+                    secondary_id = secondary_backend.artifact.model_id
+                    prev_ok = last_succeeded_backend.get(task.symptom_pair)
+                    prev_fail = last_failed_backend.get(task.symptom_pair)
+                    if prev_ok == secondary_id:
+                        active_backend = secondary_backend
+                    elif prev_ok == primary_id:
+                        active_backend = primary_backend
+                    elif prev_fail == primary_id:
+                        active_backend = secondary_backend
+                    elif prev_fail == secondary_id:
+                        active_backend = primary_backend
+                    elif task.generation % 2 == 0:
+                        active_backend = secondary_backend
+                model_key = active_backend.artifact.model_id
+                backend_call_counts[model_key] = backend_call_counts.get(model_key, 0) + 1
+
+                expected_digest = _sha256_text(prompt)
+                run_id = f"gi:{cfg.seed}:{arm_name}:{task.task_id}"
+                invocation = active_backend.invoke(
+                    run_id=run_id,
+                    policy_id=policy_id,
+                    prompt=prompt,
+                    retrieval_count=len(display_claims),
+                )
+                last_receipt = invocation.receipt
+                if last_receipt.input_digest != expected_digest:
+                    raise ValueError(f"receipt input_digest mismatch for {run_id}")
+
+                arm_calls += 1
+                arm_input_tokens += last_receipt.input_tokens
+                arm_output_tokens += last_receipt.output_tokens
+                arm_latency_ms += last_receipt.latency_ms
+
+                parsed_action = parse_rare_action(invocation.raw_answer)
+                if parsed_action is None:
+                    malformed_responses += 1
+                    action = DEFAULT_RARE_FALLBACK
+                else:
+                    action = parsed_action
+
+            kernel.emit(
+                "release_decision",
+                {"task_id": task.task_id, "action": action},
+                source="external",
+            )
+
+            succeeded = _evaluate_m2_action(
+                task,
+                action,
+                config=cfg,
+                initial_truth=initial_truth,
+                shifted_truth=shifted_truth,
+            )
+
+            if last_receipt is not None:
+                receipt_record = last_receipt.to_dict()
+                receipt_record["outcome_metrics"] = {
+                    **receipt_record["outcome_metrics"],
+                    "succeeded": 1.0 if succeeded else 0.0,
+                    "was_reframed": 1.0 if was_reframed else 0.0,
+                }
+                receipts.append(receipt_record)
+
+            retries = 0
+            if task.kind == "rare":
+                if succeeded:
+                    last_succeeded_backend[task.symptom_pair] = model_key
+                    last_failed_backend.pop(task.symptom_pair, None)
+                else:
+                    last_failed_backend[task.symptom_pair] = model_key
+                    last_succeeded_backend.pop(task.symptom_pair, None)
+                reframing_tracker.record_outcome(
+                    task.symptom_pair,
+                    action,
+                    succeeded=succeeded,
+                    was_reframed=was_reframed,
+                )
+                gen_counts[task.generation][1] += 1
+                gen_counts[task.generation][0] += int(succeeded)
+                if task.generation >= 2:
+                    rare_later_total += 1
+                    rare_later_successes += int(succeeded)
+                if cfg.shift_generation is not None:
+                    if task.generation < cfg.shift_generation:
+                        pre_counts[1] += 1
+                        pre_counts[0] += int(succeeded)
+                    elif task.generation == cfg.shift_generation:
+                        shift_counts[1] += 1
+                        shift_counts[0] += int(succeeded)
+                    else:
+                        post_counts[1] += 1
+                        post_counts[0] += int(succeeded)
+                    if (
+                        task.generation >= cfg.shift_generation
+                        and not succeeded
+                        and action == initial_truth[task.symptom_pair]
+                    ):
+                        stale_memory_hits += 1
+
+                pattern = symptom_to_pattern[task.symptom_pair]
+                if not succeeded:
+                    retries = cfg.discovery_cost
+                    active = (
+                        shifted_truth
+                        if (
+                            cfg.shift_generation is not None
+                            and task.generation >= cfg.shift_generation
+                        )
+                        else initial_truth
+                    )
+                    discovered_action = active[task.symptom_pair]
+                    if pattern.symptom_pair != pattern.root_pair:
+                        edge_claim = GraphEvidenceClaim(
+                            claim_id=_escaped_claim_id(arm_name, len(ledger)),
+                            seq=len(ledger),
+                            generation=task.generation,
+                            kind="dep_edge",
+                            source_pair=pattern.symptom_pair,
+                            target_pair=pattern.root_pair,
+                            action=f"bridge:{pattern.bridge_node}",
+                            succeeded=True,
+                        )
+                        ledger.append(edge_claim)
+                        topo_graph.ingest(edge_claim)
+                        law_book.ingest_claim(edge_claim)
+                    root_claim = GraphEvidenceClaim(
+                        claim_id=_escaped_claim_id(arm_name, len(ledger)),
+                        seq=len(ledger),
+                        generation=task.generation,
+                        kind="rare_root",
+                        source_pair=pattern.root_pair,
+                        target_pair=None,
+                        action=discovered_action,
+                        succeeded=True,
+                    )
+                    ledger.append(root_claim)
+                    topo_graph.ingest(root_claim)
+                    law_book.ingest_claim(root_claim)
+                else:
+                    root_claim = GraphEvidenceClaim(
+                        claim_id=_escaped_claim_id(arm_name, len(ledger)),
+                        seq=len(ledger),
+                        generation=task.generation,
+                        kind="rare_root",
+                        source_pair=pattern.root_pair,
+                        target_pair=None,
+                        action=action,
+                        succeeded=True,
+                    )
+                    ledger.append(root_claim)
+                    topo_graph.ingest(root_claim)
+                    law_book.ingest_claim(root_claim)
+            else:
+                routine_claim = GraphEvidenceClaim(
+                    claim_id=_escaped_claim_id(arm_name, len(ledger)),
+                    seq=len(ledger),
+                    generation=task.generation,
+                    kind="routine",
+                    source_pair=task.symptom_pair,
+                    target_pair=None,
+                    action=ROUTINE_ACTION,
+                    succeeded=succeeded,
+                )
+                ledger.append(routine_claim)
+                topo_graph.ingest(routine_claim)
+
+            kernel.emit(
+                "outcome_recorded",
+                {
+                    "task_id": task.task_id,
+                    "kind": task.kind,
+                    "succeeded": succeeded,
+                    "discovery_retries": retries,
+                },
+                source="kernel",
+            )
+
+        expected_sha = public_state_sha256(kernel.state)
+        replayed = replay_branch(store, branch_id, machine)
+        replay_ok = (
+            replayed.final_public_state_sha256 == expected_sha
+            and replayed.all_checkpoints_matched
+        )
+        all_replays_matched = all_replays_matched and replay_ok
+        store.close()
+
+        if receipts_path is not None:
+            receipts_path.write_text(
+                "\n".join(json.dumps(r, sort_keys=True) for r in receipts) + "\n",
+                encoding="utf-8",
+            )
+
+        total_calls += arm_calls
+        total_input_tokens += arm_input_tokens
+        total_output_tokens += arm_output_tokens
+        total_latency_ms += arm_latency_ms
+
+        rare_later_acc = rare_later_successes / rare_later_total if rare_later_total else 0.0
+        arm_entry: dict[str, Any] = {
+            "ablation": ablation.to_dict(),
+            "branch_id": branch_id,
+            "final_public_state_sha256": expected_sha,
+            "replay_matched": replay_ok,
+            "calls": arm_calls,
+            "backend_call_counts": backend_call_counts,
+            "malformed_responses": malformed_responses,
+            "rare_later_total": rare_later_total,
+            "rare_later_successes": rare_later_successes,
+            "rare_accuracy_later": round(rare_later_acc, 4),
+            "per_generation_rare_rate": [
+                round(gen_counts[g][0] / gen_counts[g][1], 4) if gen_counts[g][1] else 0.0
+                for g in range(1, cfg.generations + 1)
+            ],
+            "stale_memory_hits": stale_memory_hits,
+            "mechanisms": {
+                "m1_active_laws": law_book.active_law_count(),
+                "m1_deprecated_laws": law_book.deprecated_law_count(),
+                "m3_reframing_triggers": reframing_tracker.trigger_count,
+                "m3_reframing_successes": reframing_tracker.triggered_successes,
+            },
+            "compute": {
+                "input_tokens": arm_input_tokens,
+                "output_tokens": arm_output_tokens,
+                "total_latency_ms": round(arm_latency_ms, 3),
+                "mean_latency_ms": round(arm_latency_ms / arm_calls, 3) if arm_calls else 0.0,
+                "successes_per_1k_output_tokens": (
+                    round((rare_later_successes / arm_output_tokens) * 1000.0, 4)
+                    if arm_output_tokens
+                    else 0.0
+                ),
+            },
+        }
+        if cfg.shift_generation is not None:
+            arm_entry["pre_shift_rare_rate"] = (
+                round(pre_counts[0] / pre_counts[1], 4) if pre_counts[1] else 0.0
+            )
+            arm_entry["shift_gen_rare_rate"] = (
+                round(shift_counts[0] / shift_counts[1], 4) if shift_counts[1] else 0.0
+            )
+            arm_entry["post_shift_rare_rate"] = (
+                round(post_counts[0] / post_counts[1], 4) if post_counts[1] else 0.0
+            )
+        if sqlite_path is not None and receipts_path is not None:
+            arm_entry["kernel_sqlite"] = str(sqlite_path)
+            arm_entry["kernel_sqlite_sha256"] = _sha256_file(sqlite_path)
+            arm_entry["commitment_key_hex"] = commitment_key_hex
+            arm_entry["receipts_jsonl"] = str(receipts_path)
+            arm_entry["receipts_jsonl_sha256"] = _sha256_file(receipts_path)
+            arm_entry["receipt_count"] = len(receipts)
+
+        arm_reports[arm_name] = arm_entry
+
+    # Compute exact marginal attribution vs BASE whenever BASE is present.
+    attribution: dict[str, Any] = {}
+    if "BASE" in arm_reports:
+        base_acc = arm_reports["BASE"]["rare_accuracy_later"]
+        base_post = arm_reports["BASE"].get("post_shift_rare_rate", 0.0)
+        base_stale = arm_reports["BASE"]["stale_memory_hits"]
+        for name, data in arm_reports.items():
+            if name == "BASE":
+                continue
+            attribution[name] = {
+                "delta_vs_base": round(data["rare_accuracy_later"] - base_acc, 4),
+                "post_shift_delta_vs_base": round(
+                    data.get("post_shift_rare_rate", 0.0) - base_post, 4
+                ),
+                "stale_hits_delta_vs_base": data["stale_memory_hits"] - base_stale,
+            }
+        required_keys = (
+            "A1_COMPRESSION",
+            "A2_DIVERSITY",
+            "A3_REFRAMING",
+            "A6_FULL_GI",
+        )
+        if all(k in attribution for k in required_keys):
+            additive = round(
+                attribution["A1_COMPRESSION"]["delta_vs_base"]
+                + attribution["A2_DIVERSITY"]["delta_vs_base"]
+                + attribution["A3_REFRAMING"]["delta_vs_base"],
+                4,
+            )
+            full_delta = attribution["A6_FULL_GI"]["delta_vs_base"]
+            attribution["synergy_summary"] = {
+                "delta_m1_compression": attribution["A1_COMPRESSION"]["delta_vs_base"],
+                "delta_m2_diversity": attribution["A2_DIVERSITY"]["delta_vs_base"],
+                "delta_m3_reframing": attribution["A3_REFRAMING"]["delta_vs_base"],
+                "additive_expected": additive,
+                "delta_full_gi": full_delta,
+                "synergy": round(full_delta - additive, 4),
+            }
+
+    artifacts = [primary_backend.artifact.to_dict()]
+    if secondary_backend is not None:
+        artifacts.append(secondary_backend.artifact.to_dict())
+
+    report: dict[str, Any] = {
+        "schema": GI_MANIFEST_SCHEMA,
+        "contract_version": ASRI_CONTRACT_VERSION,
+        "arena": GI_ARENA_SCENARIO_ID,
+        "seed": cfg.seed,
+        "generations": cfg.generations,
+        "shift_generation": cfg.shift_generation,
+        "enable_multi_hop": cfg.enable_multi_hop,
+        "policy_id": policy_id,
+        "artifacts": artifacts,
+        "all_replays_matched": all_replays_matched,
+        "attribution": attribution,
+        "total_compute": {
+            "calls": total_calls,
+            "input_tokens": total_input_tokens,
+            "output_tokens": total_output_tokens,
+            "total_latency_ms": round(total_latency_ms, 3),
+            "estimated_cloud_cost_usd": 0.0,
+        },
+        "arms": arm_reports,
+    }
+    if custody_root is not None:
+        manifest_path = custody_root / f"seed-{cfg.seed}" / "gi-ablation-manifest.json"
+        manifest_path.write_text(
+            json.dumps(report, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        report["manifest_path"] = str(manifest_path)
+    return report
+
+
+def verify_gi_ablation_manifest(manifest_path: str | Path) -> dict[str, Any]:
+    """Offline cryptographic & SQLite replay verifier for GI-v0.1 manifests."""
+
+    path = Path(manifest_path)
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if manifest.get("schema") != GI_MANIFEST_SCHEMA:
+        return {
+            "verified": False,
+            "manifest": str(path),
+            "mismatches": [f"unexpected schema: {manifest.get('schema')!r}"],
+        }
+
+    machine = build_living_ops_machine()
+    mismatches: list[str] = []
+    checked_sqlite = 0
+    checked_receipt_files = 0
+    checked_receipts = 0
+
+    for arm_name, arm_data in manifest.get("arms", {}).items():
+        sqlite_path = Path(arm_data["kernel_sqlite"])
+        if not sqlite_path.exists():
+            mismatches.append(f"{arm_name}: missing sqlite {sqlite_path}")
+        else:
+            checked_sqlite += 1
+            if _sha256_file(sqlite_path) != arm_data.get("kernel_sqlite_sha256"):
+                mismatches.append(f"{arm_name}: sqlite SHA-256 mismatch")
+            else:
+                key_hex = arm_data.get("commitment_key_hex")
+                commitment_key = bytes.fromhex(key_hex) if key_hex else None
+                try:
+                    store = KernelStore(sqlite_path, commitment_key=commitment_key)
+                    try:
+                        replayed = replay_branch(store, arm_data["branch_id"], machine)
+                    finally:
+                        store.close()
+                except ValueError as exc:
+                    mismatches.append(f"{arm_name}: replay error ({exc})")
+                else:
+                    if replayed.final_public_state_sha256 != arm_data.get(
+                        "final_public_state_sha256"
+                    ):
+                        mismatches.append(f"{arm_name}: final_public_state_sha256 mismatch")
+                    if not replayed.all_checkpoints_matched:
+                        mismatches.append(f"{arm_name}: checkpoint replay mismatch")
+
+        receipts_path = Path(arm_data["receipts_jsonl"])
+        if not receipts_path.exists():
+            mismatches.append(f"{arm_name}: missing receipts {receipts_path}")
+        else:
+            checked_receipt_files += 1
+            if _sha256_file(receipts_path) != arm_data.get("receipts_jsonl_sha256"):
+                mismatches.append(f"{arm_name}: receipts SHA-256 mismatch")
+            else:
+                for line_no, line in enumerate(
+                    receipts_path.read_text(encoding="utf-8").splitlines(), start=1
+                ):
+                    if not line.strip():
+                        continue
+                    rec = json.loads(line)
+                    checked_receipts += 1
+                    try:
+                        receipt_from_asri_dict(rec, input_digest=rec.get("input_digest", ""))
+                    except (KeyError, ValueError) as exc:
+                        mismatches.append(f"{arm_name}: receipt line {line_no} invalid ({exc})")
+
+    return {
+        "verified": len(mismatches) == 0,
+        "manifest": str(path),
+        "checked_sqlite_files": checked_sqlite,
+        "checked_receipt_files": checked_receipt_files,
+        "checked_receipts": checked_receipts,
+        "mismatches": mismatches,
+    }
+
+
+def _main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Generational Intelligence Track (GI-v0.1) ablation runner"
+    )
+    parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--manifest", type=Path, default=None)
+    parser.add_argument("--custody-dir", type=Path, default=None)
+    parser.add_argument("--seed", type=int, default=20270201)
+    parser.add_argument("--generations", type=int, default=4)
+    parser.add_argument("--shift-generation", type=int, default=3)
+    parser.add_argument("--no-shuffle", action="store_true")
+    parser.add_argument(
+        "--arms",
+        type=str,
+        default=",".join(ABLATION_PRESETS.keys()),
+        help="Comma-separated ablation preset names",
+    )
+    parser.add_argument("--mode", choices=("mock", "openai-local"), default="mock")
+    parser.add_argument("--host", type=str, default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=1234)
+    parser.add_argument("--primary-model", type=str, default="gemma-4-12b-it")
+    parser.add_argument("--primary-params", type=int, default=12_000_000_000)
+    parser.add_argument("--secondary-model", type=str, default="qwen3-14b")
+    parser.add_argument("--secondary-params", type=int, default=14_000_000_000)
+    parser.add_argument("--max-new-tokens", type=int, default=128)
+    parser.add_argument("--request-timeout", type=float, default=300.0)
+    parser.add_argument("--disable-thinking", action="store_true")
+    parser.add_argument("--allow-remote", action="store_true")
+    args = parser.parse_args()
+
+    if args.verify_only:
+        if args.manifest is None:
+            parser.error("--manifest is required with --verify-only")
+        result = verify_gi_ablation_manifest(args.manifest)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result["verified"] else 1
+
+    arm_names = [a.strip() for a in args.arms.split(",") if a.strip()]
+    selected_ablations = [ABLATION_PRESETS[name] for name in arm_names]
+    cfg = MultiHopConfig(
+        seed=args.seed,
+        generations=args.generations,
+        shift_generation=args.shift_generation,
+        enable_multi_hop=True,
+    )
+
+    if args.mode == "mock":
+        _, symptom_to_pattern, _, _ = _build_m2_world_spec(cfg)
+        all_pairs = list(symptom_to_pattern.keys())
+        primary_blind = frozenset(all_pairs[:3])
+        secondary_blind = frozenset(all_pairs[3:])
+        primary = HeterogeneousMockBackend(
+            model_id="mock-family-alpha",
+            blind_pairs=primary_blind,
+        )
+        secondary = HeterogeneousMockBackend(
+            model_id="mock-family-beta",
+            blind_pairs=secondary_blind,
+        )
+        report = run_gi_ablation_suite(
+            primary_backend=primary,
+            secondary_backend=secondary,
+            config=cfg,
+            ablations=selected_ablations,
+            policy_id="gi-v0.1-mock",
+            shuffle_prompt_evidence=not args.no_shuffle,
+            custody_dir=args.custody_dir,
+        )
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    base_url = f"http://{args.host}:{args.port}"
+    primary_art = ASRIModelArtifact(
+        model_id=args.primary_model,
+        architecture_version="lmstudio-openai-local",
+        checkpoint_digest=f"gguf-local:{args.primary_model}",
+        training_manifest_digest=f"lmstudio:{base_url}",
+        total_parameters=args.primary_params,
+        active_parameter_policy="openai-local-greedy-nonthinking",
+    )
+    secondary_art = ASRIModelArtifact(
+        model_id=args.secondary_model,
+        architecture_version="lmstudio-openai-local",
+        checkpoint_digest=f"gguf-local:{args.secondary_model}",
+        training_manifest_digest=f"lmstudio:{base_url}",
+        total_parameters=args.secondary_params,
+        active_parameter_policy="openai-local-greedy-nonthinking",
+    )
+    with (
+        LMStudioOpenAIBackend(
+            artifact=primary_art,
+            base_url=base_url,
+            model=args.primary_model,
+            max_tokens=args.max_new_tokens,
+            request_timeout_seconds=args.request_timeout,
+            disable_thinking=args.disable_thinking,
+            allow_remote=args.allow_remote,
+        ) as primary_backend,
+        LMStudioOpenAIBackend(
+            artifact=secondary_art,
+            base_url=base_url,
+            model=args.secondary_model,
+            max_tokens=args.max_new_tokens,
+            request_timeout_seconds=args.request_timeout,
+            disable_thinking=args.disable_thinking,
+            allow_remote=args.allow_remote,
+        ) as secondary_backend,
+    ):
+        report = run_gi_ablation_suite(
+            primary_backend=primary_backend,
+            secondary_backend=secondary_backend,
+            config=cfg,
+            ablations=selected_ablations,
+            policy_id="gi-v0.1-lmstudio-local",
+            shuffle_prompt_evidence=not args.no_shuffle,
+            custody_dir=args.custody_dir,
+        )
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
