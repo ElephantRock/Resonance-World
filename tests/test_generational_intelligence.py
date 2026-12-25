@@ -505,3 +505,62 @@ def test_gi_v03_four_stress_regimes_and_shift_threshold() -> None:
     noisy_t1 = suite_t1["regimes"]["NOISY_STABLE"]["arms"]["A8_COMP_DIV_SHIFT"]
     noisy_t2 = suite_t2["regimes"]["NOISY_STABLE"]["arms"]["A8_COMP_DIV_SHIFT"]
     assert noisy_t2["m4_shift_detections"] <= noisy_t1["m4_shift_detections"]
+
+
+def test_gi_v03_per_law_suspension_isolates_failed_laws_and_improves_partial_shift() -> None:
+    """per_law suspension suspends only the failing root law and lifts PARTIAL_SHIFT."""
+
+    book = ConceptualLawBook(shift_failure_threshold=1, suspension_scope="per_law")
+    pairs = [
+        (("auth", "gateway"), "quarantine_shard"),
+        (("billing", "storage"), "rollback_epoch"),
+        (("search", "cache"), "drain_replica"),
+    ]
+    for seq, (root, act) in enumerate(pairs):
+        book.ingest_claim(
+            GraphEvidenceClaim(f"g1_{seq}", seq, 1, "rare_root", root, None, act, True)
+        )
+
+    # Only pair 0 fails in Gen 3 -> ONLY pair 0 is suspended; pairs 1..2 stay active.
+    assert book.record_law_outcome(pairs[0][0], pairs[0][1], generation=3, succeeded=False) is True
+    law0, _, _ = book.resolve_for_symptom(pairs[0][0])
+    assert law0 is not None
+    assert book.is_law_suspended(law0) is True
+    assert book.law_suspended_gen(law0) == 3
+
+    for root, _ in pairs[1:]:
+        law_i, _, _ = book.resolve_for_symptom(root)
+        assert law_i is not None
+        assert book.is_law_suspended(law_i) is False
+        assert book.law_suspended_gen(law_i) is None
+
+    # Stress check on PARTIAL_SHIFT & FULL_SHIFT_VAR: global vs per_law.
+    cfg = MultiHopConfig(seed=20270201, generations=4, shift_generation=3, enable_multi_hop=True)
+    _, symptom_to_pattern, _, _ = _build_m2_world_spec(cfg)
+    all_pairs = list(symptom_to_pattern.keys())
+    primary = HeterogeneousMockBackend(model_id="mock-alpha", blind_pairs=frozenset(all_pairs[:3]))
+    secondary = HeterogeneousMockBackend(model_id="mock-beta", blind_pairs=frozenset(all_pairs[3:]))
+    regimes = (GI_V03_REGIMES["PARTIAL_SHIFT"], GI_V03_REGIMES["FULL_SHIFT_VAR"])
+
+    g_suite = run_gi_v03_stress_suite(
+        primary_backend=primary,
+        secondary_backend=secondary,
+        seeds=(20270201,),
+        regimes=regimes,
+        shift_failure_threshold=1,
+        suspension_scope="global",
+    )
+    p_suite = run_gi_v03_stress_suite(
+        primary_backend=primary,
+        secondary_backend=secondary,
+        seeds=(20270201,),
+        regimes=regimes,
+        shift_failure_threshold=1,
+        suspension_scope="per_law",
+    )
+    assert g_suite["all_replays_matched"] is True
+    assert p_suite["all_replays_matched"] is True
+    assert p_suite["suspension_scope"] == "per_law"
+    g_part = g_suite["regimes"]["PARTIAL_SHIFT"]["arms"]["A8_COMP_DIV_SHIFT"]["later_rate"]
+    p_part = p_suite["regimes"]["PARTIAL_SHIFT"]["arms"]["A8_COMP_DIV_SHIFT"]["later_rate"]
+    assert p_part > g_part

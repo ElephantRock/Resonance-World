@@ -196,13 +196,25 @@ class ConceptualLawBook:
     law and the explicitly falsified stale action.
     """
 
-    def __init__(self, *, shift_failure_threshold: int = 1) -> None:
+    def __init__(
+        self,
+        *,
+        shift_failure_threshold: int = 1,
+        suspension_scope: str = "global",
+    ) -> None:
+        if suspension_scope not in ("global", "per_law"):
+            raise ValueError(
+                f"suspension_scope must be 'global' or 'per_law', got {suspension_scope!r}"
+            )
         self._bridges: dict[tuple[str, str], tuple[str, str]] = {}
         self._edge_targets: set[tuple[str, str]] = set()
         self._root_active: dict[tuple[str, str], CompressedCausalLaw] = {}
         self._root_deprecated: dict[tuple[str, str], list[CompressedCausalLaw]] = {}
         self._shift_failure_threshold: int = max(1, shift_failure_threshold)
+        self._suspension_scope: str = suspension_scope
         self._gen_active_law_failures: dict[int, int] = {}
+        self._root_law_failures: dict[tuple[str, str], dict[int, int]] = {}
+        self._root_suspended_gen: dict[tuple[str, str], int] = {}
         self._suspected_shift_gen: int | None = None
         self.shift_detections: int = 0
         self.laws_suspended_prompts: int = 0
@@ -307,6 +319,18 @@ class ConceptualLawBook:
         )
         if effective_verified_gen >= generation:
             return False
+        if self._suspension_scope == "per_law":
+            per_gen = self._root_law_failures.setdefault(root_pair, {})
+            count = per_gen.get(generation, 0) + 1
+            per_gen[generation] = count
+            if (
+                count >= self._shift_failure_threshold
+                and self._root_suspended_gen.get(root_pair) != generation
+            ):
+                self._root_suspended_gen[root_pair] = generation
+                self.shift_detections += 1
+                return True
+            return False
         count = self._gen_active_law_failures.get(generation, 0) + 1
         self._gen_active_law_failures[generation] = count
         if count >= self._shift_failure_threshold and self._suspected_shift_gen != generation:
@@ -315,16 +339,21 @@ class ConceptualLawBook:
             return True
         return False
 
+    def law_suspended_gen(self, law: CompressedCausalLaw) -> int | None:
+        """Return the generation at which ``law`` was suspended (or None)."""
+
+        if self._suspension_scope == "per_law":
+            return self._root_suspended_gen.get(law.root_pair)
+        return self._suspected_shift_gen
+
     def is_law_suspended(self, law: CompressedCausalLaw) -> bool:
-        """Return True when ``law`` has not been verified at or after a suspected shift."""
+        """Return True when ``law`` has not been verified at or after its suspension."""
 
         effective_verified_gen = (
             law.last_verified_gen if law.last_verified_gen is not None else law.valid_since_gen
         )
-        return (
-            self._suspected_shift_gen is not None
-            and effective_verified_gen < self._suspected_shift_gen
-        )
+        suspended_gen = self.law_suspended_gen(law)
+        return suspended_gen is not None and effective_verified_gen < suspended_gen
 
     def active_law_count(self) -> int:
         return len(self._root_active)
@@ -410,7 +439,7 @@ def build_gi_prompt(
             if ablation.enable_shift_detector and law_book.is_law_suspended(active_law):
                 law_book.laws_suspended_prompts += 1
                 comp_lines.append(
-                    f"[SUSPECTED REGIME SHIFT at gen_{law_book.suspected_shift_gen} "
+                    f"[SUSPECTED REGIME SHIFT at gen_{law_book.law_suspended_gen(active_law)} "
                     f"| PRIOR LAW SUSPENDED] "
                     f"DO NOT USE suspended pre-shift action: {active_law.action}"
                 )
@@ -689,6 +718,7 @@ def run_gi_ablation_suite(
     unify_shuffle_key: bool = False,
     decouple_collision_guard: bool = False,
     shift_failure_threshold: int = 1,
+    suspension_scope: str = "global",
     regime_spec: GIRegimeSpec | None = None,
     symbolic_backend: Any | None = None,
 ) -> dict[str, Any]:
@@ -785,7 +815,10 @@ def run_gi_ablation_suite(
 
         ledger: list[GraphEvidenceClaim] = []
         topo_graph = EvidenceTopologyGraph()
-        law_book = ConceptualLawBook(shift_failure_threshold=shift_failure_threshold)
+        law_book = ConceptualLawBook(
+            shift_failure_threshold=shift_failure_threshold,
+            suspension_scope=suspension_scope,
+        )
         reframing_tracker = ReframingTracker()
         receipts: list[dict[str, Any]] = []
 
@@ -1214,12 +1247,18 @@ def run_gi_ablation_suite(
         },
         "arms": arm_reports,
     }
-    if regime_spec is not None or unify_shuffle_key or decouple_collision_guard:
+    if (
+        regime_spec is not None
+        or unify_shuffle_key
+        or decouple_collision_guard
+        or suspension_scope != "global"
+    ):
         report["v03_controls"] = {
             "regime": regime_spec.to_dict() if regime_spec is not None else None,
             "unify_shuffle_key": unify_shuffle_key,
             "decouple_collision_guard": decouple_collision_guard,
             "shift_failure_threshold": shift_failure_threshold,
+            "suspension_scope": suspension_scope,
         }
     if custody_root is not None:
         manifest_path = custody_root / f"seed-{cfg.seed}" / "gi-ablation-manifest.json"
@@ -1239,6 +1278,7 @@ def run_gi_v03_stress_suite(
     regimes: Sequence[GIRegimeSpec] | None = None,
     ablations: Sequence[AblationConfig] | None = None,
     shift_failure_threshold: int = 1,
+    suspension_scope: str = "global",
     policy_id: str = "gi-v0.3-stress",
     custody_dir: str | Path | None = None,
     symbolic_backend: Any | None = None,
@@ -1285,6 +1325,7 @@ def run_gi_v03_stress_suite(
                 unify_shuffle_key=True,
                 decouple_collision_guard=True,
                 shift_failure_threshold=shift_failure_threshold,
+                suspension_scope=suspension_scope,
                 regime_spec=regime,
                 symbolic_backend=symbolic_backend,
             )
@@ -1339,6 +1380,7 @@ def run_gi_v03_stress_suite(
         "policy_id": policy_id,
         "seeds": list(seeds),
         "shift_failure_threshold": shift_failure_threshold,
+        "suspension_scope": suspension_scope,
         "all_replays_matched": all_replays_matched,
         "manifest_paths": manifest_paths,
         "regimes": regime_results,
@@ -1538,6 +1580,11 @@ def _main() -> int:
     parser.add_argument("--decouple-collision", action="store_true")
     parser.add_argument("--shift-threshold", type=int, default=1)
     parser.add_argument(
+        "--suspension-scope",
+        choices=("global", "per_law"),
+        default="global",
+    )
+    parser.add_argument(
         "--regime",
         type=str,
         default=None,
@@ -1603,6 +1650,7 @@ def _main() -> int:
             unify_shuffle_key=args.unify_shuffle,
             decouple_collision_guard=args.decouple_collision,
             shift_failure_threshold=args.shift_threshold,
+            suspension_scope=args.suspension_scope,
             regime_spec=regime_spec,
             custody_dir=args.custody_dir,
         )
@@ -1660,6 +1708,7 @@ def _main() -> int:
             unify_shuffle_key=args.unify_shuffle,
             decouple_collision_guard=args.decouple_collision,
             shift_failure_threshold=args.shift_threshold,
+            suspension_scope=args.suspension_scope,
             regime_spec=regime_spec,
             custody_dir=args.custody_dir,
         )

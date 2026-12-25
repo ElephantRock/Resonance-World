@@ -168,5 +168,9 @@ Implemented on `feature/gi-v03-stress-controls` (branched from `main @ 22ee83f`)
 
 **Key findings from offline stress testing:**
 - Raising `shift_failure_threshold` from `1` to `2` cuts false alarms in `NOISY_STABLE` by **75%** (`4 -> 1`) and recovers `+12.96 pp` (`41/54 -> 48/54`), at a small cost of `1` extra stale hit per seed in `FULL_SHIFT_VAR` (`40/54 -> 39/54`).
-- Under `PARTIAL_SHIFT`, global suspension still lags non-suspending `A1`/`A4` (`43/54` vs `47/54` even at `T=2`), highlighting **per-law / scoped suspension** as a concrete next-stage mechanism improvement.
+- **Selective `per_law` vs. `global` suspension (`--suspension-scope per_law`, 3 seeds `20270201..20270203`, `all_replays_matched = True`):**
+  - `PARTIAL_SHIFT`: `per_law (T=1)` raises `A8_COMP_DIV_SHIFT` from `39/54` (`72.22%`, `global T=1`) and `43/54` (`79.63%`, `global T=2`) to **`47/54` (`87.04%`)** (`+14.82 pp` vs `global T=1`), and raises `SYMBOLIC_RULE` to **`48/54` (`88.89%`)** by avoiding collateral suspension of unchanged laws.
+  - `NOISY_STABLE`: `per_law (T=1)` isolates transient noise to the affected pair, holding `A8` at **`48/54` (`88.89%`)** vs `41/54` (`75.93%`) under `global (T=1)`.
+  - `FULL_SHIFT_VAR`: `per_law (T=1)` cannot transfer shift detection across distinct laws, returning to `A4` (`38/54`, `stale=15`) vs `global (T=1)` (`40/54`, `stale=3`; `SYMBOLIC_RULE` `42/54` vs `39/54`). Because each rare pair appears once per generation, `per_law (T=2)` triggers `0` suspensions within a single generation.
+  - This quantifies the clean trade-off: `per_law` dominates under noise and partial shifts, while `global` dominates under sudden 100% shifts — motivating a future two-tier escalating policy (`per_law` on 1st failure, escalating to `global` after `>= 2` distinct laws fail in the same generation).
 - Across `STABLE`, `NOISY_STABLE (T=2)`, and `FULL_SHIFT_VAR`, zero-LLM `SYMBOLIC_RULE` matches or outperforms the closed-vocabulary mock arms (`delta_vs_symbolic <= 0`), confirming why `SYMBOLIC_RULE` must remain mandatory in all future live LLM runs.
