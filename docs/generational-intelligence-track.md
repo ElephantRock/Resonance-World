@@ -67,3 +67,27 @@ python -m resonance_world.experimental_runtime.generational_intelligence \
   --verify-only \
   --manifest "/abs/path/to/gi_live_ablation/seed-20270201/gi-ablation-manifest.json"
 ```
+
+## 5. Verified 3-Seed Live Ablation Results (`GI-v0.1`, 2026-12-25)
+
+Executed locally via Qantara + LM Studio (`127.0.0.1:1234`, RTX 3080 Ti `12 GB VRAM`, `$0.00` cloud cost) across **3 seeds** (`20270201`, `20270202`, `20270203`) using **`gemma-4-12b-it`** (primary, `Q4_K_M`, `RB=0` via `reasoning_effort="none"`) and **`qwen3-14b`** (secondary, `Q4_K_M`, `RB=0` via `chat_template_kwargs.enable_thinking=False`), `--max-new-tokens 128`, `--request-timeout 300`:
+
+- **Total live calls:** `504` (`168` per seed, `72` per arm across 3 seeds), **`0/504` malformed responses**.
+- **Offline cryptographic verification (`--verify-only`):** `3/3` manifests **`verified: true`**, `mismatches: []`, `21/21` SQLite replays matched, `504/504` receipts verified.
+
+| Arm | Mechanisms | Per-Seed Later (`s1, s2, s3` / 18) | Total Later (`G2–G4`) | Delta vs `BASE` | Pre-Shift (`G1–G2`) | Shift Gen (`G3`) | Post-Shift (`G4`) | Stale Hits | Out Tokens | Succ / 1k Out |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `BASE` | Baseline (M4) | `[14, 1, 6]` | `21/54 (0.3889)` | `0.0000` | `0.3889` | `0.2222` | `0.4444` | `8` | `358` | `58.66` |
+| `A2_DIVERSITY` | `M2` only | `[13, 5, 5]` | `23/54 (0.4259)` | `+0.0370` | `0.4722` | `0.2222` | `0.3333` | `10` | `352` | `65.34` |
+| `A3_REFRAMING` | `M3` only | `[12, 4, 7]` | `23/54 (0.4259)` | `+0.0370` | `0.4167` | `0.1667` | `0.5556` | `10` | `362` | `63.54` |
+| `A5_COMP_REF` | `M1 + M3` | `[12, 10, 11]` | `33/54 (0.6111)` | `+0.2222` | `0.6111` | `0.1667` | `0.8333` | `15` | `360` | `91.67` |
+| `A1_COMPRESSION` | `M1` only | `[12, 11, 11]` | `34/54 (0.6296)` | `+0.2407` | `0.6389` | `0.1667` | `0.8333` | `15` | `359` | `94.71` |
+| `A6_FULL_GI` | `M1 + M2 + M3` | `[13, 12, 11]` | `36/54 (0.6667)` | `+0.2778` | `0.6667` | `0.1667` | `0.9444` | `13` | `340` | `105.88` |
+| **`A4_COMP_DIV`** | **`M1 + M2`** | **`[13, 13, 12]`** | **`38/54 (0.7037)`** | **`+0.3148`** | `0.6111` | `0.1667` | **`0.9444`** | `15` | `347` | **`109.51`** |
+
+### Key Verified Findings
+
+1. **Beyond-baseline & above-cloud-reference performance with small local models:** `A4_COMP_DIV` (`M1 + M2`) lifted `gemma-4-12b-it` + `qwen3-14b` from `21/54 (0.3889)` to **`38/54 (0.7037)`** (`+0.3148`), surpassing the M3 cloud reference ceiling (`glm-5.3-Flash` / `glm-5.4` = `35/54 = 0.6481`) at `$0.00` cloud cost and nearly doubling token efficiency (`109.51` vs `58.66` successes/1k output tokens). `A6_FULL_GI` (`36/54 = 0.6667`) also surpassed the cloud reference while using the fewest output tokens (`340`).
+2. **Variance collapse via M1 Conceptual Compression:** Raw `BASE` swung wildly across seeds (`[14, 1, 6]`), whereas `A1_COMPRESSION` stabilized at `[12, 11, 11]` and `A4_COMP_DIV` at `[13, 13, 12]`, lifting post-shift recovery (`G4`) from `0.4444` to `0.8333` (`M1`) and **`0.9444` (`17/18`)** (`M1 + M2`).
+3. **Positive super-additive synergy between M1 and M2:** `Δ(M1) = +0.2407` and `Δ(M2) = +0.0370` sum to `+0.2778`, while observed `Δ(M1 + M2) = +0.3148` (**`+0.0370` positive synergy**). Cross-family diversity adds modest lift on noisy raw logs alone, but compounds sharply once M1 distills the ledger into clean conceptual laws.
+4. **Remaining bottleneck (`GI-v0.2` target):** `M3` (`v0.1` per-task prompt reframing) added slight lift alone (`+0.0370`) and trimmed stale hits in `A6` (`15 -> 13`), but caused mild prompt friction on top of `M1`. Meanwhile, all `M1` arms suffered an institutional-dogma lag during the exact shift generation (`G3 = 0.1667`, `stale = 13–15`). `GI-v0.2` will target this directly with a public-signal **Generation-Level Regime-Shift Detector** inside `ConceptualLawBook`.
