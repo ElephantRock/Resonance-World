@@ -23,7 +23,9 @@ import argparse
 import hashlib
 import json
 import random
+import sqlite3
 from collections.abc import Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -131,6 +133,7 @@ class CompressedCausalLaw:
     support_count: int
     status: str  # "ACTIVE" or "DEPRECATED"
     invalidated_at_gen: int | None = None
+    last_verified_gen: int | None = None
 
 
 class ConceptualLawBook:
@@ -165,6 +168,11 @@ class ConceptualLawBook:
         root_pair = claim.source_pair
         existing = self._root_active.get(root_pair)
         if existing is not None and existing.action == claim.action:
+            prev_verified = (
+                existing.last_verified_gen
+                if existing.last_verified_gen is not None
+                else existing.valid_since_gen
+            )
             self._root_active[root_pair] = CompressedCausalLaw(
                 symptom_pair=existing.symptom_pair,
                 root_pair=root_pair,
@@ -172,6 +180,7 @@ class ConceptualLawBook:
                 valid_since_gen=existing.valid_since_gen,
                 support_count=existing.support_count + 1,
                 status="ACTIVE",
+                last_verified_gen=max(prev_verified, claim.generation),
             )
             return
 
@@ -184,6 +193,7 @@ class ConceptualLawBook:
                 support_count=existing.support_count,
                 status="DEPRECATED",
                 invalidated_at_gen=claim.generation,
+                last_verified_gen=existing.last_verified_gen,
             )
             self._root_deprecated.setdefault(root_pair, []).append(deprecated)
 
@@ -194,6 +204,7 @@ class ConceptualLawBook:
             valid_since_gen=claim.generation,
             support_count=1,
             status="ACTIVE",
+            last_verified_gen=claim.generation,
         )
 
     def resolve_for_symptom(
@@ -239,7 +250,12 @@ class ConceptualLawBook:
             return False
         if self.is_law_suspended(existing):
             return False
-        if existing.valid_since_gen >= generation:
+        effective_verified_gen = (
+            existing.last_verified_gen
+            if existing.last_verified_gen is not None
+            else existing.valid_since_gen
+        )
+        if effective_verified_gen >= generation:
             return False
         count = self._gen_active_law_failures.get(generation, 0) + 1
         self._gen_active_law_failures[generation] = count
@@ -250,11 +266,14 @@ class ConceptualLawBook:
         return False
 
     def is_law_suspended(self, law: CompressedCausalLaw) -> bool:
-        """Return True when ``law`` predates an observed suspected regime shift."""
+        """Return True when ``law`` has not been verified at or after a suspected shift."""
 
+        effective_verified_gen = (
+            law.last_verified_gen if law.last_verified_gen is not None else law.valid_since_gen
+        )
         return (
             self._suspected_shift_gen is not None
-            and law.valid_since_gen < self._suspected_shift_gen
+            and effective_verified_gen < self._suspected_shift_gen
         )
 
     def active_law_count(self) -> int:
@@ -1018,8 +1037,45 @@ def run_gi_ablation_suite(
     return report
 
 
+def _recompute_arm_scores_from_sqlite(
+    sqlite_path: Path, branch_id: str
+) -> tuple[int, int, int]:
+    """Return ``(rare_calls, rare_later_total, rare_later_successes)`` from SQLite events."""
+
+    dispatched: dict[str, dict[str, Any]] = {}
+    outcomes: dict[str, dict[str, Any]] = {}
+    with closing(sqlite3.connect(sqlite_path)) as conn:
+        rows = conn.execute(
+            "SELECT kind, payload FROM events WHERE branch_id=? ORDER BY seq",
+            (branch_id,),
+        ).fetchall()
+    for kind, payload in rows:
+        data = json.loads(payload)
+        task_id = data.get("task_id")
+        if not task_id:
+            continue
+        if kind == "task_dispatched":
+            dispatched[task_id] = data
+        elif kind == "outcome_recorded":
+            outcomes[task_id] = data
+
+    rare_calls = 0
+    later_total = 0
+    later_successes = 0
+    for task_id, d in dispatched.items():
+        if d.get("kind") != "rare":
+            continue
+        rare_calls += 1
+        gen = int(d.get("generation", 0))
+        if gen >= 2:
+            later_total += 1
+            if bool(outcomes.get(task_id, {}).get("succeeded")):
+                later_successes += 1
+    return rare_calls, later_total, later_successes
+
+
 def verify_gi_ablation_manifest(manifest_path: str | Path) -> dict[str, Any]:
-    """Offline cryptographic & SQLite replay verifier for GI-v0.1 manifests."""
+    """Offline cryptographic, completeness, & SQLite score verifier for GI manifests."""
 
     path = Path(manifest_path)
     manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -1027,7 +1083,21 @@ def verify_gi_ablation_manifest(manifest_path: str | Path) -> dict[str, Any]:
         return {
             "verified": False,
             "manifest": str(path),
+            "checked_sqlite_files": 0,
+            "checked_receipt_files": 0,
+            "checked_receipts": 0,
             "mismatches": [f"unexpected schema: {manifest.get('schema')!r}"],
+        }
+
+    arms = manifest.get("arms")
+    if not isinstance(arms, dict) or not arms:
+        return {
+            "verified": False,
+            "manifest": str(path),
+            "checked_sqlite_files": 0,
+            "checked_receipt_files": 0,
+            "checked_receipts": 0,
+            "mismatches": ["manifest missing or empty 'arms'"],
         }
 
     machine = build_living_ops_machine()
@@ -1036,8 +1106,18 @@ def verify_gi_ablation_manifest(manifest_path: str | Path) -> dict[str, Any]:
     checked_receipt_files = 0
     checked_receipts = 0
 
-    for arm_name, arm_data in manifest.get("arms", {}).items():
-        sqlite_path = Path(arm_data["kernel_sqlite"])
+    for arm_name, arm_data in arms.items():
+        if not isinstance(arm_data, dict):
+            mismatches.append(f"{arm_name}: arm entry is not a mapping")
+            continue
+        sqlite_raw = arm_data.get("kernel_sqlite")
+        receipts_raw = arm_data.get("receipts_jsonl")
+        branch_id = arm_data.get("branch_id")
+        if not sqlite_raw or not receipts_raw or not branch_id:
+            mismatches.append(f"{arm_name}: missing required custody fields")
+            continue
+
+        sqlite_path = Path(sqlite_raw)
         if not sqlite_path.exists():
             mismatches.append(f"{arm_name}: missing sqlite {sqlite_path}")
         else:
@@ -1050,7 +1130,7 @@ def verify_gi_ablation_manifest(manifest_path: str | Path) -> dict[str, Any]:
                 try:
                     store = KernelStore(sqlite_path, commitment_key=commitment_key)
                     try:
-                        replayed = replay_branch(store, arm_data["branch_id"], machine)
+                        replayed = replay_branch(store, branch_id, machine)
                     finally:
                         store.close()
                 except ValueError as exc:
@@ -1063,7 +1143,34 @@ def verify_gi_ablation_manifest(manifest_path: str | Path) -> dict[str, Any]:
                     if not replayed.all_checkpoints_matched:
                         mismatches.append(f"{arm_name}: checkpoint replay mismatch")
 
-        receipts_path = Path(arm_data["receipts_jsonl"])
+                    rare_calls, later_total, later_successes = _recompute_arm_scores_from_sqlite(
+                        sqlite_path, branch_id
+                    )
+                    if rare_calls <= 0 or rare_calls != arm_data.get("calls"):
+                        mismatches.append(
+                            f"{arm_name}: calls mismatch (sqlite={rare_calls}, "
+                            f"manifest={arm_data.get('calls')})"
+                        )
+                    if later_total != arm_data.get("rare_later_total"):
+                        mismatches.append(
+                            f"{arm_name}: rare_later_total mismatch (sqlite={later_total}, "
+                            f"manifest={arm_data.get('rare_later_total')})"
+                        )
+                    if later_successes != arm_data.get("rare_later_successes"):
+                        mismatches.append(
+                            f"{arm_name}: rare_later_successes mismatch "
+                            f"(sqlite={later_successes}, "
+                            f"manifest={arm_data.get('rare_later_successes')})"
+                        )
+                    expected_acc = round(later_successes / later_total, 4) if later_total else 0.0
+                    if expected_acc != arm_data.get("rare_accuracy_later"):
+                        mismatches.append(
+                            f"{arm_name}: rare_accuracy_later mismatch "
+                            f"(sqlite={expected_acc}, "
+                            f"manifest={arm_data.get('rare_accuracy_later')})"
+                        )
+
+        receipts_path = Path(receipts_raw)
         if not receipts_path.exists():
             mismatches.append(f"{arm_name}: missing receipts {receipts_path}")
         else:
@@ -1071,17 +1178,32 @@ def verify_gi_ablation_manifest(manifest_path: str | Path) -> dict[str, Any]:
             if _sha256_file(receipts_path) != arm_data.get("receipts_jsonl_sha256"):
                 mismatches.append(f"{arm_name}: receipts SHA-256 mismatch")
             else:
+                arm_receipts = 0
                 for line_no, line in enumerate(
                     receipts_path.read_text(encoding="utf-8").splitlines(), start=1
                 ):
                     if not line.strip():
                         continue
                     rec = json.loads(line)
+                    arm_receipts += 1
                     checked_receipts += 1
                     try:
                         receipt_from_asri_dict(rec, input_digest=rec.get("input_digest", ""))
                     except (KeyError, ValueError) as exc:
                         mismatches.append(f"{arm_name}: receipt line {line_no} invalid ({exc})")
+                if arm_receipts <= 0 or arm_receipts != arm_data.get("calls"):
+                    mismatches.append(
+                        f"{arm_name}: receipt count mismatch (file={arm_receipts}, "
+                        f"calls={arm_data.get('calls')})"
+                    )
+                if "receipt_count" in arm_data and arm_receipts != arm_data.get("receipt_count"):
+                    mismatches.append(
+                        f"{arm_name}: receipt_count mismatch (file={arm_receipts}, "
+                        f"manifest={arm_data.get('receipt_count')})"
+                    )
+
+    if checked_sqlite != len(arms) or checked_receipt_files != len(arms) or checked_receipts <= 0:
+        mismatches.append("incomplete manifest verification coverage")
 
     return {
         "verified": len(mismatches) == 0,

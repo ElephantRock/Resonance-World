@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from resonance_world.experimental_runtime.generational_intelligence import (
@@ -286,3 +287,82 @@ def test_gi_v02_shift_detector_arms_reduce_stale_hits_and_verify_offline(
     assert verification["mismatches"] == []
     assert verification["checked_sqlite_files"] == 5
     assert verification["checked_receipts"] == 5 * 24
+
+
+def test_m4_partial_shift_restores_reconfirmed_unchanged_laws() -> None:
+    """When 1 of 5 laws shifts in Gen 3, re-confirming the 4 unchanged laws must unsuspend them."""
+
+    book = ConceptualLawBook(shift_failure_threshold=1)
+    pairs = [
+        (("auth", "storage"), "circuit_break"),
+        (("billing", "ledger"), "canary_rollback"),
+        (("cache", "search"), "drain_before_restart"),
+        (("queue", "worker"), "dual_phase_commit"),
+        (("edge", "gateway"), "circuit_break"),
+    ]
+    for seq, (root, act) in enumerate(pairs):
+        book.ingest_claim(
+            GraphEvidenceClaim(f"g1_{seq}", seq, 1, "rare_root", root, None, act, True)
+        )
+
+    # Pair 0 fails in Gen 3 -> triggers shift alert, suspending all 5 Gen-1 laws.
+    assert book.record_law_outcome(pairs[0][0], pairs[0][1], generation=3, succeeded=False) is True
+    assert book.suspected_shift_gen == 3
+    for root, _ in pairs:
+        law, _, _ = book.resolve_for_symptom(root)
+        assert law is not None and book.is_law_suspended(law) is True
+
+    # Re-confirm unchanged pairs 1..4 in Gen 3 with the SAME actions.
+    for idx in range(1, 5):
+        root, act = pairs[idx]
+        book.ingest_claim(
+            GraphEvidenceClaim(f"g3_{idx}", 10 + idx, 3, "rare_root", root, None, act, True)
+        )
+        law, _, _ = book.resolve_for_symptom(root)
+        assert law is not None
+        assert law.valid_since_gen == 1
+        assert law.last_verified_gen == 3
+        assert law.support_count == 2
+        assert book.is_law_suspended(law) is False
+
+    # Pair 0 was NOT re-confirmed with a Gen-3 claim yet, so it remains suspended.
+    law0, _, _ = book.resolve_for_symptom(pairs[0][0])
+    assert law0 is not None and book.is_law_suspended(law0) is True
+
+
+def test_verify_gi_ablation_manifest_rejects_empty_and_tampered_manifests(
+    tmp_path: Path,
+) -> None:
+    """Verifier must reject empty manifests and tampered scores even if SQLite is intact."""
+
+    empty_manifest = tmp_path / "empty-manifest.json"
+    empty_manifest.write_text(json.dumps({"schema": GI_MANIFEST_SCHEMA}), encoding="utf-8")
+    empty_res = verify_gi_ablation_manifest(empty_manifest)
+    assert empty_res["verified"] is False
+    assert empty_res["checked_sqlite_files"] == 0
+    assert empty_res["mismatches"]
+
+    # Produce a valid 1-arm manifest, then tamper ONLY with rare_later_successes.
+    cfg = MultiHopConfig(seed=20270201, generations=4, shift_generation=3, enable_multi_hop=True)
+    _, symptom_to_pattern, _, _ = _build_m2_world_spec(cfg)
+    all_pairs = list(symptom_to_pattern.keys())
+    primary = HeterogeneousMockBackend(
+        model_id="mock-family-alpha",
+        blind_pairs=frozenset(all_pairs[:3]),
+    )
+    report = run_gi_ablation_suite(
+        primary_backend=primary,
+        config=cfg,
+        ablations=[ALL_ABLATION_PRESETS["A1_COMPRESSION"]],
+        custody_dir=tmp_path,
+    )
+    manifest_path = Path(report["manifest_path"])
+    assert verify_gi_ablation_manifest(manifest_path)["verified"] is True
+
+    tampered = json.loads(manifest_path.read_text(encoding="utf-8"))
+    tampered["arms"]["A1_COMPRESSION"]["rare_later_successes"] += 1
+    tampered_path = tmp_path / "tampered-manifest.json"
+    tampered_path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+    tampered_res = verify_gi_ablation_manifest(tampered_path)
+    assert tampered_res["verified"] is False
+    assert any("rare_later_successes mismatch" in m for m in tampered_res["mismatches"])
