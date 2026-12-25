@@ -20,10 +20,17 @@ Implements the artifact- and receipt-based boundary specified in
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import random
+import re
 import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -419,6 +426,320 @@ class SubprocessASRIBackend:
             raw_answer=str(parsed["answer"]),
             receipt=receipt,
         )
+
+
+class PersistentSubprocessASRIBackend:
+    """Ephemeral per-run JSONL worker keeping a local model loaded for one run.
+
+    Spawns a single child process (e.g. ``asri_qwen_worker.py`` inside the
+    ``Resonance-ASRI`` venv), sends one JSON request line per rare incident,
+    and guarantees full process termination and VRAM release on ``close()`` or
+    context-manager ``__exit__``.
+    """
+
+    def __init__(
+        self,
+        *,
+        artifact: ASRIModelArtifact,
+        command: Sequence[str],
+        env: Mapping[str, str] | None = None,
+        shutdown_timeout_seconds: float = 15.0,
+    ) -> None:
+        if not command:
+            raise ValueError("command must be non-empty")
+        self._artifact = artifact
+        self._command = tuple(command)
+        self._env = dict(env) if env is not None else None
+        self._shutdown_timeout_seconds = shutdown_timeout_seconds
+        self._proc: subprocess.Popen[str] | None = None
+
+    @property
+    def artifact(self) -> ASRIModelArtifact:
+        return self._artifact
+
+    @property
+    def worker_pid(self) -> int | None:
+        return self._proc.pid if self._proc is not None else None
+
+    @property
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def start(self) -> None:
+        if self.is_running:
+            return
+        self._proc = subprocess.Popen(
+            list(self._command),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+            env=self._env,
+        )
+
+    def close(self) -> None:
+        proc = self._proc
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(json.dumps({"command": "shutdown"}) + "\n")
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=self._shutdown_timeout_seconds)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5.0)
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            self._proc = None
+
+    def __enter__(self) -> PersistentSubprocessASRIBackend:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.close()
+
+    def invoke(
+        self,
+        *,
+        run_id: str,
+        policy_id: str,
+        prompt: str,
+        retrieval_count: int,
+    ) -> ASRIInvocationResult:
+        if not self.is_running:
+            self.start()
+        proc = self._proc
+        assert proc is not None and proc.stdin is not None and proc.stdout is not None
+        request_line = json.dumps(
+            {
+                "run_id": run_id,
+                "policy_id": policy_id,
+                "prompt": prompt,
+                "retrieval_count": retrieval_count,
+            },
+            separators=(",", ":"),
+        )
+        proc.stdin.write(request_line + "\n")
+        proc.stdin.flush()
+        response_line = proc.stdout.readline()
+        if not response_line:
+            stderr_text = proc.stderr.read() if proc.stderr is not None else ""
+            raise RuntimeError(
+                f"ASRI persistent worker exited unexpectedly (rc={proc.poll()}): "
+                f"{stderr_text.strip()}"
+            )
+        parsed = json.loads(response_line)
+        if "error" in parsed:
+            raise RuntimeError(f"ASRI worker error: {parsed['error']}")
+        receipt = receipt_from_asri_dict(
+            parsed["receipt"],
+            input_digest=_sha256_text(prompt),
+        )
+        return ASRIInvocationResult(
+            raw_answer=str(parsed["answer"]),
+            receipt=receipt,
+        )
+
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def strip_thinking_tags(text: str) -> str:
+    """Strip ``<think>...</think>`` reasoning blocks without altering final text."""
+
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    if "</think>" in cleaned.lower():
+        parts = re.split(r"</think>", cleaned, flags=re.IGNORECASE)
+        cleaned = parts[-1]
+    return cleaned.strip()
+
+
+def _validate_loopback_base_url(base_url: str, *, allow_remote: bool = False) -> str:
+    normalized = base_url.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(normalized)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"invalid OpenAI-compatible base_url: {base_url!r}")
+    if not allow_remote and parsed.hostname.lower() not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            f"refusing non-loopback OpenAI base_url {base_url!r} for local M4 run "
+            "(pass allow_remote=True only if explicitly intended)"
+        )
+    return normalized
+
+
+def _default_lmstudio_base_url(host: str = "127.0.0.1", port: int = 1234) -> str:
+    return f"http://{host}:{port}"
+
+
+class LMStudioOpenAIBackend:
+    """Local OpenAI-compatible HTTP backend for LM Studio / llama.cpp GGUF servers.
+
+    Enforces loopback-only endpoints by default so M4 runs remain strictly local
+    with ``estimated_cost_usd = 0.0``. Strips ``<think>...</think>`` reasoning
+    blocks before action parsing while preserving reported token usage and latency
+    in ``ASRIExecutionReceipt`` (never storing private chain-of-thought text).
+    """
+
+    def __init__(
+        self,
+        *,
+        artifact: ASRIModelArtifact,
+        base_url: str | None = None,
+        model: str | None = None,
+        api_key: str = "lm-studio",
+        temperature: float = 0.0,
+        max_tokens: int = 256,
+        request_timeout_seconds: float = 120.0,
+        strip_thinking: bool = True,
+        disable_thinking: bool = False,
+        allow_remote: bool = False,
+        unload_command: Sequence[str] | None = None,
+        specialist_tag: str = "s0-lmstudio-local",
+    ) -> None:
+        resolved_base = base_url if base_url is not None else _default_lmstudio_base_url()
+        self._artifact = artifact
+        self._base_url = _validate_loopback_base_url(resolved_base, allow_remote=allow_remote)
+        self._model = model or artifact.model_id
+        self._api_key = api_key
+        self._temperature = float(temperature)
+        self._max_tokens = int(max_tokens)
+        self._request_timeout_seconds = float(request_timeout_seconds)
+        self._strip_thinking = bool(strip_thinking)
+        self._disable_thinking = bool(disable_thinking)
+        self._unload_command = tuple(unload_command) if unload_command is not None else None
+        self._specialist_tag = specialist_tag
+        self._closed = False
+
+    @property
+    def artifact(self) -> ASRIModelArtifact:
+        return self._artifact
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._unload_command:
+            try:
+                subprocess.run(
+                    list(self._unload_command),
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=30.0,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    def __enter__(self) -> LMStudioOpenAIBackend:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.close()
+
+    def invoke(
+        self,
+        *,
+        run_id: str,
+        policy_id: str,
+        prompt: str,
+        retrieval_count: int,
+    ) -> ASRIInvocationResult:
+        if self._closed:
+            raise RuntimeError("LMStudioOpenAIBackend is closed")
+        endpoint = f"{self._base_url}/v1/chat/completions"
+        payload: dict[str, Any] = {
+            "model": self._model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": self._temperature,
+            "max_tokens": self._max_tokens,
+            "stream": False,
+        }
+        if self._disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        body = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self._api_key}",
+        }
+        request = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
+        started = time.perf_counter()
+        try:
+            with urllib.request.urlopen(request, timeout=self._request_timeout_seconds) as resp:
+                raw_bytes = resp.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+            raise RuntimeError(
+                f"LM Studio HTTP {exc.code} from {endpoint}: {detail}"
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(
+                f"Failed to reach local OpenAI-compatible server at {endpoint}: {exc.reason}"
+            ) from exc
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
+
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+        choices = parsed.get("choices") or []
+        if not choices:
+            raise RuntimeError(f"LM Studio response missing choices: {parsed}")
+        message = choices[0].get("message") or {}
+        content = str(message.get("content") or "")
+        raw_answer = strip_thinking_tags(content) if self._strip_thinking else content.strip()
+
+        usage = parsed.get("usage") or {}
+        input_tokens = int(usage.get("prompt_tokens") or max(1, len(prompt.split())))
+        output_tokens = int(usage.get("completion_tokens") or max(1, len(content.split())))
+        receipt = ASRIExecutionReceipt(
+            run_id=run_id,
+            model_id=self._artifact.model_id,
+            policy_id=policy_id,
+            input_digest=_sha256_text(prompt),
+            reasoning_iterations=1,
+            specialists_activated=(self._specialist_tag,),
+            retrieval_count=int(retrieval_count),
+            verifier_count=0,
+            tool_calls=0,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            latency_ms=latency_ms,
+            resource_metrics={
+                "provider_calls": 1.0,
+                "estimated_cost_usd": 0.0,
+            },
+            outcome_metrics={},
+        )
+        return ASRIInvocationResult(raw_answer=raw_answer, receipt=receipt)
 
 
 def run_m4_asri_comparison(
@@ -885,3 +1206,155 @@ def verify_m4_asri_manifest(manifest_path: str | Path) -> dict[str, Any]:
         "checked_receipts": checked_receipts,
         "mismatches": mismatches,
     }
+
+
+def _main() -> int:
+    parser = argparse.ArgumentParser(description="Living Ops v0.2 M4 Local ASRI runner")
+    parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--manifest", type=Path, default=None)
+    parser.add_argument("--custody-dir", type=Path, default=None)
+    parser.add_argument("--seed", type=int, default=20270201)
+    parser.add_argument("--generations", type=int, default=4)
+    parser.add_argument("--shift-generation", type=int, default=3)
+    parser.add_argument("--no-shuffle", action="store_true")
+    parser.add_argument("--mode", choices=("mock", "qwen-local", "openai-local"), default="mock")
+    parser.add_argument("--worker-python", type=str, default=sys.executable)
+    parser.add_argument("--asri-src", type=str, default=r"C:\AI\Resonance-ASRI\src")
+    parser.add_argument("--hf-home", type=str, default=r"D:\huggingface_cache")
+    parser.add_argument("--model-id", type=str, default="Qwen/Qwen3-4B-Instruct-2507")
+    parser.add_argument("--revision", type=str, default="")
+    parser.add_argument("--max-new-tokens", type=int, default=64)
+    parser.add_argument("--host", type=str, default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=1234)
+    parser.add_argument("--base-url", type=str, default="")
+    parser.add_argument("--request-timeout", type=float, default=120.0)
+    parser.add_argument("--no-strip-thinking", action="store_true")
+    parser.add_argument("--disable-thinking", action="store_true")
+    parser.add_argument("--allow-remote", action="store_true")
+    parser.add_argument("--total-parameters", type=int, default=4_000_000_000)
+    parser.add_argument("--unload-lms-model", type=str, default="")
+    args = parser.parse_args()
+
+    if args.verify_only:
+        if args.manifest is None:
+            parser.error("--manifest is required with --verify-only")
+        result = verify_m4_asri_manifest(args.manifest)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result["verified"] else 1
+
+    cfg = MultiHopConfig(
+        seed=args.seed,
+        generations=args.generations,
+        shift_generation=args.shift_generation,
+        enable_multi_hop=True,
+    )
+    rev_tag = args.revision[:12] if args.revision else "local"
+    if args.mode == "openai-local":
+        base_url = (
+            args.base_url.strip() or _default_lmstudio_base_url(args.host, args.port)
+        )
+        artifact = ASRIModelArtifact(
+            model_id=args.model_id,
+            architecture_version="lmstudio-openai-local",
+            checkpoint_digest=f"gguf-local:{args.revision or args.model_id}",
+            training_manifest_digest=f"lmstudio:{base_url.rstrip('/')}",
+            total_parameters=args.total_parameters,
+            active_parameter_policy=(
+                "openai-local-greedy-nonthinking"
+                if args.disable_thinking
+                else (
+                    "openai-local-greedy-strip-think"
+                    if not args.no_strip_thinking
+                    else "openai-local-greedy-raw"
+                )
+            ),
+        )
+        unload_cmd = (
+            ["lms", "unload", args.unload_lms_model] if args.unload_lms_model else None
+        )
+        with LMStudioOpenAIBackend(
+            artifact=artifact,
+            base_url=base_url,
+            model=args.model_id,
+            max_tokens=args.max_new_tokens,
+            request_timeout_seconds=args.request_timeout,
+            strip_thinking=not args.no_strip_thinking,
+            disable_thinking=args.disable_thinking,
+            allow_remote=args.allow_remote,
+            unload_command=unload_cmd,
+        ) as backend:
+            report = run_m4_asri_comparison(
+                backend,
+                cfg,
+                policy_id="lmstudio-openai-local",
+                shuffle_prompt_evidence=not args.no_shuffle,
+                custody_dir=args.custody_dir,
+            )
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
+    worker_script = Path(__file__).resolve().with_name("asri_qwen_worker.py")
+    if args.mode == "mock":
+        artifact = ASRIModelArtifact(
+            model_id=f"{args.model_id}@{rev_tag}",
+            architecture_version="asri-s0-mock-worker",
+            checkpoint_digest=f"sha256:{args.revision or 'offline-mock'}",
+            training_manifest_digest="sha256:offline-mock-manifest",
+            total_parameters=args.total_parameters,
+            active_parameter_policy="s0-greedy-nonthinking",
+        )
+        command = [
+            args.worker_python,
+            str(worker_script),
+            "--mode",
+            "mock",
+            "--model-id",
+            artifact.model_id,
+        ]
+    else:
+        from .asri_qwen_worker import resolve_local_hf_snapshot
+
+        snapshot_path, resolved_rev = resolve_local_hf_snapshot(
+            hf_home=Path(args.hf_home),
+            model_id=args.model_id,
+            revision=args.revision or None,
+        )
+        artifact = ASRIModelArtifact(
+            model_id=f"{args.model_id}@{resolved_rev[:12]}",
+            architecture_version="asri-s0-qwen-local",
+            checkpoint_digest=f"hf-snapshot:{resolved_rev}",
+            training_manifest_digest=f"hf-cache:{snapshot_path.name}",
+            total_parameters=args.total_parameters,
+            active_parameter_policy="s0-greedy-nonthinking",
+        )
+        command = [
+            args.worker_python,
+            str(worker_script),
+            "--mode",
+            "qwen-local",
+            "--asri-src",
+            args.asri_src,
+            "--hf-home",
+            args.hf_home,
+            "--model-id",
+            args.model_id,
+            "--revision",
+            resolved_rev,
+            "--max-new-tokens",
+            str(args.max_new_tokens),
+        ]
+
+    with PersistentSubprocessASRIBackend(artifact=artifact, command=command) as backend:
+        report = run_m4_asri_comparison(
+            backend,
+            cfg,
+            policy_id=f"asri-s0-{args.mode}",
+            shuffle_prompt_evidence=not args.no_shuffle,
+            custody_dir=args.custody_dir,
+        )
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
