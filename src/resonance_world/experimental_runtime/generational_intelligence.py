@@ -992,6 +992,7 @@ def _main() -> int:
     parser.add_argument("--secondary-model", type=str, default="qwen3-14b")
     parser.add_argument("--secondary-params", type=int, default=14_000_000_000)
     parser.add_argument("--max-new-tokens", type=int, default=128)
+    parser.add_argument("--request-timeout", type=float, default=300.0)
     parser.add_argument("--disable-thinking", action="store_true")
     parser.add_argument("--allow-remote", action="store_true")
     args = parser.parse_args()
@@ -1060,6 +1061,7 @@ def _main() -> int:
             base_url=base_url,
             model=args.primary_model,
             max_tokens=args.max_new_tokens,
+            request_timeout_seconds=args.request_timeout,
             disable_thinking=args.disable_thinking,
             allow_remote=args.allow_remote,
         ) as primary_backend,
@@ -1068,6 +1070,7 @@ def _main() -> int:
             base_url=base_url,
             model=args.secondary_model,
             max_tokens=args.max_new_tokens,
+            request_timeout_seconds=args.request_timeout,
             disable_thinking=args.disable_thinking,
             allow_remote=args.allow_remote,
         ) as secondary_backend,
