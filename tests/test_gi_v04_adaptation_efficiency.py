@@ -1,0 +1,232 @@
+"""Offline verification tests for GI-v0.4.3 Adaptation & Efficiency branches.
+
+Zero GPU calls. Validates:
+1. Interactive Adaptation across stable, noisy_stable, and single_family_shift
+   (zero false alarms on 1-trial noise, M5 suspension after threshold=2,
+   recovery on shifted family, zero collateral impact on intact families).
+2. Hybrid Efficiency Router (System-1 offload on unchanged repeats, escalation
+   on same-alias symptom-changed traps vs unguarded SYMBOLIC_RULE stale error,
+   and C/S economic break-even accounting).
+3. Two-World Zero-Leakage Gate on interactive System-2 update paths + negative control.
+4. Full 3-seed 6-arm GI-v0.4.3 suite with branch-order invariance and explicit
+   separation of semantic_gain from economic_gain.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from resonance_world.experimental_runtime.gi_v04_adaptation_efficiency import (
+    AdaptiveMockLLMBackend,
+    compute_economic_breakeven,
+    run_adaptation_branch,
+    run_efficiency_branch,
+    run_gi_v04_3_suite,
+    run_two_world_interactive_zero_leakage_gate,
+)
+from resonance_world.experimental_runtime.gi_v04_arena import (
+    build_gi_v04_world,
+    build_neutral_source_ledger,
+    freeze_post_g2_snapshot,
+)
+from resonance_world.experimental_runtime.gi_v04_transfer import (
+    GI_V04_2_ARMS,
+    prepare_arm_memories,
+)
+
+
+def test_adaptation_stable_noisy_and_single_family_shift_recovery_and_collateral(
+    tmp_path: Path,
+) -> None:
+    """Adaptation resists 1-trial noise, suspends only shifted M5, and protects intact families."""
+
+    world = build_gi_v04_world(seed=20270401, law_polarity="normal")
+    ledger = build_neutral_source_ledger(world)
+    memories, _ = prepare_arm_memories(source_ledger=ledger, arms=GI_V04_2_ARMS)
+    backend = AdaptiveMockLLMBackend()
+
+    dir_a9 = tmp_path / "snap_a9"
+    dir_a9.mkdir(parents=True, exist_ok=True)
+    snap_a9 = dir_a9 / "snapshot.json"
+    freeze_post_g2_snapshot(
+        world=world,
+        arm_id="A9_ABSTRACT_PRINCIPLES",
+        source_ledger=ledger,
+        store_path=dir_a9 / "kernel.sqlite",
+        snapshot_path=snap_a9,
+        memory_override=memories["A9_ABSTRACT_PRINCIPLES"],
+    )
+    res_a9 = run_adaptation_branch(
+        world=world,
+        arm_id="A9_ABSTRACT_PRINCIPLES",
+        snapshot_path=snap_a9,
+        llm_backend=backend,
+        falsification_threshold=2,
+    )
+    assert res_a9["pre_call_audit_passed"] is True, res_a9["prompt_audit_violations"]
+
+    # 1. Stable & Noisy-Stable: zero false alarms (1 transient blip must NOT suspend M5)
+    assert res_a9["regimes"]["stable"]["false_alarm_rate"] == 0.0
+    assert res_a9["regimes"]["stable"]["accuracy"] == 1.0
+    assert res_a9["regimes"]["noisy_stable"]["false_alarm_rate"] == 0.0
+    assert res_a9["regimes"]["noisy_stable"]["suspended_principles"] == []
+
+    # 2. Single-Family Shift: recovers on shifted cache family with 0 collateral on intact families
+    shift = res_a9["regimes"]["single_family_shift"]
+    assert shift["initial_shift_loss"] == 1.0
+    assert shift["trials_to_recovery"] is not None
+    assert shift["trials_to_recovery"] <= 3
+    assert len(shift["suspended_principles"]) == 1
+    assert shift["collateral_impact_intact_error_rate"] == 0.0
+
+    # Verify threshold=1 triggers suspension immediately on shifted family while intact stays active
+    dir_t1 = tmp_path / "snap_a9_t1"
+    dir_t1.mkdir(parents=True, exist_ok=True)
+    snap_a9_t1 = dir_t1 / "snapshot.json"
+    freeze_post_g2_snapshot(
+        world=world,
+        arm_id="A9_ABSTRACT_PRINCIPLES",
+        source_ledger=ledger,
+        store_path=dir_t1 / "kernel.sqlite",
+        snapshot_path=snap_a9_t1,
+        memory_override=memories["A9_ABSTRACT_PRINCIPLES"],
+    )
+    res_t1 = run_adaptation_branch(
+        world=world,
+        arm_id="A9_ABSTRACT_PRINCIPLES",
+        snapshot_path=snap_a9_t1,
+        llm_backend=backend,
+        falsification_threshold=1,
+    )
+    assert len(res_t1["regimes"]["single_family_shift"]["suspended_principles"]) == 1
+    assert res_t1["regimes"]["single_family_shift"]["collateral_impact_intact_error_rate"] == 0.0
+    # And confirm threshold=1 DOES suffer a false alarm under noisy_stable (proving T=2 value)
+    assert res_t1["regimes"]["noisy_stable"]["false_alarm_rate"] > 0.0
+
+
+def test_efficiency_hybrid_router_offload_trap_guard_and_economic_breakeven(
+    tmp_path: Path,
+) -> None:
+    """Hybrid router offloads repeats (0 LLM), catches symptom-changed trap, and computes C/S."""
+
+    world = build_gi_v04_world(seed=20270401, law_polarity="normal")
+    ledger = build_neutral_source_ledger(world)
+    memories, _ = prepare_arm_memories(source_ledger=ledger, arms=GI_V04_2_ARMS)
+    backend = AdaptiveMockLLMBackend()
+
+    results = {}
+    for arm in ("SYMBOLIC_RULE", "RAW_HISTORY_LLM", "A9_ABSTRACT_PRINCIPLES"):
+        sdir = tmp_path / f"snap_{arm}"
+        sdir.mkdir(parents=True, exist_ok=True)
+        snap = sdir / "snapshot.json"
+        freeze_post_g2_snapshot(
+            world=world,
+            arm_id=arm,
+            source_ledger=ledger,
+            store_path=sdir / "kernel.sqlite",
+            snapshot_path=snap,
+            memory_override=memories[arm],
+        )
+        results[arm] = run_efficiency_branch(
+            world=world,
+            source_ledger=ledger,
+            arm_id=arm,
+            snapshot_path=snap,
+            llm_backend=backend,
+        )
+        assert results[arm]["pre_call_audit_passed"] is True
+
+    # Unguarded SYMBOLIC_RULE gets 100% on unchanged repeats but 100% stale-rule error on trap
+    assert results["SYMBOLIC_RULE"]["repeat_accuracy"] == 1.0
+    assert results["SYMBOLIC_RULE"]["stale_rule_error_rate"] == 1.0
+    assert results["SYMBOLIC_RULE"]["llm_calls"] == 0
+
+    # Hybrid A9 offloads 3/4 repeats to System 1 (0 LLM calls) and escalates trap -> 0% stale error
+    assert results["A9_ABSTRACT_PRINCIPLES"]["system1_offload_ratio"] == 0.75
+    assert results["A9_ABSTRACT_PRINCIPLES"]["llm_calls"] == 1
+    assert results["A9_ABSTRACT_PRINCIPLES"]["repeat_accuracy"] == 1.0
+    assert results["A9_ABSTRACT_PRINCIPLES"]["stale_rule_error_rate"] == 0.0
+    assert results["A9_ABSTRACT_PRINCIPLES"]["overall_accuracy"] == 1.0
+
+    # RAW_HISTORY_LLM calls LLM on all 4 decisions -> much higher token usage than Hybrid A9
+    assert results["RAW_HISTORY_LLM"]["llm_calls"] == 4
+    assert results["A9_ABSTRACT_PRINCIPLES"]["total_tokens"] < (
+        results["RAW_HISTORY_LLM"]["total_tokens"]
+    )
+
+    # Verify C/S break-even helper (both positive savings and quality-gated rejection)
+    pos = compute_economic_breakeven(
+        setup_cost_c=250.0,
+        arm_marginal_cost=100.0,
+        baseline_marginal_cost=300.0,
+        arm_accuracy=1.0,
+        baseline_accuracy=1.0,
+    )
+    assert pos["status"] == "positive_savings"
+    assert pos["marginal_savings_S"] == 200.0
+    assert pos["break_even_decisions"] == 2  # ceil(250 / 200) = 2
+
+    rej = compute_economic_breakeven(
+        setup_cost_c=100.0,
+        arm_marginal_cost=50.0,
+        baseline_marginal_cost=300.0,
+        arm_accuracy=0.75,
+        baseline_accuracy=1.0,
+    )
+    assert rej["status"] == "lower_quality_than_baseline"
+    assert rej["break_even_decisions"] is None
+
+
+def test_two_world_zero_leakage_gate_on_interactive_system2_paths_and_negative_control(
+    tmp_path: Path,
+) -> None:
+    """Two-World Zero-Leakage Gate passes on interactive paths and catches injected leak."""
+
+    clean = run_two_world_interactive_zero_leakage_gate(
+        work_dir=tmp_path / "clean",
+        seed=20270401,
+        inject_leak=False,
+    )
+    assert clean["passed"] is True, clean
+
+    leaked = run_two_world_interactive_zero_leakage_gate(
+        work_dir=tmp_path / "leaked",
+        seed=20270401,
+        inject_leak=True,
+    )
+    assert leaked["passed"] is False
+    assert len(leaked["mismatches"]) >= 1
+
+
+def test_gi_v04_3_full_suite_branch_order_invariance_and_separated_closeout(
+    tmp_path: Path,
+) -> None:
+    """Full 3-seed 6-arm GI-v0.4.3 suite is branch-order invariant and separates semantic/econ."""
+
+    fwd = run_gi_v04_3_suite(
+        custody_dir=tmp_path / "fwd",
+        llm_backend=AdaptiveMockLLMBackend(),
+        branch_order=("adaptation", "efficiency"),
+    )
+    rev = run_gi_v04_3_suite(
+        custody_dir=tmp_path / "rev",
+        llm_backend=AdaptiveMockLLMBackend(),
+        branch_order=("efficiency", "adaptation"),
+    )
+
+    assert fwd["claim_status"] == "exploratory_pilot_only"
+    assert fwd["pre_call_audits_passed"] is True
+    assert rev["pre_call_audits_passed"] is True
+
+    # Branch-order invariance: exact same receipts digests regardless of execution order
+    assert fwd["branch_digests"] == rev["branch_digests"]
+
+    # Separated closeout report keys exist for all 6 arms
+    assert set(fwd["semantic_gain"].keys()) == set(GI_V04_2_ARMS)
+    assert set(fwd["economic_gain"].keys()) == set(GI_V04_2_ARMS)
+
+    # Hybrid A9 achieves positive token savings over RAW_HISTORY_LLM at equal (100%) accuracy
+    a9_econ = fwd["economic_gain"]["A9_ABSTRACT_PRINCIPLES"]
+    assert a9_econ["system1_offload_ratio"] == 0.75
+    assert a9_econ["breakeven_vs_raw_history_tokens"]["status"] == "positive_savings"
+    assert a9_econ["breakeven_vs_raw_history_tokens"]["marginal_savings_S"] > 0
