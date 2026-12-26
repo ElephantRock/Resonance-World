@@ -1,4 +1,4 @@
-"""Offline unit & ablation tests for Generational Intelligence Track (GI-v0.1 & GI-v0.2)."""
+"""Offline unit & ablation tests for Generational Intelligence Track (GI-v0.1, v0.2, v0.3)."""
 
 from __future__ import annotations
 
@@ -10,10 +10,14 @@ from resonance_world.experimental_runtime.generational_intelligence import (
     ALL_ABLATION_PRESETS,
     GI_MANIFEST_SCHEMA,
     GI_V02_PRESETS,
+    GI_V03_PRESETS,
+    GI_V03_REGIMES,
     ConceptualLawBook,
     HeterogeneousMockBackend,
     ReframingTracker,
+    SymbolicRuleBackend,
     run_gi_ablation_suite,
+    run_gi_v03_stress_suite,
     verify_gi_ablation_manifest,
 )
 from resonance_world.experimental_runtime.living_ops_m2 import (
@@ -366,3 +370,300 @@ def test_verify_gi_ablation_manifest_rejects_empty_and_tampered_manifests(
     tampered_res = verify_gi_ablation_manifest(tampered_path)
     assert tampered_res["verified"] is False
     assert any("rare_later_successes mismatch" in m for m in tampered_res["mismatches"])
+
+
+def test_gi_v03_unified_shuffle_and_decoupled_collision_align_pre_shift_prompts(
+    tmp_path: Path,
+) -> None:
+    """With GI-v0.3 controls enabled, A4 and A8 receive byte-identical Gen 1-2 prompts."""
+
+    cfg = MultiHopConfig(seed=20270201, generations=4, shift_generation=3, enable_multi_hop=True)
+    _, symptom_to_pattern, _, _ = _build_m2_world_spec(cfg)
+    all_pairs = list(symptom_to_pattern.keys())
+    primary = HeterogeneousMockBackend(model_id="mock-alpha", blind_pairs=frozenset(all_pairs[:3]))
+    secondary = HeterogeneousMockBackend(model_id="mock-beta", blind_pairs=frozenset(all_pairs[3:]))
+
+    report = run_gi_ablation_suite(
+        primary_backend=primary,
+        secondary_backend=secondary,
+        config=cfg,
+        ablations=[
+            ALL_ABLATION_PRESETS["A4_COMP_DIV"],
+            ALL_ABLATION_PRESETS["A8_COMP_DIV_SHIFT"],
+        ],
+        unify_shuffle_key=True,
+        decouple_collision_guard=True,
+        custody_dir=tmp_path,
+    )
+    assert report["all_replays_matched"] is True
+    assert report["v03_controls"]["unify_shuffle_key"] is True
+    assert report["v03_controls"]["decouple_collision_guard"] is True
+
+    a4_receipts = [
+        json.loads(line)
+        for line in Path(report["arms"]["A4_COMP_DIV"]["receipts_jsonl"]).read_text(
+            encoding="utf-8"
+        ).splitlines()
+        if line.strip()
+    ]
+    a8_receipts = [
+        json.loads(line)
+        for line in Path(report["arms"]["A8_COMP_DIV_SHIFT"]["receipts_jsonl"]).read_text(
+            encoding="utf-8"
+        ).splitlines()
+        if line.strip()
+    ]
+    # First 12 rare tasks are Gen 1 + Gen 2 (pre-shift); digests must match 100%.
+    assert len(a4_receipts) == len(a8_receipts) == 24
+    for idx in range(12):
+        assert a4_receipts[idx]["input_digest"] == a8_receipts[idx]["input_digest"]
+
+
+def test_gi_v03_symbolic_rule_arm_runs_zero_llm_and_verifies(
+    tmp_path: Path,
+) -> None:
+    """SYMBOLIC_RULE runs with SymbolicRuleBackend, computes delta_vs_symbolic, and verifies."""
+
+    assert "SYMBOLIC_RULE" in GI_V03_PRESETS
+    cfg = MultiHopConfig(seed=20270201, generations=4, shift_generation=3, enable_multi_hop=True)
+    _, symptom_to_pattern, _, _ = _build_m2_world_spec(cfg)
+    all_pairs = list(symptom_to_pattern.keys())
+    primary = HeterogeneousMockBackend(model_id="mock-alpha", blind_pairs=frozenset(all_pairs[:3]))
+    secondary = HeterogeneousMockBackend(model_id="mock-beta", blind_pairs=frozenset(all_pairs[3:]))
+    symbolic = SymbolicRuleBackend()
+
+    report = run_gi_ablation_suite(
+        primary_backend=primary,
+        secondary_backend=secondary,
+        config=cfg,
+        ablations=[
+            ALL_ABLATION_PRESETS["SYMBOLIC_RULE"],
+            ALL_ABLATION_PRESETS["A1_COMPRESSION"],
+            ALL_ABLATION_PRESETS["A8_COMP_DIV_SHIFT"],
+        ],
+        unify_shuffle_key=True,
+        decouple_collision_guard=True,
+        symbolic_backend=symbolic,
+        custody_dir=tmp_path,
+    )
+    assert report["all_replays_matched"] is True
+    sym_receipts = [
+        json.loads(line)
+        for line in Path(report["arms"]["SYMBOLIC_RULE"]["receipts_jsonl"]).read_text(
+            encoding="utf-8"
+        ).splitlines()
+        if line.strip()
+    ]
+    assert len(sym_receipts) == 24
+    assert all(r["model_id"] == symbolic.artifact.model_id for r in sym_receipts)
+    assert report["arms"]["SYMBOLIC_RULE"]["rare_accuracy_later"] >= 0.7
+    assert "A8_COMP_DIV_SHIFT" in report["attribution"]
+    assert "delta_vs_symbolic" in report["attribution"]["A8_COMP_DIV_SHIFT"]
+    assert "delta_vs_symbolic" in report["attribution"]["A1_COMPRESSION"]
+
+    verify = verify_gi_ablation_manifest(Path(report["manifest_path"]))
+    assert verify["verified"] is True
+    assert verify["checked_sqlite_files"] == 3
+
+
+def test_gi_v03_four_stress_regimes_and_shift_threshold() -> None:
+    """All 4 regimes replay cleanly, STABLE has 0 false alarms, and threshold=2 damps noise."""
+
+    assert set(GI_V03_REGIMES.keys()) == {
+        "STABLE",
+        "NOISY_STABLE",
+        "PARTIAL_SHIFT",
+        "FULL_SHIFT_VAR",
+    }
+    cfg = MultiHopConfig(seed=20270201, generations=4, shift_generation=3, enable_multi_hop=True)
+    _, symptom_to_pattern, _, _ = _build_m2_world_spec(cfg)
+    all_pairs = list(symptom_to_pattern.keys())
+    primary = HeterogeneousMockBackend(model_id="mock-alpha", blind_pairs=frozenset(all_pairs[:3]))
+    secondary = HeterogeneousMockBackend(model_id="mock-beta", blind_pairs=frozenset(all_pairs[3:]))
+
+    suite_t1 = run_gi_v03_stress_suite(
+        primary_backend=primary,
+        secondary_backend=secondary,
+        seeds=(20270201,),
+        shift_failure_threshold=1,
+    )
+    suite_t2 = run_gi_v03_stress_suite(
+        primary_backend=primary,
+        secondary_backend=secondary,
+        seeds=(20270201,),
+        shift_failure_threshold=2,
+    )
+    assert suite_t1["all_replays_matched"] is True
+    assert suite_t2["all_replays_matched"] is True
+
+    # STABLE regime must have 0 M4 shift detections.
+    stable_a8 = suite_t1["regimes"]["STABLE"]["arms"]["A8_COMP_DIV_SHIFT"]
+    assert stable_a8["m4_shift_detections"] == 0
+    assert stable_a8["false_alarms"] == 0
+
+    # NOISY_STABLE: threshold=2 should not trigger more false alarms than threshold=1.
+    noisy_t1 = suite_t1["regimes"]["NOISY_STABLE"]["arms"]["A8_COMP_DIV_SHIFT"]
+    noisy_t2 = suite_t2["regimes"]["NOISY_STABLE"]["arms"]["A8_COMP_DIV_SHIFT"]
+    assert noisy_t2["m4_shift_detections"] <= noisy_t1["m4_shift_detections"]
+
+
+def test_gi_v03_per_law_suspension_isolates_failed_laws_and_improves_partial_shift() -> None:
+    """per_law suspension suspends only the failing root law and lifts PARTIAL_SHIFT."""
+
+    book = ConceptualLawBook(shift_failure_threshold=1, suspension_scope="per_law")
+    pairs = [
+        (("auth", "gateway"), "quarantine_shard"),
+        (("billing", "storage"), "rollback_epoch"),
+        (("search", "cache"), "drain_replica"),
+    ]
+    for seq, (root, act) in enumerate(pairs):
+        book.ingest_claim(
+            GraphEvidenceClaim(f"g1_{seq}", seq, 1, "rare_root", root, None, act, True)
+        )
+
+    # Only pair 0 fails in Gen 3 -> ONLY pair 0 is suspended; pairs 1..2 stay active.
+    assert book.record_law_outcome(pairs[0][0], pairs[0][1], generation=3, succeeded=False) is True
+    law0, _, _ = book.resolve_for_symptom(pairs[0][0])
+    assert law0 is not None
+    assert book.is_law_suspended(law0) is True
+    assert book.law_suspended_gen(law0) == 3
+
+    for root, _ in pairs[1:]:
+        law_i, _, _ = book.resolve_for_symptom(root)
+        assert law_i is not None
+        assert book.is_law_suspended(law_i) is False
+        assert book.law_suspended_gen(law_i) is None
+
+    # Stress check on PARTIAL_SHIFT & FULL_SHIFT_VAR: global vs per_law.
+    cfg = MultiHopConfig(seed=20270201, generations=4, shift_generation=3, enable_multi_hop=True)
+    _, symptom_to_pattern, _, _ = _build_m2_world_spec(cfg)
+    all_pairs = list(symptom_to_pattern.keys())
+    primary = HeterogeneousMockBackend(model_id="mock-alpha", blind_pairs=frozenset(all_pairs[:3]))
+    secondary = HeterogeneousMockBackend(model_id="mock-beta", blind_pairs=frozenset(all_pairs[3:]))
+    regimes = (GI_V03_REGIMES["PARTIAL_SHIFT"], GI_V03_REGIMES["FULL_SHIFT_VAR"])
+
+    g_suite = run_gi_v03_stress_suite(
+        primary_backend=primary,
+        secondary_backend=secondary,
+        seeds=(20270201,),
+        regimes=regimes,
+        shift_failure_threshold=1,
+        suspension_scope="global",
+    )
+    p_suite = run_gi_v03_stress_suite(
+        primary_backend=primary,
+        secondary_backend=secondary,
+        seeds=(20270201,),
+        regimes=regimes,
+        shift_failure_threshold=1,
+        suspension_scope="per_law",
+    )
+    assert g_suite["all_replays_matched"] is True
+    assert p_suite["all_replays_matched"] is True
+    assert p_suite["suspension_scope"] == "per_law"
+    g_part = g_suite["regimes"]["PARTIAL_SHIFT"]["arms"]["A8_COMP_DIV_SHIFT"]["later_rate"]
+    p_part = p_suite["regimes"]["PARTIAL_SHIFT"]["arms"]["A8_COMP_DIV_SHIFT"]["later_rate"]
+    assert p_part > g_part
+
+
+def test_gi_v03_escalating_suspension_starts_per_law_then_escalates_global() -> None:
+    """escalating suspends only the 1st failing law, then escalates globally on 2nd distinct law."""
+
+    book = ConceptualLawBook(shift_failure_threshold=2, suspension_scope="escalating")
+    pairs = [
+        (("auth", "gateway"), "quarantine_shard"),
+        (("billing", "storage"), "rollback_epoch"),
+        (("search", "cache"), "drain_replica"),
+    ]
+    for seq, (root, act) in enumerate(pairs):
+        book.ingest_claim(
+            GraphEvidenceClaim(f"g1_{seq}", seq, 1, "rare_root", root, None, act, True)
+        )
+
+    # 1st failure (pair 0): ONLY pair 0 suspended; pairs 1 & 2 remain active; no global escalation.
+    assert book.record_law_outcome(pairs[0][0], pairs[0][1], generation=3, succeeded=False) is True
+    law0, _, _ = book.resolve_for_symptom(pairs[0][0])
+    law1, _, _ = book.resolve_for_symptom(pairs[1][0])
+    law2, _, _ = book.resolve_for_symptom(pairs[2][0])
+    assert law0 is not None and book.is_law_suspended(law0) is True
+    assert law1 is not None and book.is_law_suspended(law1) is False
+    assert law2 is not None and book.is_law_suspended(law2) is False
+    assert book.suspected_shift_gen is None
+    assert book.shift_detections == 0
+
+    # 2nd distinct law fails (pair 1) in Gen 3 -> escalates globally, suspending pair 2 as well.
+    assert book.record_law_outcome(pairs[1][0], pairs[1][1], generation=3, succeeded=False) is True
+    assert book.suspected_shift_gen == 3
+    assert book.shift_detections == 1
+    assert book.is_law_suspended(law1) is True
+    assert book.is_law_suspended(law2) is True
+
+    # Re-confirming unchanged pair 2 in Gen 3 restores it cleanly.
+    book.ingest_claim(
+        GraphEvidenceClaim("g3_2", 20, 3, "rare_root", pairs[2][0], None, pairs[2][1], True)
+    )
+    law2_after, _, _ = book.resolve_for_symptom(pairs[2][0])
+    assert law2_after is not None and book.is_law_suspended(law2_after) is False
+
+    # 4-regime offline stress check with escalating scope.
+    cfg = MultiHopConfig(seed=20270201, generations=4, shift_generation=3, enable_multi_hop=True)
+    _, symptom_to_pattern, _, _ = _build_m2_world_spec(cfg)
+    all_pairs = list(symptom_to_pattern.keys())
+    primary = HeterogeneousMockBackend(model_id="mock-alpha", blind_pairs=frozenset(all_pairs[:3]))
+    secondary = HeterogeneousMockBackend(model_id="mock-beta", blind_pairs=frozenset(all_pairs[3:]))
+    e_suite = run_gi_v03_stress_suite(
+        primary_backend=primary,
+        secondary_backend=secondary,
+        seeds=(20270201,),
+        shift_failure_threshold=2,
+        suspension_scope="escalating",
+    )
+    assert e_suite["all_replays_matched"] is True
+    assert e_suite["suspension_scope"] == "escalating"
+    assert e_suite["regimes"]["STABLE"]["arms"]["A8_COMP_DIV_SHIFT"]["false_alarms"] == 0
+
+
+def test_gi_v03_regime_spec_preserves_custom_task_counts() -> None:
+    """Passing regime_spec preserves custom routine_per_gen and rare_per_gen from base config."""
+
+    cfg = MultiHopConfig(seed=20270201, generations=2, routine_per_gen=0, rare_per_gen=1)
+    backend = HeterogeneousMockBackend(model_id="mock-alpha", blind_pairs=frozenset())
+    without_regime = run_gi_ablation_suite(
+        primary_backend=backend,
+        config=cfg,
+        ablations=[ALL_ABLATION_PRESETS["A7_COMP_SHIFT"]],
+    )
+    with_regime = run_gi_ablation_suite(
+        primary_backend=backend,
+        config=cfg,
+        ablations=[ALL_ABLATION_PRESETS["A7_COMP_SHIFT"]],
+        regime_spec=GI_V03_REGIMES["STABLE"],
+    )
+    assert without_regime["all_replays_matched"] is True
+    assert with_regime["all_replays_matched"] is True
+    assert without_regime["total_compute"]["calls"] == 2
+    assert with_regime["total_compute"]["calls"] == 2
+
+
+def test_gi_v03_shift_threshold_only_records_v03_controls() -> None:
+    """Overriding only shift_failure_threshold records v03_controls while defaults stay legacy."""
+
+    cfg = MultiHopConfig(seed=20270201, generations=2, routine_per_gen=0, rare_per_gen=1)
+    backend = HeterogeneousMockBackend(model_id="mock-alpha", blind_pairs=frozenset())
+    legacy = run_gi_ablation_suite(
+        primary_backend=backend,
+        config=cfg,
+        ablations=[ALL_ABLATION_PRESETS["A7_COMP_SHIFT"]],
+    )
+    threshold_only = run_gi_ablation_suite(
+        primary_backend=backend,
+        config=cfg,
+        ablations=[ALL_ABLATION_PRESETS["A7_COMP_SHIFT"]],
+        shift_failure_threshold=3,
+    )
+    assert legacy["all_replays_matched"] is True
+    assert threshold_only["all_replays_matched"] is True
+    assert "v03_controls" not in legacy
+    assert threshold_only["v03_controls"]["shift_failure_threshold"] == 3
+    assert threshold_only["v03_controls"]["suspension_scope"] == "global"
+    assert threshold_only["v03_controls"]["regime"] is None
