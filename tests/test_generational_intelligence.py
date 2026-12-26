@@ -621,3 +621,49 @@ def test_gi_v03_escalating_suspension_starts_per_law_then_escalates_global() -> 
     assert e_suite["all_replays_matched"] is True
     assert e_suite["suspension_scope"] == "escalating"
     assert e_suite["regimes"]["STABLE"]["arms"]["A8_COMP_DIV_SHIFT"]["false_alarms"] == 0
+
+
+def test_gi_v03_regime_spec_preserves_custom_task_counts() -> None:
+    """Passing regime_spec preserves custom routine_per_gen and rare_per_gen from base config."""
+
+    cfg = MultiHopConfig(seed=20270201, generations=2, routine_per_gen=0, rare_per_gen=1)
+    backend = HeterogeneousMockBackend(model_id="mock-alpha", blind_pairs=frozenset())
+    without_regime = run_gi_ablation_suite(
+        primary_backend=backend,
+        config=cfg,
+        ablations=[ALL_ABLATION_PRESETS["A7_COMP_SHIFT"]],
+    )
+    with_regime = run_gi_ablation_suite(
+        primary_backend=backend,
+        config=cfg,
+        ablations=[ALL_ABLATION_PRESETS["A7_COMP_SHIFT"]],
+        regime_spec=GI_V03_REGIMES["STABLE"],
+    )
+    assert without_regime["all_replays_matched"] is True
+    assert with_regime["all_replays_matched"] is True
+    assert without_regime["total_compute"]["calls"] == 2
+    assert with_regime["total_compute"]["calls"] == 2
+
+
+def test_gi_v03_shift_threshold_only_records_v03_controls() -> None:
+    """Overriding only shift_failure_threshold records v03_controls while defaults stay legacy."""
+
+    cfg = MultiHopConfig(seed=20270201, generations=2, routine_per_gen=0, rare_per_gen=1)
+    backend = HeterogeneousMockBackend(model_id="mock-alpha", blind_pairs=frozenset())
+    legacy = run_gi_ablation_suite(
+        primary_backend=backend,
+        config=cfg,
+        ablations=[ALL_ABLATION_PRESETS["A7_COMP_SHIFT"]],
+    )
+    threshold_only = run_gi_ablation_suite(
+        primary_backend=backend,
+        config=cfg,
+        ablations=[ALL_ABLATION_PRESETS["A7_COMP_SHIFT"]],
+        shift_failure_threshold=3,
+    )
+    assert legacy["all_replays_matched"] is True
+    assert threshold_only["all_replays_matched"] is True
+    assert "v03_controls" not in legacy
+    assert threshold_only["v03_controls"]["shift_failure_threshold"] == 3
+    assert threshold_only["v03_controls"]["suspension_scope"] == "global"
+    assert threshold_only["v03_controls"]["regime"] is None

@@ -27,7 +27,7 @@ import re
 import sqlite3
 from collections.abc import Sequence
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -752,14 +752,7 @@ def run_gi_ablation_suite(
         eff_shift = regime_spec.shift_generation
         if regime_spec.variable_shift_timing and eff_shift is not None:
             eff_shift = 2 + (base_cfg.seed % 2)
-        cfg = MultiHopConfig(
-            seed=base_cfg.seed,
-            generations=base_cfg.generations,
-            shift_generation=eff_shift,
-            retrieval_budget=base_cfg.retrieval_budget,
-            discovery_cost=base_cfg.discovery_cost,
-            enable_multi_hop=base_cfg.enable_multi_hop,
-        )
+        cfg = replace(base_cfg, shift_generation=eff_shift)
     else:
         cfg = base_cfg
 
@@ -1272,6 +1265,7 @@ def run_gi_ablation_suite(
         regime_spec is not None
         or unify_shuffle_key
         or decouple_collision_guard
+        or shift_failure_threshold != 1
         or suspension_scope != "global"
     ):
         report["v03_controls"] = {

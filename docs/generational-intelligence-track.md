@@ -151,7 +151,7 @@ Implemented on `feature/gi-v03-stress-controls` (branched from `main @ 22ee83f`)
 4. **Four stress regimes (`GI_V03_REGIMES`) & configurable threshold (`--shift-threshold`):**
    - `STABLE`: No shift, no noise.
    - `NOISY_STABLE`: No shift, deterministic `15%` transient execution failures.
-   - `PARTIAL_SHIFT`: `50%` of laws shift in Gen 3 while `50%` remain valid.
+   - `PARTIAL_SHIFT`: `40%` of laws (`2/5` pairs) shift in Gen 3 while `60%` (`3/5` pairs) remain valid.
    - `FULL_SHIFT_VAR`: `100%` shift at variable timing (`shift_generation` varies by seed).
 
 ### Offline 3-Seed 4-Regime Stress Results (`20270201..20270203`, Mock Backends, `4/4` Custody Manifests Verified)

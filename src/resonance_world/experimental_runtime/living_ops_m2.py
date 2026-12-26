@@ -3,7 +3,7 @@
 Respects the standing ``ContextGraph v0.1.0`` observer-only production boundary
 documented in ``docs/contextgraph-v0.1.0-integration.md``:
 
-- Does **not** modify ``context_graph_adapter.py`` or ``context_graph_runtime.py``.
+- Does **not** modify the production ContextGraph adapter or runtime modules.
 - Does **not** add any production consumer of ContextGraph outside Observatory.
 - Lives strictly inside ``experimental_runtime`` as an offline Tier 1 Lab Mode
   prototype modeling ``world truth != evidence != agent belief`` with escaped
