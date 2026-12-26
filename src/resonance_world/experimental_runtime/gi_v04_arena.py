@@ -846,11 +846,16 @@ def freeze_post_g2_snapshot(
     world: GIV04WorldSpec,
     arm_id: str,
     source_ledger: Sequence[PublicEvidenceRecord],
+    memory_override: ArmMemoryState | None = None,
 ) -> dict[str, Any]:
     """Build parent branch through G2, seal complete arm state, and checkpoint."""
 
     machine = build_gi_v04_machine()
-    memory = derive_arm_memory_from_ledger(arm_id, source_ledger)
+    memory = (
+        ArmMemoryState.from_dict(copy.deepcopy(memory_override.to_dict()))
+        if memory_override is not None
+        else derive_arm_memory_from_ledger(arm_id, source_ledger)
+    )
     mem_sha = memory.sha256()
 
     with closing(KernelStore(store_path, persist_commitment_key=True)) as store:
@@ -873,6 +878,28 @@ def freeze_post_g2_snapshot(
                 source="external",
             )
         parent.emit("generation_turnover", {"from_gen": 1, "to_gen": 2}, source="kernel")
+        for p in memory.m5_principles:
+            if "principle_id" in p:
+                status = str(p.get("status", "proposed"))
+                kind = (
+                    "m5_principle_validated"
+                    if status in ("source_validated", "active")
+                    else (
+                        "m5_principle_suspended"
+                        if status in ("abstained", "suspended")
+                        else "m5_principle_proposed"
+                    )
+                )
+                parent.emit(
+                    kind,
+                    {
+                        "principle_id": str(p["principle_id"]),
+                        "version": int(p.get("version", 1)),
+                        "status": status,
+                        "action_class": str(p.get("action_class", "")),
+                    },
+                    source="kernel",
+                )
         parent.emit(
             "snapshot_sealed",
             {"generation": 2, "memory_sha256": mem_sha},
@@ -946,6 +973,7 @@ def run_frozen_branches(
     decision_fn: DecisionFn = default_deterministic_policy,
     branch_order: Sequence[str] = GI_V04_BRANCHES,
     inject_leak_field: str | None = None,
+    prompt_digest_fn: Callable[[PublicIncidentReport, ArmMemoryState], str] | None = None,
 ) -> dict[str, Any]:
     """Resume frozen post-G2 snapshot, fork 3 branches in any order, and record custody."""
 
@@ -954,6 +982,7 @@ def run_frozen_branches(
     store_path = Path(snap["store_path"])
     arm_id = str(snap["arm_id"])
     receipts_dir.mkdir(parents=True, exist_ok=True)
+    digest_fn = prompt_digest_fn or _build_prompt_digest
 
     branch_cases: dict[str, tuple[PublicIncidentReport, ...]] = {
         "transfer": world.transfer_cases,
@@ -989,7 +1018,7 @@ def run_frozen_branches(
                     if branch_name == "transfer"
                     else working_memory
                 )
-                prompt_digest = _build_prompt_digest(report, case_mem)
+                prompt_digest = digest_fn(report, case_mem)
                 if inject_leak_field is not None:
                     # Negative-control leak test ONLY: deliberately mixes private truth
                     leaked_val = getattr(world.evaluator._truths[report.case_id], inject_leak_field)
