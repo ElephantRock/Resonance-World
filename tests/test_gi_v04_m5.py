@@ -1,0 +1,306 @@
+"""Offline zero-GPU unit & gate tests for GI-v0.4.1 (M5 lifecycle & deterministic baselines)."""
+
+from __future__ import annotations
+
+import copy
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from resonance_world.experimental_runtime import KernelStore, WorldKernel, replay_branch
+from resonance_world.experimental_runtime.gi_v04_arena import (
+    GI_V04_BRANCHES,
+    ArmMemoryState,
+    build_gi_v04_machine,
+    build_gi_v04_world,
+    build_neutral_source_ledger,
+    derive_arm_memory_from_ledger,
+    freeze_post_g2_snapshot,
+    run_frozen_branches,
+    run_solvability_gate,
+    run_two_world_leakage_gate,
+)
+from resonance_world.experimental_runtime.gi_v04_m5 import (
+    AbstractPrincipleBook,
+    SymbolicKeywordV04Policy,
+    SymbolicRuleV04Policy,
+    build_neutral_m5_slot,
+    emit_m5_event,
+    extract_m5_from_public_ledger,
+    m5_hybrid_decision_fn,
+    verify_a8_a9_minus_m5_equivalence,
+)
+
+
+def test_m5_lifecycle_blocks_single_shot_and_self_ratification() -> None:
+    """M5 refuses single-shot crystallization, self-ratification, and paraphrase inflation."""
+
+    book = AbstractPrincipleBook(min_independent_support=2, suspend_failure_threshold=1)
+    p = book.propose(
+        principle_id="p-test",
+        scope="global",
+        failure_pattern="ttl_expiry=>origin_miss_burst",
+        applies_if=("ttl_expiry=>origin_miss_burst",),
+        excluded_if=(),
+        action_class="absorb_miss_burst",
+        predicted_effect="stale_while_revalidate succeeds",
+        falsifier="stale_while_revalidate fails",
+        proposer_id="agent-proposer",
+        evidence_ref="seq:1",
+        service_alias="src-a",
+        generation=1,
+    )
+    assert p.status == "proposed"
+
+    # Self-ratification must be rejected
+    with pytest.raises(ValueError, match="self-ratify"):
+        book.validate(
+            "p-test",
+            validator_id="agent-proposer",
+            evidence_ref="seq:2",
+            service_alias="src-b",
+            succeeded=True,
+            generation=2,
+        )
+
+    # Paraphrase of the same service must NOT activate the principle
+    book.validate(
+        "p-test",
+        validator_id="agent-validator",
+        evidence_ref="seq:2",
+        service_alias="src-a",
+        succeeded=True,
+        generation=2,
+        is_paraphrase_of_existing=True,
+    )
+    assert p.status == "source_validated"
+    assert len(p.support_services) == 1
+
+    # Second DISTINCT service activates the principle
+    book.validate(
+        "p-test",
+        validator_id="agent-validator",
+        evidence_ref="seq:3",
+        service_alias="src-b",
+        succeeded=True,
+        generation=2,
+    )
+    assert p.status == "active"
+    assert len(p.support_services) == 2
+
+    # Clean failure attribution suspends ONLY the used principle
+    book.record_execution_outcome(
+        "p-test", service_alias="tgt-x", succeeded=False, generation=3
+    )
+    assert p.status == "suspended"
+    assert p.failure_count == 1
+
+
+def test_m5_abstains_on_insufficient_evidence_and_emits_immutable_kernel_events() -> None:
+    """Single-support principle abstains cleanly and M5 transitions replay deterministically."""
+
+    book = AbstractPrincipleBook(min_independent_support=2)
+    p = book.propose(
+        principle_id="p-solo",
+        scope="global",
+        failure_pattern="concurrency_up=>throughput_up,wait_down",
+        applies_if=("concurrency_up=>throughput_up,wait_down",),
+        excluded_if=(),
+        action_class="expand_capacity",
+        predicted_effect="scale_pool succeeds",
+        falsifier="scale_pool fails",
+        proposer_id="compiler",
+        evidence_ref="seq:0",
+        service_alias="src-0",
+        generation=1,
+    )
+    book.finalize_insufficient_evidence("p-solo")
+    assert p.status == "abstained"
+
+    machine = build_gi_v04_machine()
+    with closing(KernelStore()) as store:
+        kernel = WorldKernel.create("m5-events-test", machine, store=store, branch_id="source_g2")
+        emit_m5_event(kernel, p, kind="m5_principle_proposed")
+        p.status = "abstained"
+        emit_m5_event(kernel, p, kind="m5_principle_suspended")
+        kernel.checkpoint("sealed")
+        assert kernel.state.public["m5:p-solo"] == "v1:abstained"
+        replay = replay_branch(store, "source_g2", machine)
+        assert replay.all_checkpoints_matched is True
+
+
+def test_m5_compiler_from_public_ledger_and_inverted_world_polarity() -> None:
+    """M5 compiled purely from public source ledger adapts to normal AND inverted world laws."""
+
+    for polarity in ("normal", "inverted"):
+        world = build_gi_v04_world(seed=20270401, law_polarity=polarity)
+        ledger = build_neutral_source_ledger(world)
+        book = extract_m5_from_public_ledger(ledger, min_independent_support=2)
+        by_pattern = {p.failure_pattern: p for p in book.principles}
+
+        # Cache & circuit have 2 distinct source services -> active
+        assert by_pattern["ttl_expiry=>origin_miss_burst"].status == "active"
+        assert by_pattern["dependency_stall=>caller_backlog"].status == "active"
+        # Concurrency sub-patterns each appear on 1 source service -> abstained (no single-shot!)
+        assert by_pattern["concurrency_up=>throughput_up,wait_down"].status == "abstained"
+        assert by_pattern["concurrency_up=>wait_up,throughput_down"].status == "abstained"
+
+        # Active M5 action matches the local world's law polarity
+        expected_cache = (
+            "stale_while_revalidate" if polarity == "normal" else "throttle_concurrency"
+        )
+        assert by_pattern["ttl_expiry=>origin_miss_burst"].resolve_action(
+            ("scale_pool", "throttle_concurrency", "stale_while_revalidate", "trip_circuit_breaker")
+        ) == expected_cache
+
+
+def test_deterministic_baselines_symbolic_rule_and_keyword_order_sensitivity() -> None:
+    """SYMBOLIC_RULE tracks coverage + elimination; SYMBOLIC_KEYWORD splits BoW-identical pairs."""
+
+    world = build_gi_v04_world(seed=20270401, law_polarity="normal")
+    ledger = build_neutral_source_ledger(world)
+
+    mem_rule = derive_arm_memory_from_ledger("SYMBOLIC_RULE", ledger)
+    rule_policy = SymbolicRuleV04Policy()
+    for case in world.efficiency_cases:
+        act, layer, calls = rule_policy.decide(case, mem_rule)
+        assert calls == 0
+        assert act in case.allowed_actions
+        assert layer == "system1_rule"
+    assert rule_policy.coverage_ratio == 1.0
+
+    # SYMBOLIC_KEYWORD must separate the BoW-identical causal_inversion pair cleanly
+    mem_kw = derive_arm_memory_from_ledger("SYMBOLIC_KEYWORD", ledger)
+    kw_policy = SymbolicKeywordV04Policy()
+    inv_sides = {c.pair_side: c for c in world.transfer_cases if c.pair_id == "pair_inv_g1"}
+    act_a, layer_a, calls_a = kw_policy.decide(inv_sides["A"], mem_kw)
+    act_b, layer_b, calls_b = kw_policy.decide(inv_sides["B"], mem_kw)
+    assert calls_a == 0 and calls_b == 0
+    assert layer_a == "symbolic_keyword_order" and layer_b == "symbolic_keyword_order"
+    assert act_a == world.evaluator.audit_optimal_action(inv_sides["A"].case_id)
+    assert act_b == world.evaluator.audit_optimal_action(inv_sides["B"].case_id)
+    assert act_a != act_b
+
+
+def test_a8_vs_a9_minus_m5_equivalence_gate() -> None:
+    """Equivalence gate approves neutral placeholder parity and rejects real M5 divergence."""
+
+    world = build_gi_v04_world(seed=20270401, law_polarity="normal")
+    ledger = build_neutral_source_ledger(world)
+    a8_mem = derive_arm_memory_from_ledger("A8_ISOLATED_LAWS", ledger)
+
+    a9_neutral = ArmMemoryState.from_dict(copy.deepcopy(a8_mem.to_dict()))
+    a9_neutral.arm_id = "A9_MINUS_M5"
+    a9_neutral.m5_principles = build_neutral_m5_slot(3)
+
+    eq = verify_a8_a9_minus_m5_equivalence(
+        cases=world.transfer_cases,
+        a8_memory=a8_mem,
+        a9_minus_m5_memory=a9_neutral,
+    )
+    assert eq["equivalent"] is True, eq
+    assert eq["checked_cases"] == 12
+
+    # Inject a real M5 principle into A9_MINUS_M5 -> equivalence gate MUST reject
+    book = extract_m5_from_public_ledger(ledger, min_independent_support=2)
+    a9_non_equiv = ArmMemoryState.from_dict(copy.deepcopy(a8_mem.to_dict()))
+    a9_non_equiv.m5_principles = book.to_list()
+    neq = verify_a8_a9_minus_m5_equivalence(
+        cases=world.transfer_cases,
+        a8_memory=a8_mem,
+        a9_minus_m5_memory=a9_non_equiv,
+    )
+    assert neq["equivalent"] is False
+    assert len(neq["mismatches"]) > 0
+
+
+def test_v04_1_reruns_all_isolation_solvability_and_resume_gates(tmp_path: Path) -> None:
+    """Re-verify zero-leakage, negative control, solvability, and cross-process resume with M5."""
+
+    # 1. Two-world zero-leakage gate with SYMBOLIC_KEYWORD & M5 hybrid policy
+    for name, fn in (
+        ("kw", SymbolicKeywordV04Policy().decide),
+        ("m5", m5_hybrid_decision_fn),
+    ):
+        clean = run_two_world_leakage_gate(
+            work_dir=tmp_path / f"leak-{name}-clean",
+            seed=20270401,
+            decision_fn=fn,
+        )
+        assert clean["passed"] is True, (name, clean)
+        leaked = run_two_world_leakage_gate(
+            work_dir=tmp_path / f"leak-{name}-bad",
+            seed=20270401,
+            decision_fn=fn,
+            inject_leak_field="hidden_root",
+        )
+        assert leaked["passed"] is False, (name, leaked)
+
+    # 2. Raw-ledger solvability gate
+    w_n = build_gi_v04_world(seed=20270401, law_polarity="normal")
+    w_i = build_gi_v04_world(seed=20270401, law_polarity="inverted")
+    assert run_solvability_gate(worlds=(w_n, w_i))["passed"] is True
+
+    # 3. Cross-process resume & branch-order invariance with M5 hybrid policy
+    ledger = build_neutral_source_ledger(w_n)
+    fwd_dir = tmp_path / "m5-fwd"
+    rev_dir = tmp_path / "m5-rev"
+    fwd_dir.mkdir()
+    rev_dir.mkdir()
+    snap_fwd = fwd_dir / "snapshot.json"
+    snap_rev = rev_dir / "snapshot.json"
+    freeze_post_g2_snapshot(
+        store_path=fwd_dir / "kernel.sqlite",
+        snapshot_path=snap_fwd,
+        world=w_n,
+        arm_id="A9_ABSTRACT_PRINCIPLES",
+        source_ledger=ledger,
+    )
+    freeze_post_g2_snapshot(
+        store_path=rev_dir / "kernel.sqlite",
+        snapshot_path=snap_rev,
+        world=w_n,
+        arm_id="A9_ABSTRACT_PRINCIPLES",
+        source_ledger=ledger,
+    )
+    res_fwd = run_frozen_branches(
+        snapshot_path=snap_fwd,
+        world=w_n,
+        receipts_dir=fwd_dir / "receipts",
+        decision_fn=m5_hybrid_decision_fn,
+        branch_order=GI_V04_BRANCHES,
+    )
+    res_rev = run_frozen_branches(
+        snapshot_path=snap_rev,
+        world=w_n,
+        receipts_dir=rev_dir / "receipts",
+        decision_fn=m5_hybrid_decision_fn,
+        branch_order=tuple(reversed(GI_V04_BRANCHES)),
+    )
+    for b in GI_V04_BRANCHES:
+        assert (
+            res_fwd["branches"][b]["final_public_state_sha256"]
+            == res_rev["branches"][b]["final_public_state_sha256"]
+        )
+
+    verify_code = "\n".join(
+        [
+            "from pathlib import Path",
+            "from contextlib import closing",
+            (
+                "from resonance_world.experimental_runtime.gi_v04_arena import "
+                "build_gi_v04_machine, load_frozen_snapshot"
+            ),
+            "from resonance_world.experimental_runtime import KernelStore, replay_branch",
+            f"snap, _ = load_frozen_snapshot(Path({str(snap_fwd)!r}))",
+            "m = build_gi_v04_machine()",
+            "with closing(KernelStore(Path(snap['store_path']))) as s:",
+            "    for b in ('source_g2', 'transfer', 'adaptation', 'efficiency'):",
+            "        r = replay_branch(s, b, m)",
+            "        assert r.all_checkpoints_matched and r.checkpoint_verifications, b",
+        ]
+    )
+    subprocess.run([sys.executable, "-B", "-c", verify_code], check=True, timeout=30)
