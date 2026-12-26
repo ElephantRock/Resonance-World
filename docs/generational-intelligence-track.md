@@ -177,3 +177,19 @@ Implemented on `feature/gi-v03-stress-controls` (branched from `main @ 22ee83f`)
   - At `T=2` (`escalating_T2`): matches `global (T=2)` across all 4 regimes (`183/216 = 84.72%` on `A8`, `FA=1` in `NOISY_STABLE`, `43/54` in `PARTIAL_SHIFT`, `39/54` in `FULL_SHIFT_VAR`).
   - At `T=3` (`escalating_T3`): achieves the **best aggregate score across all 4 regimes (`187/216 = 86.57%` on `A8`; `190/216 = 87.96%` on `SYMBOLIC_RULE`)** — `53/54` in `STABLE` (`FA=0`), `48/54` in `NOISY_STABLE` (`FA=0`), `47/54` in `PARTIAL_SHIFT` (`0` global over-triggers), and `39/54` in `FULL_SHIFT_VAR` (`3/3` shifts detected, cutting `stale` from `15 -> 9`).
 - Across `STABLE`, `NOISY_STABLE (T=2)`, and `FULL_SHIFT_VAR`, zero-LLM `SYMBOLIC_RULE` matches or outperforms the closed-vocabulary mock arms (`delta_vs_symbolic <= 0`), confirming why `SYMBOLIC_RULE` must remain mandatory in all future live LLM runs.
+
+### Live Local 3-Seed 4-Regime Results (`20270201..20270203`, `gemma-4-12b-it` + `qwen3-14b`, `escalating / T=3`)
+
+Executed locally on LM Studio via Qantara (`rw-gi-v03-live-escalating-t3-004`, `21621.5s`, **`576` live LLM calls**, **`0/576` malformed responses**, **`12/12` manifests verified** via `verify_gi_ablation_manifest`, `all_replays_matched = True`, `$0.00` cloud cost, custody in `artifacts/gi_v03_gemma4_qwen3_escalating_t3/`):
+
+| Regime | `SYMBOLIC_RULE` (`0` LLM) | `A4_COMP_DIV` (no M4) | `A8_COMP_DIV_SHIFT` (`escalating/T=3`) | `delta_vs_symbolic` (`A8`) | M4 Det / FA (`A8`) |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| `STABLE` | `54/54` (`100.00%`) `[18,18,18]` | `50/54` (`92.59%`) `[16,17,17]` | `50/54` (`92.59%`) `[16,17,17]` | `-7.41 pp` | `0` / `0` |
+| `NOISY_STABLE` (`15%`) | `49/54` (`90.74%`) `[17,15,17]` | `46/54` (`85.19%`) `[16,14,16]` | `46/54` (`85.19%`) `[16,14,16]` | `-5.56 pp` | `0` / `0` |
+| `PARTIAL_SHIFT` (`40%`) | `48/54` (`88.89%`) `[16,16,16]` | `45/54` (`83.33%`) `[14,15,16]` (`stale=5`) | `45/54` (`83.33%`) `[14,15,16]` (`stale=5`) | `-5.56 pp` | `0` / `0` |
+| `FULL_SHIFT_VAR` (`100%`) | `39/54` (`72.22%`) `[13,13,13]` (`stale=9`) | `37/54` (`68.52%`) `[12,13,12]` (`stale=11`) | `38/54` (`70.37%`) `[13,13,12]` (`stale=9`) | `-1.85 pp` | `3` / `0` |
+| **Aggregate (`216` tasks)** | **`190/216` (`87.96%`)** | **`178/216` (`82.41%`)** | **`179/216` (`82.87%`)** | **`-5.09 pp`** | **`3` true / `0` false** |
+
+**Live scientific takeaways & `GI-v0.4` boundary:**
+1. **Zero collateral damage & exact paired control:** Across `STABLE`, `NOISY_STABLE`, and `PARTIAL_SHIFT` (`162` tasks × 2 arms), `A8` with `escalating / T=3` produced **`0` false alarms**, **`0` over-triggers**, and byte-exact parity with `A4` (matching output token totals `330`, `330`, `335`), while catching `3/3` full shifts in `FULL_SHIFT_VAR` (`stale: 11 -> 9`, `38/54` vs `37/54`).
+2. **Institutional scaffold vs. LLM contribution:** On every regime, zero-parameter `SYMBOLIC_RULE` (`190/216 = 87.96%`) outperformed the live `gemma-4-12b-it` + `qwen3-14b` ensemble (`A8 = 179/216 = 82.87%`, `delta = -5.09 pp`). This proves cleanly that in structured closed-vocabulary tasks with immediate ground-truth revelation, the crystallized institutional scaffold (`M1 + M4`) should run deterministically without LLM overhead — and that **GI-v0.4** must evaluate abstract principle induction and generalization onto unseen, unstructured/ambiguous scenarios with delayed or incomplete feedback where deterministic lookup cannot substitute for semantic reasoning.
