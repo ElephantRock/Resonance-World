@@ -66,6 +66,8 @@ GI_V04_RULES_VERSION = "gi-v0.4.0"
 GI_V04_MANIFEST_SCHEMA = "rw-gi-v0.4-manifest-v1"
 GI_V04_PLAN_SCHEMA = "rw-gi-v0.4-plan-v1"
 GI_V04_SNAPSHOT_SCHEMA = "rw-gi-v0.4-snapshot-v1"
+GI_V04_CUSTODY_CHECKSUMS_SCHEMA = "rw-gi-v0.4-custody-sha256-v1"
+GI_V04_CUSTODY_CHECKSUMS_FILENAME = "CUSTODY_SHA256SUMS.json"
 
 GI_V04_ACTIONS: tuple[str, ...] = (
     "scale_pool",
@@ -1615,6 +1617,7 @@ def run_gi_v04_offline_suite(
             )
         seed_reports[str(seed)] = {"world_id": world.world_id, "arms": arm_reports}
 
+    _attach_relative_custody_paths(seed_reports, custody_dir)
     manifest = {
         "schema": GI_V04_MANIFEST_SCHEMA,
         "rules_version": GI_V04_RULES_VERSION,
@@ -1696,8 +1699,17 @@ def verify_gi_v04_manifest(
 
             for branch_name in sorted(expected_branches):
                 b_entry = branches_map[branch_name]
-                sqlite_path = Path(b_entry["kernel_sqlite"])
-                receipts_path = Path(b_entry["receipts_jsonl"])
+                custody_root = manifest_path.parent
+                sqlite_path = _resolve_custody_path(
+                    custody_root,
+                    b_entry.get("kernel_sqlite_rel"),
+                    b_entry["kernel_sqlite"],
+                )
+                receipts_path = _resolve_custody_path(
+                    custody_root,
+                    b_entry.get("receipts_jsonl_rel"),
+                    b_entry["receipts_jsonl"],
+                )
                 if not sqlite_path.is_file() or not receipts_path.is_file():
                     mismatches.append(f"{seed_key}/{arm_id}/{branch_name}: missing custody files")
                     continue
@@ -1848,5 +1860,118 @@ def verify_gi_v04_manifest(
         "total_llm_calls": total_llm_calls,
         "legacy_telemetry_events": legacy_telemetry_events,
         "python_version": data.get("python_version"),
+        "mismatches": mismatches,
+    }
+
+
+def _to_rel_posix(path_str: str, custody_root: Path) -> str | None:
+    try:
+        return Path(path_str).resolve().relative_to(custody_root.resolve()).as_posix()
+    except ValueError:
+        return None
+
+
+def _attach_relative_custody_paths(seeds_map: Mapping[str, Any], custody_root: Path) -> None:
+    """Attach portable POSIX relative paths alongside absolute paths for cross-host restore."""
+
+    for seed_entry in seeds_map.values():
+        for arm_entry in seed_entry.get("arms", {}).values():
+            if "snapshot_path" in arm_entry:
+                rel = _to_rel_posix(str(arm_entry["snapshot_path"]), custody_root)
+                if rel is not None:
+                    arm_entry["snapshot_path_rel"] = rel
+            for b_entry in arm_entry.get("branches", {}).values():
+                for key in ("kernel_sqlite", "receipts_jsonl"):
+                    if key in b_entry:
+                        rel = _to_rel_posix(str(b_entry[key]), custody_root)
+                        if rel is not None:
+                            b_entry[f"{key}_rel"] = rel
+
+
+def _resolve_custody_path(
+    custody_root: Path,
+    rel_path: str | None,
+    abs_path: str,
+) -> Path:
+    """Resolve a custody file portably against custody_root first, falling back to abs_path."""
+
+    if rel_path:
+        return custody_root / Path(rel_path)
+    candidate = Path(abs_path)
+    if not candidate.is_absolute():
+        return custody_root / candidate
+    return candidate
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_custody_checksum_manifest(custody_dir: Path) -> Path:
+    """Write deterministic SHA-256 checksums for all files in a GI-v0.4 custody bundle."""
+
+    root = custody_dir.resolve()
+    files: dict[str, str] = {}
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        rel = path.relative_to(root).as_posix()
+        if rel == GI_V04_CUSTODY_CHECKSUMS_FILENAME:
+            continue
+        files[rel] = _sha256_file(path)
+    payload = {
+        "schema": GI_V04_CUSTODY_CHECKSUMS_SCHEMA,
+        "file_count": len(files),
+        "files": files,
+        "bundle_sha256": sha256_json(files),
+    }
+    out_path = root / GI_V04_CUSTODY_CHECKSUMS_FILENAME
+    out_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    return out_path
+
+
+def verify_custody_checksum_manifest(custody_dir: Path) -> dict[str, Any]:
+    """Verify a restored custody bundle against CUSTODY_SHA256SUMS.json."""
+
+    root = custody_dir.resolve()
+    checksums_path = root / GI_V04_CUSTODY_CHECKSUMS_FILENAME
+    if not checksums_path.is_file():
+        return {
+            "verified": False,
+            "checked_files": 0,
+            "bundle_sha256": None,
+            "mismatches": [f"missing {GI_V04_CUSTODY_CHECKSUMS_FILENAME}"],
+        }
+
+    data = json.loads(checksums_path.read_text(encoding="utf-8"))
+    mismatches: list[str] = []
+    if data.get("schema") != GI_V04_CUSTODY_CHECKSUMS_SCHEMA:
+        mismatches.append(f"unexpected schema: {data.get('schema')!r}")
+    expected_files: dict[str, str] = dict(data.get("files", {}))
+    if data.get("bundle_sha256") != sha256_json(expected_files):
+        mismatches.append("bundle_sha256 mismatch")
+
+    actual_rels = {
+        p.relative_to(root).as_posix()
+        for p in root.rglob("*")
+        if p.is_file() and p.relative_to(root).as_posix() != GI_V04_CUSTODY_CHECKSUMS_FILENAME
+    }
+    for rel in sorted(expected_files):
+        target = root / Path(rel)
+        if not target.is_file():
+            mismatches.append(f"missing file: {rel}")
+            continue
+        actual_hash = _sha256_file(target)
+        if actual_hash != expected_files[rel]:
+            mismatches.append(f"sha256 mismatch: {rel}")
+    for extra in sorted(actual_rels - set(expected_files)):
+        mismatches.append(f"unexpected extra file: {extra}")
+
+    return {
+        "verified": len(mismatches) == 0,
+        "checked_files": len(expected_files),
+        "bundle_sha256": data.get("bundle_sha256"),
         "mismatches": mismatches,
     }

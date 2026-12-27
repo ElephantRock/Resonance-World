@@ -45,6 +45,7 @@ from resonance_world.experimental_runtime.gi_v04_arena import (
     GIV04WorldSpec,
     PublicEvidenceRecord,
     PublicIncidentReport,
+    _attach_relative_custody_paths,
     build_gi_v04_world,
     build_neutral_source_ledger,
     derive_arm_memory_from_ledger,
@@ -871,6 +872,7 @@ def run_gi_v04_2_transfer_pilot(
             "arms": arm_manifest_entries,
         }
 
+    _attach_relative_custody_paths(seed_manifest_entries, custody_dir)
     manifest = {
         "schema": "rw-gi-v0.4-manifest-v1",
         "rules_version": "gi-v0.4.0",
