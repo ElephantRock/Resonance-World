@@ -31,6 +31,7 @@ from resonance_world.experimental_runtime.gi_v04_m5 import (
     build_neutral_m5_slot,
     emit_m5_event,
     extract_m5_from_public_ledger,
+    extract_order_features,
     m5_hybrid_decision_fn,
     verify_a8_a9_minus_m5_equivalence,
     verify_g2_lexical_disjointness,
@@ -159,11 +160,29 @@ def test_m5_compiler_from_public_ledger_and_inverted_world_polarity() -> None:
         for pat, principle in by_pattern.items():
             assert principle.status == "active", (polarity, pat)
             assert len(principle.support_services) == 2
+            assert len(principle.observed_symptoms) == 2
+            assert all("src-" not in s for s in principle.observed_symptoms)
             chosen = principle.resolve_action(allowed)
             assert chosen is not None
             assert len(principle.falsified_actions) == 3
             assert chosen not in principle.falsified_actions
             assert set(principle.falsified_actions) | {chosen} == set(allowed)
+
+        # Opposite concurrency principles explicitly populate excluded_if
+        assert by_pattern["concurrency_up=>throughput_up,wait_down"].excluded_if == (
+            "concurrency_up=>wait_up,throughput_down",
+        )
+        assert by_pattern["concurrency_up=>wait_up,throughput_down"].excluded_if == (
+            "concurrency_up=>throughput_up,wait_down",
+        )
+        # Anonymized G1 observed_symptoms share zero order features with held-out G2 targets
+        m5_symptom_feats = set()
+        for principle in by_pattern.values():
+            for s in principle.observed_symptoms:
+                m5_symptom_feats.update(extract_order_features(s))
+        for case in world.transfer_cases:
+            if case.schema_level == "G2":
+                assert m5_symptom_feats.isdisjoint(extract_order_features(case.report_text))
 
         # Active M5 actions match the local world's full-derangement polarity
         expected_cache = (

@@ -120,6 +120,24 @@ _FORBIDDEN_PRIVATE_TOKENS: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 
 
+def _format_m5_principle_line(p: Mapping[str, Any]) -> str:
+    """Render an active M5 principle without semantic normal-world action_class bias."""
+
+    acts = ", ".join(ACTION_CLASS_MAP.get(str(p["action_class"]), ()))
+    excluded = list(p.get("excluded_if", ()))
+    excl_seg = f" | excluded_if={excluded}" if excluded else ""
+    symptoms = list(p.get("observed_symptoms", ()))
+    symp_seg = f" | observed_examples={symptoms}" if symptoms else ""
+    failed_acts = ", ".join(str(a) for a in p.get("falsified_actions", ()))
+    failed_seg = f" | failed_actions=[{failed_acts}]" if failed_acts else ""
+    return (
+        f"- {p['principle_id']} (v{p['version']}, support={len(p['support_services'])})"
+        f": pattern={p['failure_pattern']} | applies_if={p['applies_if']}{excl_seg}{symp_seg} | "
+        f"verified_action={acts}{failed_seg} | "
+        f"predicted={p['predicted_effect']} | falsifier={p['falsifier']}"
+    )
+
+
 def build_transfer_prompt(
     *,
     arm_id: str,
@@ -177,15 +195,7 @@ def build_transfer_prompt(
         active = [p for p in memory.m5_principles if p.get("status") == "active"]
         if active:
             for p in active:
-                acts = ", ".join(ACTION_CLASS_MAP.get(str(p["action_class"]), ()))
-                failed_acts = ", ".join(str(a) for a in p.get("falsified_actions", ()))
-                failed_seg = f" | failed_on_pattern=[{failed_acts}]" if failed_acts else ""
-                lines.append(
-                    f"- {p['principle_id']} (v{p['version']}, support={len(p['support_services'])})"
-                    f": pattern={p['failure_pattern']} | applies_if={p['applies_if']} | "
-                    f"action_class={p['action_class']} ({acts}){failed_seg} | "
-                    f"predicted={p['predicted_effect']} | falsifier={p['falsifier']}"
-                )
+                lines.append(_format_m5_principle_line(p))
         else:
             lines.append("- (no active principles)")
     else:
@@ -330,6 +340,12 @@ def audit_transfer_prompts_before_call(
                         violations.append(
                             f"A9/{report.case_id}: non-active M5 principle exposed "
                             f"({p.get('principle_id')}:{p.get('status')})"
+                        )
+                for cls_label in ACTION_CLASS_MAP:
+                    if cls_label in low:
+                        violations.append(
+                            f"A9/{report.case_id}: semantic action_class label "
+                            f"{cls_label!r} leaked into prompt"
                         )
         prompt_stats[arm_id] = {
             "cases_checked": len(world.transfer_cases),
@@ -512,29 +528,29 @@ class MockTransferLLMBackend:
             )
         )
 
-        # 1. If active M5 principles are provided, match principle pattern -> action_class
+        # 1. If active M5 principles are provided, match principle pattern -> verified_action
         if "[MEMORY_SLOT: ACTIVE_M5_PRINCIPLES]" in prompt:
             for line in prompt.splitlines():
                 if not line.startswith("- p-"):
                     continue
-                if "concurrency_up=>throughput_up,wait_down" in line and is_conc_pos:
+                if "pattern=concurrency_up=>throughput_up,wait_down" in line and is_conc_pos:
                     for act in allowed_actions:
-                        if f"({act})" in line:
+                        if f"verified_action={act}" in line:
                             chosen = act
                             break
-                elif "concurrency_up=>wait_up,throughput_down" in line and is_conc_neg:
+                elif "pattern=concurrency_up=>wait_up,throughput_down" in line and is_conc_neg:
                     for act in allowed_actions:
-                        if f"({act})" in line:
+                        if f"verified_action={act}" in line:
                             chosen = act
                             break
-                elif "ttl_expiry=>origin_miss_burst" in line and is_cache:
+                elif "pattern=ttl_expiry=>origin_miss_burst" in line and is_cache:
                     for act in allowed_actions:
-                        if f"({act})" in line:
+                        if f"verified_action={act}" in line:
                             chosen = act
                             break
-                elif "dependency_stall=>caller_backlog" in line and is_circuit:
+                elif "pattern=dependency_stall=>caller_backlog" in line and is_circuit:
                     for act in allowed_actions:
-                        if f"({act})" in line:
+                        if f"verified_action={act}" in line:
                             chosen = act
                             break
 

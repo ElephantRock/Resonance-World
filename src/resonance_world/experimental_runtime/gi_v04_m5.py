@@ -53,11 +53,32 @@ M5_VALID_STATUSES: frozenset[str] = frozenset(
 _NEUTRAL_PLACEHOLDER = "[NEUTRAL_CONTEXT_SLOT]"
 _NEUTRAL_SLOT_FILLER = (
     "pattern=neutral_unassigned | applies_if=['neutral_unassigned'] | "
-    "action_class=neutral_unassigned (none) | "
-    "failed_on_pattern=[neutral_a, neutral_b, neutral_c] | "
+    "excluded_if=['neutral_unassigned'] | "
+    "observed_examples=['neutral operational telemetry placeholder entry one for length parity.', "
+    "'neutral operational telemetry placeholder entry two for length parity.'] | "
+    "verified_action=none | failed_actions=[neutral_a, neutral_b, neutral_c] | "
     "predicted=neutral_placeholder_no_effect | "
     "falsifier=neutral_placeholder_no_effect"
 )
+
+_OPPOSITE_CUES: dict[str, tuple[str, ...]] = {
+    "concurrency_up=>throughput_up,wait_down": ("concurrency_up=>wait_up,throughput_down",),
+    "concurrency_up=>wait_up,throughput_down": ("concurrency_up=>throughput_up,wait_down",),
+}
+
+_SOURCE_PREFIX_RE = re.compile(
+    r"^(?:incident|alert|telemetry|ticket|report|notice|probe)\s+(?:on\s+|for\s+)?(?:svc|src|tgt|adp)-[0-9a-f]+\s*:\s*",
+    re.IGNORECASE,
+)
+_ALIAS_TOKEN_RE = re.compile(r"\b(?:svc|src|tgt|adp)-[0-9a-f]+\b", re.IGNORECASE)
+
+
+def anonymize_source_symptom(report_text: str) -> str:
+    """Strip opaque service-alias headers strictly from a public G1 source report."""
+
+    cleaned = _SOURCE_PREFIX_RE.sub("", report_text.strip())
+    cleaned = _ALIAS_TOKEN_RE.sub("<service>", cleaned)
+    return " ".join(cleaned.split())
 
 _PRESCRIPTIVE_G2_HINT_TOKENS: tuple[str, ...] = (
     "isolat",
@@ -183,6 +204,7 @@ class M5Principle:
     support_services: tuple[str, ...] = ()
     falsifications: tuple[str, ...] = ()
     falsified_actions: tuple[str, ...] = ()
+    observed_symptoms: tuple[str, ...] = ()
     last_verified_gen: int = 1
     failure_count: int = 0
 
@@ -205,6 +227,7 @@ class M5Principle:
             "support_services": list(self.support_services),
             "falsifications": list(self.falsifications),
             "falsified_actions": list(self.falsified_actions),
+            "observed_symptoms": list(self.observed_symptoms),
             "last_verified_gen": self.last_verified_gen,
             "failure_count": self.failure_count,
         }
@@ -231,6 +254,7 @@ class M5Principle:
             support_services=tuple(str(x) for x in data.get("support_services", ())),
             falsifications=tuple(str(x) for x in data.get("falsifications", ())),
             falsified_actions=tuple(str(x) for x in data.get("falsified_actions", ())),
+            observed_symptoms=tuple(str(x) for x in data.get("observed_symptoms", ())),
             last_verified_gen=int(data.get("last_verified_gen", 1)),
             failure_count=int(data.get("failure_count", 0)),
         )
@@ -538,7 +562,7 @@ def extract_m5_from_public_ledger(
             scope="global",
             failure_pattern=cue,
             applies_if=(cue,),
-            excluded_if=(),
+            excluded_if=_OPPOSITE_CUES.get(cue, ()),
             action_class=ACTION_TO_CLASS[chosen_action],
             predicted_effect=f"{chosen_action} yields succeeded=True",
             falsifier=f"{chosen_action} yields succeeded=False on matching cue",
@@ -550,6 +574,7 @@ def extract_m5_from_public_ledger(
         principle.falsified_actions = tuple(
             sorted(a for a in failed_actions_by_cue.get(cue, set()) if a != chosen_action)
         )
+        supporting_symptoms: set[str] = {anonymize_source_symptom(first.report_text)}
         # Record any Gen-1 matching-action failures as explicit falsifications.
         for rec in g1_failures.get(cue, []):
             if rec.chosen_action == chosen_action:
@@ -576,6 +601,7 @@ def extract_m5_from_public_ledger(
                     is_paraphrase_of_existing=is_dup,
                 )
             elif rec.succeeded and rec.chosen_action == chosen_action:
+                supporting_symptoms.add(anonymize_source_symptom(rec.report_text))
                 book.validate(
                     pid,
                     validator_id=validator_id,
@@ -595,6 +621,7 @@ def extract_m5_from_public_ledger(
                     generation=rec.generation,
                     is_paraphrase_of_existing=is_dup,
                 )
+        principle.observed_symptoms = tuple(sorted(s for s in supporting_symptoms if s))
         book.finalize_insufficient_evidence(pid)
 
     return book

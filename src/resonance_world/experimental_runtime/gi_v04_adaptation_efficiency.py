@@ -60,6 +60,7 @@ from resonance_world.experimental_runtime.gi_v04_transfer import (
     GIV04LLMBackend,
     LLMCallResult,
     MockTransferLLMBackend,
+    _format_m5_principle_line,
     prepare_arm_memories,
 )
 
@@ -319,15 +320,7 @@ def build_interactive_prompt(
         active = [p for p in memory.m5_principles if p.get("status") == "active"]
         if active:
             for p in active:
-                acts = ", ".join(ACTION_CLASS_MAP.get(str(p["action_class"]), ()))
-                failed_acts = ", ".join(str(a) for a in p.get("falsified_actions", ()))
-                failed_seg = f" | failed_on_pattern=[{failed_acts}]" if failed_acts else ""
-                lines.append(
-                    f"- {p['principle_id']} (v{p['version']}, support={len(p['support_services'])})"
-                    f": pattern={p['failure_pattern']} | applies_if={p['applies_if']} | "
-                    f"action_class={p['action_class']} ({acts}){failed_seg} | "
-                    f"predicted={p['predicted_effect']} | falsifier={p['falsifier']}"
-                )
+                lines.append(_format_m5_principle_line(p))
         else:
             lines.append("- (no active principles)")
     else:
@@ -448,19 +441,19 @@ class AdaptiveMockLLMBackend(MockTransferLLMBackend):
                 if (
                     (
                         target_sig == "sig_conc_headroom"
-                        and "concurrency_up=>throughput_up,wait_down" in line
+                        and "pattern=concurrency_up=>throughput_up,wait_down" in line
                     )
                     or (
                         target_sig == "sig_conc_contention"
-                        and "concurrency_up=>wait_up,throughput_down" in line
+                        and "pattern=concurrency_up=>wait_up,throughput_down" in line
                     )
                     or (
                         target_sig == "sig_cache_miss_burst"
-                        and "ttl_expiry=>origin_miss_burst" in line
+                        and "pattern=ttl_expiry=>origin_miss_burst" in line
                     )
                     or (
                         target_sig == "sig_downstream_timeout"
-                        and "dependency_stall=>caller_backlog" in line
+                        and "pattern=dependency_stall=>caller_backlog" in line
                     )
                 ):
                     has_matching_m5 = True

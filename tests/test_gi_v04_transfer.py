@@ -14,6 +14,10 @@ from resonance_world.experimental_runtime.gi_v04_arena import (
     run_two_world_leakage_gate,
     verify_gi_v04_manifest,
 )
+from resonance_world.experimental_runtime.gi_v04_m5 import (
+    ACTION_CLASS_MAP,
+    extract_order_features,
+)
 from resonance_world.experimental_runtime.gi_v04_transfer import (
     GI_V04_2_ARMS,
     GI_V04_2_EXPECTED_PAIRS,
@@ -37,16 +41,29 @@ def test_pre_call_prompt_audit_passes_clean_and_catches_violations() -> None:
     assert setup_meta["m5_active_count"] == 4
     assert setup_meta["m5_abstained_count"] == 0
 
-    # Verify M5 renders falsified_actions and places per-incident allowed_actions inside suffix
+    # Verify M5 renders factual verified_action/failed_actions/observed_examples/excluded_if,
+    # never leaks semantic normal-world action_class labels, and keeps allowed_actions in suffix.
     sample_prompt = build_transfer_prompt(
         arm_id="A9_ABSTRACT_PRINCIPLES",
         report=world.transfer_cases[0],
         memory=memories["A9_ABSTRACT_PRINCIPLES"],
     )
-    assert "failed_on_pattern=[" in sample_prompt
+    assert "verified_action=" in sample_prompt
+    assert "failed_actions=[" in sample_prompt
+    assert "observed_examples=[" in sample_prompt
+    assert "excluded_if=['concurrency_up=>wait_up,throughput_down']" in sample_prompt
+    assert "excluded_if=['concurrency_up=>throughput_up,wait_down']" in sample_prompt
+    for cls_label in ACTION_CLASS_MAP:
+        assert cls_label not in sample_prompt
     prefix, suffix = sample_prompt.split("[TARGET_INCIDENT]", 1)
+    assert "src-" not in prefix
     assert "allowed_actions=" not in prefix
     assert "allowed_actions=" in suffix
+    # Entire M5 memory prefix shares zero order features with held-out G2 target reports
+    prefix_feats = extract_order_features(prefix)
+    for case in world.transfer_cases:
+        if case.schema_level == "G2":
+            assert prefix_feats.isdisjoint(extract_order_features(case.report_text))
     # Changing incident allowed_actions must leave prefix before [TARGET_INCIDENT] byte-identical
     alt_case = PublicIncidentReport(
         case_id=world.transfer_cases[0].case_id,
@@ -96,6 +113,17 @@ def test_pre_call_prompt_audit_passes_clean_and_catches_violations() -> None:
     )
     assert res_m5["passed"] is False
     assert any("non-active M5" in v for v in res_m5["violations"])
+
+    # Violation 3: leak a semantic normal-world action_class label into A9 -> must fail audit
+    bad_cls = dict(memories)
+    poisoned_m5 = ArmMemoryState.from_dict(memories["A9_ABSTRACT_PRINCIPLES"].to_dict())
+    poisoned_m5.m5_principles[0]["predicted_effect"] = "isolate_failing_dependency works"
+    bad_cls["A9_ABSTRACT_PRINCIPLES"] = poisoned_m5
+    res_cls = audit_transfer_prompts_before_call(
+        world=world, source_ledger=ledger, memories=bad_cls
+    )
+    assert res_cls["passed"] is False
+    assert any("semantic action_class label" in v for v in res_cls["violations"])
 
 
 def test_gi_v04_2_offline_mock_pilot_3_seeds_6_arms_and_custody(tmp_path: Path) -> None:
