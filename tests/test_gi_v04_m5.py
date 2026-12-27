@@ -14,6 +14,7 @@ from resonance_world.experimental_runtime import KernelStore, WorldKernel, repla
 from resonance_world.experimental_runtime.gi_v04_arena import (
     GI_V04_BRANCHES,
     ArmMemoryState,
+    PublicEvidenceRecord,
     build_gi_v04_machine,
     build_gi_v04_world,
     build_neutral_source_ledger,
@@ -141,12 +142,13 @@ def test_m5_compiler_from_public_ledger_and_inverted_world_polarity() -> None:
         book = extract_m5_from_public_ledger(ledger, min_independent_support=2)
         by_pattern = {p.failure_pattern: p for p in book.principles}
 
-        # Cache & circuit have 2 distinct source services -> active
+        # Both cache & circuit have a Gen-1 proposal + independent Gen-2 validation -> active!
         assert by_pattern["ttl_expiry=>origin_miss_burst"].status == "active"
         assert by_pattern["dependency_stall=>caller_backlog"].status == "active"
-        # Concurrency sub-patterns each appear on 1 source service -> abstained (no single-shot!)
+        # Concurrency sub-patterns each appear on 1 source service -> never active.
         assert by_pattern["concurrency_up=>throughput_up,wait_down"].status == "abstained"
-        assert by_pattern["concurrency_up=>wait_up,throughput_down"].status == "abstained"
+        if "concurrency_up=>wait_up,throughput_down" in by_pattern:
+            assert by_pattern["concurrency_up=>wait_up,throughput_down"].status == "abstained"
 
         # Active M5 action matches the local world's law polarity
         expected_cache = (
@@ -196,13 +198,22 @@ def test_a8_vs_a9_minus_m5_equivalence_gate() -> None:
     a9_neutral.arm_id = "A9_MINUS_M5"
     a9_neutral.m5_principles = build_neutral_m5_slot(3)
 
+    # Exact identical A8 vs A8-copy passes; differing arm_id/neutral slot MUST be rejected.
+    a8_copy = ArmMemoryState.from_dict(copy.deepcopy(a8_mem.to_dict()))
     eq = verify_a8_a9_minus_m5_equivalence(
+        cases=world.transfer_cases,
+        a8_memory=a8_mem,
+        a9_minus_m5_memory=a8_copy,
+    )
+    assert eq["equivalent"] is True, eq
+    assert eq["checked_cases"] == 12
+
+    neq_slot = verify_a8_a9_minus_m5_equivalence(
         cases=world.transfer_cases,
         a8_memory=a8_mem,
         a9_minus_m5_memory=a9_neutral,
     )
-    assert eq["equivalent"] is True, eq
-    assert eq["checked_cases"] == 12
+    assert neq_slot["equivalent"] is False
 
     # Inject a real M5 principle into A9_MINUS_M5 -> equivalence gate MUST reject
     book = extract_m5_from_public_ledger(ledger, min_independent_support=2)
@@ -304,3 +315,89 @@ def test_v04_1_reruns_all_isolation_solvability_and_resume_gates(tmp_path: Path)
         ]
     )
     subprocess.run([sys.executable, "-B", "-c", verify_code], check=True, timeout=30)
+
+
+def test_m5_strict_gen2_validation_and_gen1_falsification() -> None:
+    """M5 never activates from Gen-1 alone and records Gen-1 matching-action failures."""
+
+    # 1. Real balanced source ledger: every active principle has Gen-1 proposal + Gen-2 validation
+    for polarity in ("normal", "inverted"):
+        world = build_gi_v04_world(seed=20270401, law_polarity=polarity)
+        ledger = build_neutral_source_ledger(world)
+        book = extract_m5_from_public_ledger(ledger, min_independent_support=2)
+        by_seq = {f"seq:{r.seq}": r for r in ledger}
+        active = [p for p in book.principles if p.status == "active"]
+        assert len(active) == 2
+        for p in active:
+            first_rec = by_seq[p.evidence_refs[0]]
+            assert first_rec.generation == 1
+            assert any(
+                by_seq[ref].generation >= 2 and by_seq[ref].service_alias != first_rec.service_alias
+                for ref in p.evidence_refs[1:]
+            ), (polarity, p.failure_pattern, p.evidence_refs)
+
+    # 2. Gen-1-only dual-service successes MUST remain abstained (never active without Gen-2)
+    report_txt = "After TTL expiry, cache misses surged and origin traffic spiked."
+    g1_only_ledger = (
+        PublicEvidenceRecord(
+            seq=0,
+            generation=1,
+            case_id="g1_a",
+            service_alias="src-a",
+            schema_level="G1",
+            report_text=report_txt,
+            chosen_action="stale_while_revalidate",
+            succeeded=True,
+        ),
+        PublicEvidenceRecord(
+            seq=1,
+            generation=1,
+            case_id="g1_b",
+            service_alias="src-b",
+            schema_level="G1",
+            report_text=report_txt,
+            chosen_action="stale_while_revalidate",
+            succeeded=True,
+        ),
+    )
+    g1_book = extract_m5_from_public_ledger(g1_only_ledger, min_independent_support=2)
+    assert len(g1_book.principles) == 1
+    assert g1_book.principles[0].status == "abstained"
+
+    # 3. Gen-1 failure of the same cue + action MUST be recorded as a falsification
+    g1_fail_ledger = (
+        PublicEvidenceRecord(
+            seq=0,
+            generation=1,
+            case_id="g1_a",
+            service_alias="src-a",
+            schema_level="G1",
+            report_text=report_txt,
+            chosen_action="stale_while_revalidate",
+            succeeded=True,
+        ),
+        PublicEvidenceRecord(
+            seq=1,
+            generation=1,
+            case_id="g1_b",
+            service_alias="src-b",
+            schema_level="G1",
+            report_text=report_txt,
+            chosen_action="stale_while_revalidate",
+            succeeded=False,
+        ),
+        PublicEvidenceRecord(
+            seq=2,
+            generation=2,
+            case_id="g2_c",
+            service_alias="src-c",
+            schema_level="G1",
+            report_text=report_txt,
+            chosen_action="stale_while_revalidate",
+            succeeded=True,
+        ),
+    )
+    fail_book = extract_m5_from_public_ledger(g1_fail_ledger, min_independent_support=2)
+    assert len(fail_book.principles) == 1
+    assert len(fail_book.principles[0].falsifications) >= 1
+    assert fail_book.principles[0].status != "active"

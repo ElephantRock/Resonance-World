@@ -230,3 +230,60 @@ def test_gi_v04_3_full_suite_branch_order_invariance_and_separated_closeout(
     assert a9_econ["system1_offload_ratio"] == 0.75
     assert a9_econ["breakeven_vs_raw_history_tokens"]["status"] == "positive_savings"
     assert a9_econ["breakeven_vs_raw_history_tokens"]["marginal_savings_S"] > 0
+
+
+def test_pre_call_audit_fail_closed_blocks_llm_calls_in_adaptation_and_efficiency(
+    tmp_path: Path,
+) -> None:
+    """Pre-call audit violation in Adaptation or Efficiency raises BEFORE any LLM call."""
+
+    import pytest
+
+    class _CountingBackend(AdaptiveMockLLMBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def complete(self, *, prompt: str, allowed_actions, seed: int):  # type: ignore[override]
+            self.calls += 1
+            return super().complete(prompt=prompt, allowed_actions=allowed_actions, seed=seed)
+
+    world = build_gi_v04_world(seed=20270401, law_polarity="normal")
+    ledger = build_neutral_source_ledger(world)
+    memories, _ = prepare_arm_memories(source_ledger=ledger, arms=("A9_ABSTRACT_PRINCIPLES",))
+    leaked_mem = memories["A9_ABSTRACT_PRINCIPLES"]
+    leaked_mem.m5_principles[0]["predicted_effect"] = "leaked hidden_root token"
+
+    sdir = tmp_path / "fail_closed"
+    sdir.mkdir(parents=True, exist_ok=True)
+    snap = sdir / "snapshot.json"
+    freeze_post_g2_snapshot(
+        world=world,
+        arm_id="A9_ABSTRACT_PRINCIPLES",
+        source_ledger=ledger,
+        store_path=sdir / "kernel.sqlite",
+        snapshot_path=snap,
+        memory_override=leaked_mem,
+    )
+
+    adp_backend = _CountingBackend()
+    with pytest.raises(RuntimeError, match="Pre-call audit failed in Adaptation"):
+        run_adaptation_branch(
+            world=world,
+            arm_id="A9_ABSTRACT_PRINCIPLES",
+            snapshot_path=snap,
+            llm_backend=adp_backend,
+            regimes=("stable",),
+        )
+    assert adp_backend.calls == 0
+
+    eff_backend = _CountingBackend()
+    with pytest.raises(RuntimeError, match="Pre-call audit failed in Efficiency"):
+        run_efficiency_branch(
+            world=world,
+            source_ledger=ledger,
+            arm_id="A9_ABSTRACT_PRINCIPLES",
+            snapshot_path=snap,
+            llm_backend=eff_backend,
+        )
+    assert eff_backend.calls == 0

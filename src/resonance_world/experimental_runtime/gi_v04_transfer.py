@@ -27,7 +27,6 @@ Implements Stage GI-v0.4.2 from ``docs/gi-v04-design-spec.md``:
 from __future__ import annotations
 
 import argparse
-import copy
 import hashlib
 import json
 import os
@@ -68,11 +67,18 @@ GI_V04_2_ARMS: tuple[str, ...] = (
     "RAW_LLM",
     "A8_ISOLATED_LAWS",
     "RAW_HISTORY_LLM",
+    "A9_MINUS_M5",
     "A9_ABSTRACT_PRINCIPLES",
 )
 
 GI_V04_2_LLM_ARMS: frozenset[str] = frozenset(
-    {"RAW_LLM", "A8_ISOLATED_LAWS", "RAW_HISTORY_LLM", "A9_ABSTRACT_PRINCIPLES"}
+    {
+        "RAW_LLM",
+        "A8_ISOLATED_LAWS",
+        "RAW_HISTORY_LLM",
+        "A9_MINUS_M5",
+        "A9_ABSTRACT_PRINCIPLES",
+    }
 )
 
 GI_V04_2_PILOT_SEEDS: tuple[int, ...] = (20270401, 20270402, 20270403)
@@ -147,6 +153,18 @@ def build_transfer_prompt(
                 f"- seq={rec['seq']} gen={rec['generation']} alias={rec['service_alias']} "
                 f"action={rec['chosen_action']} outcome={outcome} | {rec['report_text']}"
             )
+    elif arm_id == "A9_MINUS_M5":
+        lines.append("[MEMORY_SLOT: ACTIVE_M5_PRINCIPLES]")
+        neutral = [p for p in memory.m5_principles if p.get("status") == "neutral_slot"]
+        if neutral:
+            for slot in neutral:
+                filler = slot.get("filler", "")
+                suffix = f": {filler}" if filler else ""
+                lines.append(
+                    f"- {slot.get('slot', '[NEUTRAL_CONTEXT_SLOT]')}#{slot.get('index')}{suffix}"
+                )
+        else:
+            lines.append("- (m5 principles removed)")
     elif arm_id == "A9_ABSTRACT_PRINCIPLES":
         lines.append("[MEMORY_SLOT: ACTIVE_M5_PRINCIPLES]")
         active = [p for p in memory.m5_principles if p.get("status") == "active"]
@@ -208,11 +226,14 @@ def prepare_arm_memories(
             base.local_rules = {}
             base.m5_principles = []
         elif arm_id == "A8_ISOLATED_LAWS":
-            # Equal-length neutral placeholder matching active M5 count for A9_MINUS_M5 parity
+            # Equal-length neutral placeholder matching active M5 count
             base.m5_principles = build_neutral_m5_slot(len(active_m5))
         elif arm_id == "RAW_HISTORY_LLM":
             base.local_rules = {}
             base.m5_principles = []
+        elif arm_id == "A9_MINUS_M5":
+            # Derived directly from A9 shell with active M5 principle content removed
+            base.m5_principles = build_neutral_m5_slot(len(active_m5))
         elif arm_id == "A9_ABSTRACT_PRINCIPLES":
             base.m5_principles = active_m5
         memories[arm_id] = base
@@ -269,9 +290,15 @@ def audit_transfer_prompts_before_call(
                     violations.append(f"RAW_LLM/{report.case_id}: non-empty memory state")
             elif arm_id == "RAW_HISTORY_LLM":
                 for rec in source_ledger:
-                    if f"seq={rec.seq} " not in prompt:
+                    outcome = "SUCCEEDED" if rec.succeeded else "FAILED"
+                    expected_line = (
+                        f"- seq={rec.seq} gen={rec.generation} alias={rec.service_alias} "
+                        f"action={rec.chosen_action} outcome={outcome} | {rec.report_text}"
+                    )
+                    if expected_line not in prompt:
                         violations.append(
-                            f"RAW_HISTORY_LLM/{report.case_id}: missing source seq={rec.seq}"
+                            f"RAW_HISTORY_LLM/{report.case_id}: missing/mismatched source "
+                            f"record seq={rec.seq}"
                         )
                         full_ledger_fit = False
                 if len(prompt) > max_full_fit_chars:
@@ -280,6 +307,13 @@ def audit_transfer_prompts_before_call(
                         f"max_full_fit_chars={max_full_fit_chars}"
                     )
                     full_ledger_fit = False
+            elif arm_id == "A9_MINUS_M5":
+                for p in mem.m5_principles:
+                    if p.get("status") == "active":
+                        violations.append(
+                            f"A9_MINUS_M5/{report.case_id}: active M5 principle leaked "
+                            f"({p.get('principle_id')})"
+                        )
             elif arm_id == "A9_ABSTRACT_PRINCIPLES":
                 for p in mem.m5_principles:
                     if p.get("status") != "active":
@@ -294,18 +328,17 @@ def audit_transfer_prompts_before_call(
             "mean_chars": round(sum(char_lens) / len(char_lens), 1) if char_lens else 0.0,
         }
 
-    # Machine-verify A8_ISOLATED_LAWS vs A9_MINUS_M5 equivalence before unifying arm
+    # Honest A8 vs A9_MINUS_M5 check using BOTH distinct memories and real prompt digests
     a8_equiv = None
-    if "A8_ISOLATED_LAWS" in memories:
-        a8_clean = ArmMemoryState.from_dict(copy.deepcopy(memories["A8_ISOLATED_LAWS"].to_dict()))
-        a8_clean.m5_principles = []
+    if "A8_ISOLATED_LAWS" in memories and "A9_MINUS_M5" in memories:
         a8_equiv = verify_a8_a9_minus_m5_equivalence(
             cases=world.transfer_cases,
-            a8_memory=a8_clean,
-            a9_minus_m5_memory=memories["A8_ISOLATED_LAWS"],
+            a8_memory=memories["A8_ISOLATED_LAWS"],
+            a9_minus_m5_memory=memories["A9_MINUS_M5"],
+            prompt_digest_fn=lambda arm_a, rep, mem_a: transfer_prompt_digest(
+                arm_a, rep, mem_a
+            ),
         )
-        if not a8_equiv["equivalent"]:
-            violations.append(f"A8 vs A9_MINUS_M5 equivalence failed: {a8_equiv['mismatches']}")
 
     return {
         "passed": len(violations) == 0,
@@ -334,16 +367,35 @@ class LLMCallResult:
     malformed: bool
 
 
+_NEGATION_TOKENS: tuple[str, ...] = (
+    "do not",
+    "don't",
+    "never",
+    "avoid",
+    "not ",
+    "without ",
+    "reject ",
+    "skip ",
+    "exclude ",
+    "instead of ",
+    "no ",
+)
+
+
 def parse_v04_action(
     raw_text: str,
     allowed_actions: Sequence[str] = GI_V04_ACTIONS,
 ) -> tuple[str | None, bool]:
-    """Parse one allowed action from model output; separate operational errors from causal ones."""
+    """Parse exactly one affirmative allowed action; reject negations and ambiguity."""
 
     cleaned = raw_text.strip().lower()
+    if not cleaned:
+        return None, True
     for act in allowed_actions:
         if cleaned == act:
             return act, False
+    if any(neg in cleaned for neg in _NEGATION_TOKENS):
+        return None, True
     hits = [act for act in allowed_actions if act in cleaned]
     if len(hits) == 1:
         return hits[0], False
@@ -546,9 +598,23 @@ class OpenAICompatTransferBackend:
 # ---------------------------------------------------------------------------
 
 
+def _is_model_credited(rec: Mapping[str, Any]) -> bool:
+    """Return True only when the decision succeeded AND was not a malformed fallback."""
+
+    if str(rec.get("used_layer", "")).startswith("llm_malformed:"):
+        return False
+    if bool(rec.get("malformed", False)):
+        return False
+    return bool(rec["succeeded"])
+
+
 def _score_arm_receipts(receipts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     total = len(receipts)
-    correct = sum(1 for r in receipts if bool(r["succeeded"]))
+    correct = sum(1 for r in receipts if _is_model_credited(r))
+    system_correct = sum(1 for r in receipts if bool(r["succeeded"]))
+    malformed_count = sum(
+        1 for r in receipts if str(r.get("used_layer", "")).startswith("llm_malformed:")
+    )
 
     by_schema: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     by_axis: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
@@ -562,8 +628,10 @@ def _score_arm_receipts(receipts: Sequence[Mapping[str, Any]]) -> dict[str, Any]
         pid = r.get("pair_id")
         side = r.get("pair_side")
         if pid and side:
-            key = (str(r["world_id"]), str(pid))
-            by_pair[key][str(side)] = bool(r["succeeded"])
+            # Polarity-independent pair key (e.g. w-20270401 + pair_law_g1)
+            base_world_key = str(r["world_id"]).rsplit("-", 1)[0]
+            key = (base_world_key, str(pid))
+            by_pair[key][str(side)] = _is_model_credited(r)
             pair_schema[key] = str(r["schema_level"])
             pair_axis[key] = str(r["axis"])
 
@@ -585,9 +653,9 @@ def _score_arm_receipts(receipts: Sequence[Mapping[str, Any]]) -> dict[str, Any]
         a_recs = by_axis.get(axis_name, [])
         a_pairs = [ok for k, ok in pair_both_ok.items() if pair_axis[k] == axis_name]
         axis_summary[axis_name] = {
-            "decisions_correct": sum(1 for r in a_recs if r["succeeded"]),
+            "decisions_correct": sum(1 for r in a_recs if _is_model_credited(r)),
             "decisions_total": len(a_recs),
-            "decision_rate": _rate(sum(1 for r in a_recs if r["succeeded"]), len(a_recs)),
+            "decision_rate": _rate(sum(1 for r in a_recs if _is_model_credited(r)), len(a_recs)),
             "pairs_both_correct": sum(1 for ok in a_pairs if ok),
             "pairs_total": len(a_pairs),
             "pair_rate": _rate(sum(1 for ok in a_pairs if ok), len(a_pairs)),
@@ -595,13 +663,16 @@ def _score_arm_receipts(receipts: Sequence[Mapping[str, Any]]) -> dict[str, Any]
 
     return {
         "decisions_correct": correct,
+        "system_decisions_correct": system_correct,
+        "malformed_fallback_count": malformed_count,
         "decisions_total": total,
         "decision_rate": _rate(correct, total),
+        "system_decision_rate": _rate(system_correct, total),
         "pairs_both_correct": pairs_correct,
         "pairs_total": total_pairs,
         "pair_both_correct_rate": _rate(pairs_correct, total_pairs),
-        "g1_decision_rate": _rate(sum(1 for r in g1_recs if r["succeeded"]), len(g1_recs)),
-        "g2_decision_rate": _rate(sum(1 for r in g2_recs if r["succeeded"]), len(g2_recs)),
+        "g1_decision_rate": _rate(sum(1 for r in g1_recs if _is_model_credited(r)), len(g1_recs)),
+        "g2_decision_rate": _rate(sum(1 for r in g2_recs if _is_model_credited(r)), len(g2_recs)),
         "g1_pair_rate": _rate(sum(1 for ok in g1_pairs if ok), len(g1_pairs)),
         "g2_pair_rate": _rate(sum(1 for ok in g2_pairs if ok), len(g2_pairs)),
         "by_axis": axis_summary,
@@ -652,6 +723,8 @@ def run_gi_v04_2_transfer_pilot(
         arms=tuple(arms),
         branches=("transfer",),
         expected_transfer_pairs=GI_V04_2_EXPECTED_PAIRS,
+        law_polarity=law_polarity,
+        executor_id=backend.model_id,
     )
 
     pre_call_audits: dict[str, Any] = {}
@@ -664,6 +737,7 @@ def run_gi_v04_2_transfer_pilot(
             "output_tokens": 0,
             "latency_ms": 0.0,
             "malformed_count": 0,
+            "m5_available_count": 0,
             "m5_used_count": 0,
         }
         for arm in arms
@@ -676,10 +750,14 @@ def run_gi_v04_2_transfer_pilot(
     }
     seed_manifest_entries: dict[str, Any] = {}
 
+    opposite_polarity = "inverted" if law_polarity == "normal" else "normal"
     for seed in seeds:
         world = build_gi_v04_world(seed=seed, law_polarity=law_polarity)
         source_ledger = build_neutral_source_ledger(world)
         memories, setup_meta = prepare_arm_memories(source_ledger=source_ledger, arms=arms)
+        opp_world = build_gi_v04_world(seed=seed, law_polarity=opposite_polarity)
+        opp_ledger = build_neutral_source_ledger(opp_world)
+        opp_memories, _ = prepare_arm_memories(source_ledger=opp_ledger, arms=arms)
         setup_totals["m5_setup_calls"] += setup_meta["m5_setup_calls"]
         setup_totals["m5_setup_latency_ms"] = round(
             setup_totals["m5_setup_latency_ms"] + setup_meta["m5_setup_latency_ms"], 3
@@ -687,14 +765,22 @@ def run_gi_v04_2_transfer_pilot(
         setup_totals["m5_active_per_seed"].append(setup_meta["m5_active_count"])
         setup_totals["m5_abstained_per_seed"].append(setup_meta["m5_abstained_count"])
 
-        # Mandatory pre-call prompt audit BEFORE any LLM call is issued
+        # Mandatory pre-call prompt audit BEFORE any LLM call is issued (both polarities)
         audit = audit_transfer_prompts_before_call(
             world=world, source_ledger=source_ledger, memories=memories
+        )
+        opp_audit = audit_transfer_prompts_before_call(
+            world=opp_world, source_ledger=opp_ledger, memories=opp_memories
         )
         pre_call_audits[str(seed)] = audit
         if not audit["passed"]:
             raise RuntimeError(
                 f"Pre-call prompt audit failed for seed {seed}: {audit['violations']}"
+            )
+        if not opp_audit["passed"]:
+            raise RuntimeError(
+                f"Opposite-polarity pre-call audit failed for seed {seed}: "
+                f"{opp_audit['violations']}"
             )
 
         arm_manifest_entries: dict[str, Any] = {}
@@ -725,7 +811,7 @@ def run_gi_v04_2_transfer_pilot(
                 def _decide(
                     report: PublicIncidentReport,
                     mem: ArmMemoryState,
-                ) -> tuple[str, str, int]:
+                ) -> tuple[str, str, int] | tuple[str, str, int, dict[str, Any]]:
                     _cost["total_decisions"] += 1
                     if _arm == "SYMBOLIC_RULE":
                         return _rule_pol.decide(report, mem)
@@ -741,13 +827,23 @@ def run_gi_v04_2_transfer_pilot(
                     _cost["input_tokens"] += res.input_tokens
                     _cost["output_tokens"] += res.output_tokens
                     _cost["latency_ms"] = round(_cost["latency_ms"] + res.latency_ms, 3)
+                    telemetry = {
+                        "input_tokens": res.input_tokens,
+                        "output_tokens": res.output_tokens,
+                        "latency_ms": res.latency_ms,
+                    }
                     if _arm == "A9_ABSTRACT_PRINCIPLES" and mem.m5_principles:
-                        _cost["m5_used_count"] += 1
+                        _cost["m5_available_count"] += 1
                     if res.malformed or res.action is None:
                         _cost["malformed_count"] += 1
                         # Operational error: record deterministic sentinel fallback, flagged
-                        return report.allowed_actions[0], f"llm_malformed:{res.model_id}", 1
-                    return res.action, f"llm:{res.model_id}", 1
+                        return (
+                            report.allowed_actions[0],
+                            f"llm_malformed:{res.model_id}",
+                            1,
+                            telemetry,
+                        )
+                    return res.action, f"llm:{res.model_id}", 1, telemetry
 
                 return _decide
 
@@ -758,6 +854,7 @@ def run_gi_v04_2_transfer_pilot(
                 decision_fn=_make_decision_fn(),
                 branch_order=("transfer",),
                 prompt_digest_fn=lambda rep, mem, _a=arm_id: transfer_prompt_digest(_a, rep, mem),
+                opposite_memory=opp_memories[arm_id],
             )
             arm_manifest_entries[arm_id] = arm_res
             recs = [

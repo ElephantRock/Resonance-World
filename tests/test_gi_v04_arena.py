@@ -270,3 +270,59 @@ def test_gi_v04_plan_bound_verifier_passes_and_rejects_dropped_arm_or_pair_side(
     res_pair = verify_gi_v04_manifest(manifest_path, plan)
     assert res_pair["verified"] is False
     assert any("incomplete sides" in m or "decision_count" in m for m in res_pair["mismatches"])
+
+
+def test_seed_diversity_across_10_seeds_and_cross_polarity_law_shift_pairing() -> None:
+    """10 seeds yield 10 distinct designs after alias stripping; law_shift pairs polarity."""
+
+    import re
+
+    alias_re = re.compile(r"\b(?:src|tgt|adp)-[0-9a-f]+\b")
+    designs: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
+    for seed in range(20270401, 20270411):
+        w = build_gi_v04_world(seed=seed, law_polarity="normal")
+        src_sig = tuple(alias_re.sub("<ALIAS>", c.report_text) for c in w.source_cases)
+        tgt_sig = tuple(
+            f"{c.pair_id}:{c.pair_side}:{alias_re.sub('<ALIAS>', c.report_text)}:"
+            f"{w.evaluator.audit_optimal_action(c.case_id)}"
+            for c in w.transfer_cases
+        )
+        designs.add((src_sig, tgt_sig))
+    assert len(designs) == 10
+
+    pilot_worlds = [
+        build_gi_v04_world(seed=s, law_polarity="normal") for s in (20270401, 20270402, 20270403)
+    ]
+    matched_pairs = 0
+    for w in pilot_worlds:
+        for pid in ("pair_law_g1", "pair_law_g2"):
+            sides = {c.pair_side: c for c in w.transfer_cases if c.pair_id == pid}
+            assert set(sides.keys()) == {"A", "B"}
+            assert sides["A"].service_alias == sides["B"].service_alias
+            assert sides["A"].report_text == sides["B"].report_text
+            opt_a = w.evaluator.audit_optimal_action(sides["A"].case_id)
+            opt_b = w.evaluator.audit_optimal_action(sides["B"].case_id)
+            assert opt_a != opt_b
+            matched_pairs += 1
+    assert matched_pairs == 6
+
+    solv = run_solvability_gate(worlds=pilot_worlds)
+    assert solv["passed"] is True, solv
+
+    plan_norm = FrozenExperimentPlan(
+        plan_id="p-polarity",
+        seeds=(20270401,),
+        arms=("RAW_LLM",),
+        branches=("transfer",),
+        expected_transfer_pairs=("pair_law_g1",),
+        law_polarity="normal",
+    )
+    plan_inv = FrozenExperimentPlan(
+        plan_id="p-polarity",
+        seeds=(20270401,),
+        arms=("RAW_LLM",),
+        branches=("transfer",),
+        expected_transfer_pairs=("pair_law_g1",),
+        law_polarity="inverted",
+    )
+    assert plan_norm.sha256() != plan_inv.sha256()

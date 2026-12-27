@@ -50,6 +50,12 @@ M5_VALID_STATUSES: frozenset[str] = frozenset(
 )
 
 _NEUTRAL_PLACEHOLDER = "[NEUTRAL_CONTEXT_SLOT]"
+_NEUTRAL_SLOT_FILLER = (
+    "pattern=neutral_unassigned | applies_if=['neutral_unassigned'] | "
+    "action_class=neutral_unassigned (none) | "
+    "predicted=neutral_placeholder_no_effect | "
+    "falsifier=neutral_placeholder_no_effect"
+)
 
 # Frozen public linguistic feature rules (order-sensitive bigrams & negation pairs).
 _BIGRAM_RE = re.compile(r"[a-z0-9]+")
@@ -455,22 +461,37 @@ def extract_m5_from_public_ledger(
     """
 
     book = AbstractPrincipleBook(min_independent_support=min_independent_support)
-    cue_to_action_successes: dict[str, list[PublicEvidenceRecord]] = defaultdict(list)
+    g1_successes: dict[str, list[PublicEvidenceRecord]] = defaultdict(list)
+    g1_failures: dict[str, list[PublicEvidenceRecord]] = defaultdict(list)
+    g2_records_by_cue: dict[str, list[PublicEvidenceRecord]] = defaultdict(list)
 
     for rec in source_ledger:
+        cues = _extract_direction_signature(rec.report_text)
         if not rec.succeeded:
+            if rec.generation == 1:
+                for cue in cues:
+                    g1_failures[cue].append(rec)
+            elif rec.generation >= 2:
+                for cue in cues:
+                    g2_records_by_cue[cue].append(rec)
             continue
-        for cue in _extract_direction_signature(rec.report_text):
-            cue_to_action_successes[cue].append(rec)
+        if rec.generation == 1:
+            for cue in cues:
+                g1_successes[cue].append(rec)
+        else:
+            for cue in cues:
+                g2_records_by_cue[cue].append(rec)
 
+    # Proposals are frozen strictly from Generation-1 public records so no principle
+    # can ever be proposed and validated purely from Generation-2, and validation
+    # requires strictly Generation-2+ independent records (never Gen-1 alone).
     idx = 0
-    for cue in sorted(cue_to_action_successes):
-        records = cue_to_action_successes[cue]
-        actions_seen = Counter(r.chosen_action for r in records)
-        # If conflicting actions succeeded for the exact same cue, abstain cleanly.
+    for cue in sorted(g1_successes):
+        g1_recs = g1_successes[cue]
+        actions_seen = Counter(r.chosen_action for r in g1_recs)
         if len(actions_seen) > 1:
             dominant_action = sorted(actions_seen.keys())[0]
-            first = records[0]
+            first = g1_recs[0]
             pid = f"p-{idx:04d}"
             idx += 1
             book.propose(
@@ -490,8 +511,8 @@ def extract_m5_from_public_ledger(
             book.finalize_insufficient_evidence(pid)
             continue
 
-        chosen_action = records[0].chosen_action
-        first = records[0]
+        chosen_action = g1_recs[0].chosen_action
+        first = g1_recs[0]
         pid = f"p-{idx:04d}"
         idx += 1
         book.propose(
@@ -508,19 +529,51 @@ def extract_m5_from_public_ledger(
             service_alias=first.service_alias,
             generation=first.generation,
         )
-        # Validate with subsequent independent records sharing the same cue
-        for rec in records[1:]:
+        # Record any Gen-1 matching-action failures as explicit falsifications.
+        for rec in g1_failures.get(cue, []):
+            if rec.chosen_action == chosen_action:
+                book.validate(
+                    pid,
+                    validator_id=validator_id,
+                    evidence_ref=f"seq:{rec.seq}",
+                    service_alias=rec.service_alias,
+                    succeeded=False,
+                    generation=rec.generation,
+                    is_paraphrase_of_existing=(rec.service_alias == first.service_alias),
+                )
+        # Validate strictly with independent Generation-2+ records sharing the same cue.
+        for rec in g2_records_by_cue.get(cue, []):
             is_dup = rec.service_alias == first.service_alias
-            book.validate(
-                pid,
-                validator_id=validator_id,
-                evidence_ref=f"seq:{rec.seq}",
-                service_alias=rec.service_alias,
-                succeeded=rec.succeeded,
-                generation=rec.generation,
-                is_paraphrase_of_existing=is_dup,
-            )
-        # Explicitly abstain if fewer than min_independent_support distinct services confirmed
+            if not rec.succeeded and rec.chosen_action == chosen_action:
+                book.validate(
+                    pid,
+                    validator_id=validator_id,
+                    evidence_ref=f"seq:{rec.seq}",
+                    service_alias=rec.service_alias,
+                    succeeded=False,
+                    generation=rec.generation,
+                    is_paraphrase_of_existing=is_dup,
+                )
+            elif rec.succeeded and rec.chosen_action == chosen_action:
+                book.validate(
+                    pid,
+                    validator_id=validator_id,
+                    evidence_ref=f"seq:{rec.seq}",
+                    service_alias=rec.service_alias,
+                    succeeded=True,
+                    generation=rec.generation,
+                    is_paraphrase_of_existing=is_dup,
+                )
+            elif rec.succeeded and rec.chosen_action != chosen_action:
+                book.validate(
+                    pid,
+                    validator_id=validator_id,
+                    evidence_ref=f"seq:{rec.seq}",
+                    service_alias=rec.service_alias,
+                    succeeded=False,
+                    generation=rec.generation,
+                    is_paraphrase_of_existing=is_dup,
+                )
         book.finalize_insufficient_evidence(pid)
 
     return book
@@ -647,7 +700,15 @@ def m5_hybrid_decision_fn(
 def build_neutral_m5_slot(length: int) -> list[dict[str, Any]]:
     """Build equal-length neutral placeholder content for ``A9_MINUS_M5`` ablation."""
 
-    return [{"slot": _NEUTRAL_PLACEHOLDER, "index": i} for i in range(length)]
+    return [
+        {
+            "slot": _NEUTRAL_PLACEHOLDER,
+            "status": "neutral_slot",
+            "index": i,
+            "filler": _NEUTRAL_SLOT_FILLER,
+        }
+        for i in range(length)
+    ]
 
 
 def _canonical_decision_view(
@@ -681,28 +742,34 @@ def verify_a8_a9_minus_m5_equivalence(
     cases: Sequence[PublicIncidentReport],
     a8_memory: ArmMemoryState,
     a9_minus_m5_memory: ArmMemoryState,
+    prompt_digest_fn: Any = None,
 ) -> dict[str, Any]:
-    """Machine-verify whether ``A8_ISOLATED_LAWS`` and ``A9_MINUS_M5`` can share one arm.
+    """Machine-verify whether ``A8_ISOLATED_LAWS`` and ``A9_MINUS_M5`` are truly equivalent.
 
-    Checks visible state, evidence order, normalized prompt bytes, routing,
-    chosen action, and call count across every case.
+    Checks visible state (including neutral slots), evidence order, routing policy,
+    rendered prompt digest (when ``prompt_digest_fn`` is supplied), chosen action,
+    and call count across every case.
     """
 
     mismatches: list[str] = []
-    # Align router policy check only if both are intentionally unified or identical
     a8_policy = SymbolicRuleV04Policy()
     a9_policy = SymbolicRuleV04Policy()
 
     for case in cases:
         mem_a8 = ArmMemoryState.from_dict(copy.deepcopy(a8_memory.to_dict()))
         mem_a9 = ArmMemoryState.from_dict(copy.deepcopy(a9_minus_m5_memory.to_dict()))
-        view_a8 = _canonical_decision_view(case, mem_a8, strip_neutral_slot=True)
-        view_a9 = _canonical_decision_view(case, mem_a9, strip_neutral_slot=True)
-        # Compare visible state ignoring arm label string
-        view_a8_cmp = {k: v for k, v in view_a8.items() if k != "router_policy"}
-        view_a9_cmp = {k: v for k, v in view_a9.items() if k != "router_policy"}
-        if sha256_json(view_a8_cmp) != sha256_json(view_a9_cmp):
-            mismatches.append(f"{case.case_id}: visible state or evidence order diverged")
+        view_a8 = _canonical_decision_view(case, mem_a8, strip_neutral_slot=False)
+        view_a9 = _canonical_decision_view(case, mem_a9, strip_neutral_slot=False)
+        if sha256_json(view_a8) != sha256_json(view_a9):
+            mismatches.append(f"{case.case_id}: visible state, neutral slot, or routing diverged")
+
+        if prompt_digest_fn is not None:
+            d_a8 = prompt_digest_fn("A8_ISOLATED_LAWS", case, mem_a8)
+            d_a9 = prompt_digest_fn("A9_MINUS_M5", case, mem_a9)
+            if d_a8 != d_a9:
+                mismatches.append(
+                    f"{case.case_id}: rendered prompt digest diverged ({d_a8[:12]} != {d_a9[:12]})"
+                )
 
         act_a8, layer_a8, calls_a8 = a8_policy.decide(case, mem_a8)
         act_a9, layer_a9, calls_a9 = a9_policy.decide(case, mem_a9)

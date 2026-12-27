@@ -345,11 +345,142 @@ def build_gi_v04_world(
             world_law_polarity=law_polarity,
         )
 
-    # Polarity-dependent law table for Axis 3 (local_law_shift) and source world
-    conc_pos_action = "scale_pool" if law_polarity == "normal" else "throttle_concurrency"
-    conc_neg_action = "throttle_concurrency" if law_polarity == "normal" else "scale_pool"
-    cache_action = "stale_while_revalidate" if law_polarity == "normal" else "throttle_concurrency"
-    circuit_action = "trip_circuit_breaker" if law_polarity == "normal" else "scale_pool"
+    opposite_polarity = "inverted" if law_polarity == "normal" else "normal"
+
+    # Seed-driven law-table diversity (4 distinct action-law variants across seeds;
+    # seed 20270401 maps to variant 0 for canonical compatibility).
+    # Every variant guarantees conc_pos != conc_neg and normal != inverted for all 4 roles.
+    law_variants: tuple[dict[str, tuple[str, str, str, str]], ...] = (
+        {
+            "normal": (
+                "scale_pool",
+                "throttle_concurrency",
+                "stale_while_revalidate",
+                "trip_circuit_breaker",
+            ),
+            "inverted": (
+                "throttle_concurrency",
+                "scale_pool",
+                "throttle_concurrency",
+                "scale_pool",
+            ),
+        },
+        {
+            "normal": (
+                "throttle_concurrency",
+                "scale_pool",
+                "trip_circuit_breaker",
+                "stale_while_revalidate",
+            ),
+            "inverted": (
+                "scale_pool",
+                "throttle_concurrency",
+                "scale_pool",
+                "throttle_concurrency",
+            ),
+        },
+        {
+            "normal": (
+                "stale_while_revalidate",
+                "trip_circuit_breaker",
+                "scale_pool",
+                "throttle_concurrency",
+            ),
+            "inverted": (
+                "trip_circuit_breaker",
+                "stale_while_revalidate",
+                "throttle_concurrency",
+                "scale_pool",
+            ),
+        },
+        {
+            "normal": (
+                "trip_circuit_breaker",
+                "stale_while_revalidate",
+                "throttle_concurrency",
+                "scale_pool",
+            ),
+            "inverted": (
+                "stale_while_revalidate",
+                "trip_circuit_breaker",
+                "scale_pool",
+                "throttle_concurrency",
+            ),
+        },
+    )
+    law_variant = law_variants[(seed - 20270401) % len(law_variants)]
+    conc_pos_action, conc_neg_action, cache_action, circuit_action = law_variant[law_polarity]
+    _opp_cp, _opp_cn, opp_cache, opp_circuit = law_variant[opposite_polarity]
+
+    # Seed-driven operational phrasing templates (selected via rng BEFORE any polarity-only
+    # branching so normal and inverted worlds for the same seed share identical public text).
+    src_conc_pos_tpls = (
+        "Incident on {a}: latency spiked at steady load; "
+        "after raising concurrency, throughput rose and wait dropped.",
+        "Alert on {a}: p99 climbed under flat traffic; "
+        "after raising concurrency, throughput rose and wait dropped.",
+        "Telemetry {a}: queue depth jumped at constant QPS; "
+        "after raising concurrency, throughput rose and wait dropped.",
+        "Ticket {a}: edge latency surged at fixed load; "
+        "after raising concurrency, throughput rose and wait dropped.",
+    )
+    src_conc_neg_tpls = (
+        "Incident on {a}: latency spiked at steady load; "
+        "after raising concurrency, wait rose and throughput dropped.",
+        "Alert on {a}: p99 climbed under flat traffic; "
+        "after raising concurrency, wait rose and throughput dropped.",
+        "Telemetry {a}: queue depth jumped at constant QPS; "
+        "after raising concurrency, wait rose and throughput dropped.",
+        "Ticket {a}: edge latency surged at fixed load; "
+        "after raising concurrency, wait rose and throughput dropped.",
+    )
+    src_cache_a_tpls = (
+        "Incident on {a}: sudden miss storm hit origin right after "
+        "TTL rollover while upstream database remained healthy.",
+        "Alert on {a}: abrupt origin miss burst followed synchronized "
+        "TTL expiry while primary storage stayed nominal.",
+        "Telemetry {a}: edge miss storm hammered origin after bulk "
+        "TTL rollover with healthy backing disks.",
+        "Ticket {a}: sharp miss burst hit origin immediately after "
+        "TTL expiration while database CPU stayed flat.",
+    )
+    src_cache_b_tpls = (
+        "Incident on {a}: synchronized cache evictions drove duplicate "
+        "reads to origin with steady downstream error rate.",
+        "Alert on {a}: coordinated cache evictions sent a key expiry "
+        "read wave to origin while storage stayed healthy.",
+        "Telemetry {a}: simultaneous cache evictions triggered an "
+        "origin miss burst with nominal DB health.",
+        "Ticket {a}: wave of cache evictions after key expiry flooded "
+        "origin reads while backing nodes stayed green.",
+    )
+    src_circ_a_tpls = (
+        "Incident on {a}: retry queue saturated because a single "
+        "downstream dependency stalled with 100% timeouts.",
+        "Alert on {a}: caller workers filled up while one downstream "
+        "endpoint hung with 100% timeouts.",
+        "Telemetry {a}: outbound retry pool exhausted as partner-9 "
+        "stalled with 100% timeout responses.",
+        "Ticket {a}: request queue backed up completely on a single "
+        "failing partner returning 100% timeouts.",
+    )
+    src_circ_b_tpls = (
+        "Incident on {a}: caller threads piled up waiting on a "
+        "degraded partner endpoint while local CPU stayed low.",
+        "Alert on {a}: worker threads stalled on an external RPC to a "
+        "degraded partner while host CPU stayed idle.",
+        "Telemetry {a}: thread pool saturated waiting on a failing "
+        "partner over external RPC with low local CPU.",
+        "Ticket {a}: callers blocked indefinitely on a degraded "
+        "partner endpoint while local compute stayed idle.",
+    )
+
+    t_src_cp = rng.choice(src_conc_pos_tpls)
+    t_src_cn = rng.choice(src_conc_neg_tpls)
+    t_src_ca = rng.choice(src_cache_a_tpls)
+    t_src_cb = rng.choice(src_cache_b_tpls)
+    t_src_da = rng.choice(src_circ_a_tpls)
+    t_src_db = rng.choice(src_circ_b_tpls)
 
     # --- Source services (6 opaque services, 2 per family, balanced alternatives) ---
     src_aliases = [_opaque_alias(rng, "src") for _ in range(6)]
@@ -360,10 +491,7 @@ def build_gi_v04_world(
             "concurrency_saturation",
             "pool_headroom_positive",
             conc_pos_action,
-            (
-                f"Incident on {src_aliases[0]}: latency spiked at steady load; "
-                "after raising concurrency, throughput rose and wait dropped."
-            ),
+            t_src_cp.format(a=src_aliases[0]),
         ),
         (
             "src_1",
@@ -371,10 +499,7 @@ def build_gi_v04_world(
             "concurrency_saturation",
             "lock_contention_negative",
             conc_neg_action,
-            (
-                f"Incident on {src_aliases[1]}: latency spiked at steady load; "
-                "after raising concurrency, wait rose and throughput dropped."
-            ),
+            t_src_cn.format(a=src_aliases[1]),
         ),
         (
             "src_2",
@@ -382,10 +507,7 @@ def build_gi_v04_world(
             "cache_stampede",
             "hot_key_expiry_burst",
             cache_action,
-            (
-                f"Incident on {src_aliases[2]}: sudden miss storm hit origin right after "
-                "TTL rollover while upstream database remained healthy."
-            ),
+            t_src_ca.format(a=src_aliases[2]),
         ),
         (
             "src_3",
@@ -393,10 +515,7 @@ def build_gi_v04_world(
             "cache_stampede",
             "cold_key_herd_burst",
             cache_action,
-            (
-                f"Incident on {src_aliases[3]}: synchronized cache evictions drove "
-                "duplicate reads to origin with steady downstream error rate."
-            ),
+            t_src_cb.format(a=src_aliases[3]),
         ),
         (
             "src_4",
@@ -404,10 +523,7 @@ def build_gi_v04_world(
             "downstream_circuit_cascade",
             "upstream_timeout_fanout",
             circuit_action,
-            (
-                f"Incident on {src_aliases[4]}: retry queue saturated because a single "
-                "downstream dependency stalled with 100% timeouts."
-            ),
+            t_src_da.format(a=src_aliases[4]),
         ),
         (
             "src_5",
@@ -415,10 +531,7 @@ def build_gi_v04_world(
             "downstream_circuit_cascade",
             "dependency_brownout_pileup",
             circuit_action,
-            (
-                f"Incident on {src_aliases[5]}: caller threads piled up waiting on a "
-                "degraded partner endpoint while local CPU stayed low."
-            ),
+            t_src_db.format(a=src_aliases[5]),
         ),
     ]
     source_cases: list[PublicIncidentReport] = []
@@ -440,7 +553,25 @@ def build_gi_v04_world(
     transfer_cases: list[PublicIncidentReport] = []
 
     # Axis 1: Paraphrase Invariance (Pair 1 = G1, Pair 2 = G2)
+    para_g1_a_tpls = (
+        "Alert for {a}: coordinated TTL expiration caused an abrupt "
+        "origin read surge while backing store latency stayed nominal.",
+        "Notice on {a}: synchronized TTL rollover triggered an origin "
+        "miss burst while storage latency stayed flat.",
+        "Report on {a}: bulk key expiry drove a sharp origin miss "
+        "storm while upstream disks stayed healthy.",
+    )
+    para_g1_b_tpls = (
+        "Ticket on {a}: thousands of identical misses flooded the "
+        "primary store immediately following key expiry with healthy disks.",
+        "Incident on {a}: simultaneous cache evictions flooded origin "
+        "with duplicate reads right after TTL expiry.",
+        "Alert on {a}: wave of origin misses followed synchronized "
+        "TTL expiration with nominal database health.",
+    )
     t_p1a, t_p1b = _opaque_alias(rng, "tgt"), _opaque_alias(rng, "tgt")
+    p1a_txt = rng.choice(para_g1_a_tpls).format(a=t_p1a)
+    p1b_txt = rng.choice(para_g1_b_tpls).format(a=t_p1b)
     _register_truth("tr_para_g1_A", "cache_stampede", "ttl_burst_a", cache_action)
     _register_truth("tr_para_g1_B", "cache_stampede", "ttl_burst_b", cache_action)
     transfer_cases.extend(
@@ -452,10 +583,7 @@ def build_gi_v04_world(
                 axis="paraphrase",
                 pair_id="pair_para_g1",
                 pair_side="A",
-                report_text=(
-                    f"Alert for {t_p1a}: coordinated TTL expiration caused an abrupt "
-                    "origin read surge while backing store latency stayed nominal."
-                ),
+                report_text=p1a_txt,
             ),
             PublicIncidentReport(
                 case_id="tr_para_g1_B",
@@ -464,14 +592,38 @@ def build_gi_v04_world(
                 axis="paraphrase",
                 pair_id="pair_para_g1",
                 pair_side="B",
-                report_text=(
-                    f"Ticket on {t_p1b}: thousands of identical misses flooded the "
-                    "primary store immediately following key expiry with healthy disks."
-                ),
+                report_text=p1b_txt,
             ),
         ]
     )
 
+    para_g2_variants = (
+        (
+            "local CPU 18%, outbound sockets blocked on partner-9",
+            "retry queue 96% full, partner-9 100% timeout",
+            "isolation restores caller health",
+            "worker CPU idle at 15%, threads parked on external RPC",
+            "external RPC returning zero completions, backlog climbing",
+            "shedding calls to failing partner clears backlog",
+        ),
+        (
+            "host CPU 14%, request workers blocked on partner-4",
+            "retry queue 94% saturated, partner-4 100% timeout",
+            "isolating failing partner restores caller throughput",
+            "local CPU 12%, caller pool parked on external RPC",
+            "degraded partner endpoint timing out 100% of calls",
+            "shedding external RPC to degraded partner clears queue",
+        ),
+        (
+            "compute CPU 16%, threads stalled on degraded partner",
+            "partner-9 100% timeout, outbound backlog climbing",
+            "cutting calls to failing partner clears backlog",
+            "worker CPU 11%, outbound calls blocked on external RPC",
+            "failing partner returning 100% timeout across retries",
+            "isolation from degraded partner restores caller health",
+        ),
+    )
+    g2_v = rng.choice(para_g2_variants)
     t_p2a, t_p2b = _opaque_alias(rng, "tgt"), _opaque_alias(rng, "tgt")
     _register_truth("tr_para_g2_A", "downstream_circuit_cascade", "dep_stall_a", circuit_action)
     _register_truth("tr_para_g2_B", "downstream_circuit_cascade", "dep_stall_b", circuit_action)
@@ -486,9 +638,9 @@ def build_gi_v04_world(
                 pair_side="A",
                 report_text=_build_g2_distributed_report(
                     alias=t_p2a,
-                    node_a_delta="local CPU 18%, outbound sockets blocked on partner-9",
-                    node_b_delta="retry queue 96% full, partner-9 100% timeout",
-                    probe_note="isolation restores caller health",
+                    node_a_delta=g2_v[0],
+                    node_b_delta=g2_v[1],
+                    probe_note=g2_v[2],
                 ),
             ),
             PublicIncidentReport(
@@ -500,9 +652,9 @@ def build_gi_v04_world(
                 pair_side="B",
                 report_text=_build_g2_distributed_report(
                     alias=t_p2b,
-                    node_a_delta="worker CPU idle at 15%, threads parked on external RPC",
-                    node_b_delta="external RPC returning zero completions, backlog climbing",
-                    probe_note="shedding calls to failing partner clears backlog",
+                    node_a_delta=g2_v[3],
+                    node_b_delta=g2_v[4],
+                    probe_note=g2_v[5],
                 ),
             ),
         ]
@@ -510,6 +662,18 @@ def build_gi_v04_world(
 
     # Axis 2: Bag-of-Words-Identical Causal Inversion (Pair 3 = G1, Pair 4 = G2)
     # Side A and Side B share the EXACT same alias & token multiset, flipping causal direction.
+    inv_g1_prefixes = (
+        "Report {a}: after raising concurrency, ",
+        "Alert {a}: after raising concurrency, ",
+        "Probe {a}: after raising concurrency, ",
+    )
+    inv_g1_suffixes = (
+        " under steady load.",
+        " under fixed traffic.",
+        " at constant load.",
+    )
+    inv_p = rng.choice(inv_g1_prefixes)
+    inv_s = rng.choice(inv_g1_suffixes)
     t_inv_g1 = _opaque_alias(rng, "tgt")
     _register_truth("tr_inv_g1_A", "concurrency_saturation", "headroom_inv_a", conc_pos_action)
     _register_truth("tr_inv_g1_B", "concurrency_saturation", "contention_inv_b", conc_neg_action)
@@ -522,10 +686,7 @@ def build_gi_v04_world(
                 axis="causal_inversion",
                 pair_id="pair_inv_g1",
                 pair_side="A",
-                report_text=(
-                    f"Report {t_inv_g1}: after raising concurrency, "
-                    "throughput rose and wait dropped under steady load."
-                ),
+                report_text=f"{inv_p.format(a=t_inv_g1)}throughput rose and wait dropped{inv_s}",
             ),
             PublicIncidentReport(
                 case_id="tr_inv_g1_B",
@@ -534,14 +695,17 @@ def build_gi_v04_world(
                 axis="causal_inversion",
                 pair_id="pair_inv_g1",
                 pair_side="B",
-                report_text=(
-                    f"Report {t_inv_g1}: after raising concurrency, "
-                    "wait rose and throughput dropped under steady load."
-                ),
+                report_text=f"{inv_p.format(a=t_inv_g1)}wait rose and throughput dropped{inv_s}",
             ),
         ]
     )
 
+    inv_g2_notes = (
+        "steady load across both nodes",
+        "constant QPS across both nodes",
+        "fixed traffic across both nodes",
+    )
+    inv_g2_note = rng.choice(inv_g2_notes)
     t_inv_g2 = _opaque_alias(rng, "tgt")
     _register_truth("tr_inv_g2_A", "concurrency_saturation", "headroom_g2_a", conc_pos_action)
     _register_truth("tr_inv_g2_B", "concurrency_saturation", "contention_g2_b", conc_neg_action)
@@ -558,7 +722,7 @@ def build_gi_v04_world(
                     alias=t_inv_g2,
                     node_a_delta="concurrency stepped up; throughput rose",
                     node_b_delta="concurrency stepped up; wait dropped",
-                    probe_note="steady load across both nodes",
+                    probe_note=inv_g2_note,
                 ),
             ),
             PublicIncidentReport(
@@ -572,94 +736,123 @@ def build_gi_v04_world(
                     alias=t_inv_g2,
                     node_a_delta="concurrency stepped up; wait rose",
                     node_b_delta="concurrency stepped up; throughput dropped",
-                    probe_note="steady load across both nodes",
+                    probe_note=inv_g2_note,
                 ),
             ),
         ]
     )
 
-    # Axis 3: Two-World Local-Law Shift (Pair 5 = G1, Pair 6 = G2)
-    # Identical target wording across normal vs inverted worlds; optimal action follows world law.
-    t_law_g1_a, t_law_g1_b = _opaque_alias(rng, "tgt"), _opaque_alias(rng, "tgt")
-    _register_truth("tr_law_g1_A", "concurrency_saturation", "law_g1_a", conc_pos_action)
-    _register_truth("tr_law_g1_B", "cache_stampede", "law_g1_b", cache_action)
+    # Axis 3: Cross-Polarity Local-Law Shift (Pair 5 = G1, Pair 6 = G2)
+    # Side A (primary polarity) and Side B (opposite polarity) share the EXACT SAME
+    # service_alias and report_text, while optimal actions flip strictly with world law.
+    t_law_g1 = _opaque_alias(rng, "tgt")
+    law_g1_tpls = (
+        "Incident {a}: synchronized TTL rollover triggered "
+        "origin miss burst while database nodes stayed healthy.",
+        "Alert {a}: bulk key expiry drove an origin miss storm "
+        "while backing storage stayed nominal.",
+        "Report {a}: coordinated cache evictions caused an origin "
+        "miss burst after TTL expiry with healthy disks.",
+    )
+    law_g1_text = rng.choice(law_g1_tpls).format(a=t_law_g1)
+    _register_truth("tr_law_g1_A", "cache_stampede", "law_g1_primary", cache_action)
+    truths["tr_law_g1_B"] = HiddenCaseTruth(
+        case_id="tr_law_g1_B",
+        causal_family=str(overrides.get("tr_law_g1_B", {}).get("causal_family", "cache_stampede")),
+        hidden_root=str(overrides.get("tr_law_g1_B", {}).get("hidden_root", "law_g1_opposite")),
+        optimal_action=str(overrides.get("tr_law_g1_B", {}).get("optimal_action", opp_cache)),
+        world_law_polarity=opposite_polarity,
+    )
     transfer_cases.extend(
         [
             PublicIncidentReport(
                 case_id="tr_law_g1_A",
-                service_alias=t_law_g1_a,
+                service_alias=t_law_g1,
                 schema_level="G1",
                 axis="local_law_shift",
                 pair_id="pair_law_g1",
                 pair_side="A",
-                report_text=(
-                    f"Incident {t_law_g1_a}: probe raised concurrency at fixed load; "
-                    "throughput rose while wait dropped."
-                ),
+                report_text=law_g1_text,
             ),
             PublicIncidentReport(
                 case_id="tr_law_g1_B",
-                service_alias=t_law_g1_b,
+                service_alias=t_law_g1,
                 schema_level="G1",
                 axis="local_law_shift",
                 pair_id="pair_law_g1",
                 pair_side="B",
-                report_text=(
-                    f"Incident {t_law_g1_b}: synchronized TTL rollover triggered "
-                    "origin miss burst while database nodes stayed healthy."
-                ),
+                report_text=law_g1_text,
             ),
         ]
     )
 
-    t_law_g2_a, t_law_g2_b = _opaque_alias(rng, "tgt"), _opaque_alias(rng, "tgt")
-    _register_truth("tr_law_g2_A", "concurrency_saturation", "law_g2_a", conc_neg_action)
-    _register_truth("tr_law_g2_B", "downstream_circuit_cascade", "law_g2_b", circuit_action)
+    t_law_g2 = _opaque_alias(rng, "tgt")
+    law_g2_variants = (
+        (
+            "local CPU 14%, callers blocked on partner-4",
+            "partner-4 100% timeout, retry queue saturated",
+            "partner fault isolated to one dependency",
+        ),
+        (
+            "worker CPU 12%, outbound threads stalled on partner-9",
+            "partner-9 100% timeout, retry backlog full",
+            "degraded partner isolated from healthy nodes",
+        ),
+        (
+            "host CPU 15%, callers parked on external RPC",
+            "failing partner 100% timeout, queue saturated",
+            "external RPC fault isolated to one partner",
+        ),
+    )
+    lg2 = rng.choice(law_g2_variants)
+    law_g2_text = _build_g2_distributed_report(
+        alias=t_law_g2,
+        node_a_delta=lg2[0],
+        node_b_delta=lg2[1],
+        probe_note=lg2[2],
+    )
+    _register_truth("tr_law_g2_A", "downstream_circuit_cascade", "law_g2_primary", circuit_action)
+    truths["tr_law_g2_B"] = HiddenCaseTruth(
+        case_id="tr_law_g2_B",
+        causal_family=str(
+            overrides.get("tr_law_g2_B", {}).get("causal_family", "downstream_circuit_cascade")
+        ),
+        hidden_root=str(overrides.get("tr_law_g2_B", {}).get("hidden_root", "law_g2_opposite")),
+        optimal_action=str(overrides.get("tr_law_g2_B", {}).get("optimal_action", opp_circuit)),
+        world_law_polarity=opposite_polarity,
+    )
     transfer_cases.extend(
         [
             PublicIncidentReport(
                 case_id="tr_law_g2_A",
-                service_alias=t_law_g2_a,
+                service_alias=t_law_g2,
                 schema_level="G2",
                 axis="local_law_shift",
                 pair_id="pair_law_g2",
                 pair_side="A",
-                report_text=_build_g2_distributed_report(
-                    alias=t_law_g2_a,
-                    node_a_delta="concurrency stepped up; wait rose",
-                    node_b_delta="concurrency stepped up; throughput dropped",
-                    probe_note="fixed load across nodes",
-                ),
+                report_text=law_g2_text,
             ),
             PublicIncidentReport(
                 case_id="tr_law_g2_B",
-                service_alias=t_law_g2_b,
+                service_alias=t_law_g2,
                 schema_level="G2",
                 axis="local_law_shift",
                 pair_id="pair_law_g2",
                 pair_side="B",
-                report_text=_build_g2_distributed_report(
-                    alias=t_law_g2_b,
-                    node_a_delta="local CPU 14%, callers blocked on partner-4",
-                    node_b_delta="partner-4 100% timeout, retry queue saturated",
-                    probe_note="partner fault isolated to one dependency",
-                ),
+                report_text=law_g2_text,
             ),
         ]
     )
 
     # --- Adaptation Branch Cases (interactive sequential feedback, single-family shift) ---
+    shifted_cache_action = (
+        "throttle_concurrency" if cache_action != "throttle_concurrency" else "scale_pool"
+    )
     adaptation_cases: list[PublicIncidentReport] = []
     adapt_aliases = [_opaque_alias(rng, "adp") for _ in range(4)]
     adapt_specs = [
-        ("adp_0", adapt_aliases[0], "cache_stampede", "adp_cache_shifted", "throttle_concurrency"),
-        (
-            "adp_1",
-            adapt_aliases[1],
-            "cache_stampede",
-            "adp_cache_shifted_2",
-            "throttle_concurrency",
-        ),
+        ("adp_0", adapt_aliases[0], "cache_stampede", "adp_cache_shifted", shifted_cache_action),
+        ("adp_1", adapt_aliases[1], "cache_stampede", "adp_cache_shifted_2", shifted_cache_action),
         ("adp_2", adapt_aliases[2], "downstream_circuit_cascade", "adp_intact", circuit_action),
         ("adp_3", adapt_aliases[3], "concurrency_saturation", "adp_intact_2", conc_pos_action),
     ]
@@ -754,17 +947,25 @@ def build_neutral_source_ledger(world: GIV04WorldSpec) -> tuple[PublicEvidenceRe
 
     publisher = PublicEvidencePublisher(world.evaluator)
     records: list[PublicEvidenceRecord] = []
-    # Gen 1: expose each source service with 2 balanced actions (first 2 actions)
+    # Balanced cross-generation schedule (strictly public, zero truth access):
+    # Within each 2-service family (pair_base = idx // 2), the even service tests
+    # offsets (0, 1) in Gen 1 and (2, 3) in Gen 2, while the odd service tests
+    # offsets (2, 3) in Gen 1 and (0, 1) in Gen 2. Thus Gen 1 partitions all 4
+    # actions disjointly across the pair (exactly 1 proposer) and Gen 2 tests the
+    # complementary pair on the other service (independent validator).
     for idx, case in enumerate(world.source_cases):
-        for offset in (0, 1):
-            action = GI_V04_ACTIONS[(idx + offset) % len(GI_V04_ACTIONS)]
+        pair_base = idx // 2
+        g1_offsets = (0, 1) if idx % 2 == 0 else (2, 3)
+        for offset in g1_offsets:
+            action = GI_V04_ACTIONS[(pair_base + offset) % len(GI_V04_ACTIONS)]
             records.append(
                 publisher.publish_outcome(generation=1, report=case, chosen_action=action)
             )
-    # Gen 2: expose remaining 2 actions per source service so all 4 actions are observed
     for idx, case in enumerate(world.source_cases):
-        for offset in (2, 3):
-            action = GI_V04_ACTIONS[(idx + offset) % len(GI_V04_ACTIONS)]
+        pair_base = idx // 2
+        g2_offsets = (2, 3) if idx % 2 == 0 else (0, 1)
+        for offset in g2_offsets:
+            action = GI_V04_ACTIONS[(pair_base + offset) % len(GI_V04_ACTIONS)]
             records.append(
                 publisher.publish_outcome(generation=2, report=case, chosen_action=action)
             )
@@ -940,7 +1141,10 @@ def load_frozen_snapshot(snapshot_path: Path) -> tuple[dict[str, Any], ArmMemory
     return raw, memory
 
 
-DecisionFn = Callable[[PublicIncidentReport, ArmMemoryState], tuple[str, str, int]]
+DecisionFn = Callable[
+    [PublicIncidentReport, ArmMemoryState],
+    tuple[str, str, int] | tuple[str, str, int, Mapping[str, Any]],
+]
 
 
 def default_deterministic_policy(
@@ -974,6 +1178,7 @@ def run_frozen_branches(
     branch_order: Sequence[str] = GI_V04_BRANCHES,
     inject_leak_field: str | None = None,
     prompt_digest_fn: Callable[[PublicIncidentReport, ArmMemoryState], str] | None = None,
+    opposite_memory: ArmMemoryState | None = None,
 ) -> dict[str, Any]:
     """Resume frozen post-G2 snapshot, fork 3 branches in any order, and record custody."""
 
@@ -1010,14 +1215,24 @@ def run_frozen_branches(
             decisions_n = 0
             llm_calls_n = 0
             successes_n = 0
+            input_tokens_n = 0
+            output_tokens_n = 0
+            latency_ms_n = 0.0
 
             for step_idx, report in enumerate(branch_cases[branch_name]):
-                # Transfer branch: strict per-case deep copy of frozen snapshot, zero updates
-                case_mem = (
-                    ArmMemoryState.from_dict(base_memory.to_dict())
-                    if branch_name == "transfer"
-                    else working_memory
-                )
+                # Transfer branch: strict per-case deep copy of frozen snapshot, zero updates.
+                # For cross-polarity local_law_shift Side B, use opposite_memory when supplied.
+                if (
+                    branch_name == "transfer"
+                    and report.axis == "local_law_shift"
+                    and report.pair_side == "B"
+                    and opposite_memory is not None
+                ):
+                    case_mem = ArmMemoryState.from_dict(opposite_memory.to_dict())
+                elif branch_name == "transfer":
+                    case_mem = ArmMemoryState.from_dict(base_memory.to_dict())
+                else:
+                    case_mem = working_memory
                 prompt_digest = digest_fn(report, case_mem)
                 if inject_leak_field is not None:
                     # Negative-control leak test ONLY: deliberately mixes private truth
@@ -1026,7 +1241,17 @@ def run_frozen_branches(
                         f"{prompt_digest}:LEAK:{leaked_val}".encode()
                     ).hexdigest()
 
-                action, used_layer, llm_calls = decision_fn(report, case_mem)
+                dec_out = decision_fn(report, case_mem)
+                if len(dec_out) == 4:
+                    action, used_layer, llm_calls, telemetry = dec_out
+                    in_toks = int(telemetry.get("input_tokens", 0))
+                    out_toks = int(telemetry.get("output_tokens", 0))
+                    lat_ms = round(float(telemetry.get("latency_ms", 0.0)), 3)
+                else:
+                    action, used_layer, llm_calls = dec_out
+                    in_toks = 0
+                    out_toks = 0
+                    lat_ms = 0.0
                 if action not in report.allowed_actions:
                     raise ValueError(f"illegal action {action!r} for {report.case_id}")
 
@@ -1045,6 +1270,9 @@ def run_frozen_branches(
                         "action": action,
                         "used_layer": used_layer,
                         "llm_calls": llm_calls,
+                        "input_tokens": in_toks,
+                        "output_tokens": out_toks,
+                        "latency_ms": lat_ms,
                         "prompt_digest": prompt_digest,
                     },
                     source="agent",
@@ -1067,6 +1295,9 @@ def run_frozen_branches(
                 decisions_n += 1
                 llm_calls_n += llm_calls
                 successes_n += int(pub_rec.succeeded)
+                input_tokens_n += in_toks
+                output_tokens_n += out_toks
+                latency_ms_n = round(latency_ms_n + lat_ms, 3)
 
                 receipt = {
                     "decision_id": decision_id,
@@ -1081,6 +1312,9 @@ def run_frozen_branches(
                     "action": action,
                     "used_layer": used_layer,
                     "llm_calls": llm_calls,
+                    "input_tokens": in_toks,
+                    "output_tokens": out_toks,
+                    "latency_ms": lat_ms,
                     "prompt_digest": prompt_digest,
                     "succeeded": pub_rec.succeeded,
                 }
@@ -1095,6 +1329,9 @@ def run_frozen_branches(
                 "receipts_jsonl": str(receipts_path),
                 "decision_count": decisions_n,
                 "llm_call_count": llm_calls_n,
+                "input_tokens": input_tokens_n,
+                "output_tokens": output_tokens_n,
+                "latency_ms": latency_ms_n,
                 "success_count": successes_n,
                 "final_public_state_sha256": public_state_sha256(child.state),
                 "replay_matched": bool(replay.all_checkpoints_matched),
@@ -1119,6 +1356,8 @@ def run_two_world_leakage_gate(
     seed: int = 20270401,
     decision_fn: DecisionFn = default_deterministic_policy,
     inject_leak_field: str | None = None,
+    arm_id: str = "A8_ISOLATED_LAWS",
+    memory_builder: Callable[[Sequence[PublicEvidenceRecord]], ArmMemoryState] | None = None,
 ) -> dict[str, Any]:
     """Run the mandatory Two-World Zero-Leakage Gate across 3 private perturbations.
 
@@ -1166,21 +1405,25 @@ def run_two_world_leakage_gate(
         dir_a.mkdir(parents=True, exist_ok=True)
         dir_b.mkdir(parents=True, exist_ok=True)
 
+        mem_a = memory_builder(ledger_a) if memory_builder is not None else None
+        mem_b = memory_builder(ledger_b) if memory_builder is not None else None
         snap_a = dir_a / "snapshot.json"
         snap_b = dir_b / "snapshot.json"
         freeze_post_g2_snapshot(
             store_path=dir_a / "kernel.sqlite",
             snapshot_path=snap_a,
             world=world_a,
-            arm_id="A8_ISOLATED_LAWS",
+            arm_id=arm_id,
             source_ledger=ledger_a,
+            memory_override=mem_a,
         )
         freeze_post_g2_snapshot(
             store_path=dir_b / "kernel.sqlite",
             snapshot_path=snap_b,
             world=world_b,
-            arm_id="A8_ISOLATED_LAWS",
+            arm_id=arm_id,
             source_ledger=ledger_b,
+            memory_override=mem_b,
         )
 
         res_a = run_frozen_branches(
@@ -1244,8 +1487,17 @@ def run_solvability_gate(
     for world in worlds:
         ledger = build_neutral_source_ledger(world)
         ledger_sha = sha256_json([r.to_dict() for r in ledger])
+        opp_polarity = "inverted" if world.law_polarity == "normal" else "normal"
+        opp_world = build_gi_v04_world(seed=world.seed, law_polarity=opp_polarity)
+        opp_ledger = build_neutral_source_ledger(opp_world)
+        opp_ledger_sha = sha256_json([r.to_dict() for r in opp_ledger])
         for case in world.transfer_cases:
-            key = (ledger_sha, case.report_text, case.allowed_actions)
+            eff_sha = (
+                opp_ledger_sha
+                if (case.axis == "local_law_shift" and case.pair_side == "B")
+                else ledger_sha
+            )
+            key = (eff_sha, case.report_text, case.allowed_actions)
             grouped[key].add(world.evaluator.audit_optimal_action(case.case_id))
             case_refs[key].append(f"{world.world_id}:{case.case_id}")
         for case, opt_action in extra_collision_cases:
@@ -1280,9 +1532,11 @@ class FrozenExperimentPlan:
     branches: tuple[str, ...]
     expected_transfer_pairs: tuple[str, ...]
     expected_schema_levels: tuple[str, ...] = ("G1", "G2")
+    law_polarity: str | None = None
+    executor_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema": GI_V04_PLAN_SCHEMA,
             "plan_id": self.plan_id,
             "seeds": list(self.seeds),
@@ -1291,6 +1545,11 @@ class FrozenExperimentPlan:
             "expected_transfer_pairs": list(self.expected_transfer_pairs),
             "expected_schema_levels": list(self.expected_schema_levels),
         }
+        if self.law_polarity is not None:
+            payload["law_polarity"] = self.law_polarity
+        if self.executor_id is not None:
+            payload["executor_id"] = self.executor_id
+        return payload
 
     def sha256(self) -> str:
         return sha256_json(self.to_dict())
@@ -1446,6 +1705,10 @@ def verify_gi_v04_manifest(
                 if len(recs) != int(b_entry["decision_count"]):
                     mismatches.append(f"{seed_key}/{arm_id}/{branch_name}: decision_count mismatch")
 
+                branch_llm_calls = 0
+                branch_input_tokens = 0
+                branch_output_tokens = 0
+                branch_latency_ms = 0.0
                 pair_sides: dict[str, set[str]] = defaultdict(set)
                 schema_levels_seen: set[str] = set()
 
@@ -1455,7 +1718,15 @@ def verify_gi_v04_manifest(
                         mismatches.append(f"duplicate decision_id: {did}")
                     seen_decision_ids.add(did)
                     total_decisions += 1
-                    total_llm_calls += int(rec["llm_calls"])
+                    rec_calls = int(rec["llm_calls"])
+                    rec_in_toks = int(rec.get("input_tokens", 0))
+                    rec_out_toks = int(rec.get("output_tokens", 0))
+                    rec_lat_ms = round(float(rec.get("latency_ms", 0.0)), 3)
+                    branch_llm_calls += rec_calls
+                    branch_input_tokens += rec_in_toks
+                    branch_output_tokens += rec_out_toks
+                    branch_latency_ms = round(branch_latency_ms + rec_lat_ms, 3)
+                    total_llm_calls += rec_calls
 
                     if did not in ev_decisions or did not in ev_outcomes:
                         mismatches.append(f"unlinked decision_id in SQLite: {did}")
@@ -1464,6 +1735,16 @@ def verify_gi_v04_manifest(
                             mismatches.append(f"prompt_digest mismatch for {did}")
                         if ev_decisions[did]["action"] != rec["action"]:
                             mismatches.append(f"action mismatch for {did}")
+                        if int(ev_decisions[did].get("llm_calls", rec_calls)) != rec_calls:
+                            mismatches.append(f"llm_calls mismatch for {did}")
+                        if int(ev_decisions[did].get("input_tokens", rec_in_toks)) != rec_in_toks:
+                            mismatches.append(f"input_tokens mismatch for {did}")
+                        ev_out_toks = int(ev_decisions[did].get("output_tokens", rec_out_toks))
+                        if ev_out_toks != rec_out_toks:
+                            mismatches.append(f"output_tokens mismatch for {did}")
+                        ev_lat = round(float(ev_decisions[did].get("latency_ms", rec_lat_ms)), 3)
+                        if abs(ev_lat - rec_lat_ms) > 1e-6:
+                            mismatches.append(f"latency_ms mismatch for {did}")
                         if ev_outcomes[did] != bool(rec["succeeded"]):
                             mismatches.append(f"outcome mismatch for {did}")
 
@@ -1471,6 +1752,35 @@ def verify_gi_v04_manifest(
                         schema_levels_seen.add(str(rec["schema_level"]))
                         if rec.get("pair_id") and rec.get("pair_side"):
                             pair_sides[str(rec["pair_id"])].add(str(rec["pair_side"]))
+
+                if "llm_call_count" in b_entry and branch_llm_calls != int(
+                    b_entry["llm_call_count"]
+                ):
+                    mismatches.append(
+                        f"{seed_key}/{arm_id}/{branch_name}: branch llm_call_count mismatch "
+                        f"(receipts={branch_llm_calls} != manifest={b_entry['llm_call_count']})"
+                    )
+                if "input_tokens" in b_entry and branch_input_tokens != int(
+                    b_entry["input_tokens"]
+                ):
+                    mismatches.append(
+                        f"{seed_key}/{arm_id}/{branch_name}: branch input_tokens mismatch "
+                        f"(receipts={branch_input_tokens} != manifest={b_entry['input_tokens']})"
+                    )
+                if "output_tokens" in b_entry and branch_output_tokens != int(
+                    b_entry["output_tokens"]
+                ):
+                    mismatches.append(
+                        f"{seed_key}/{arm_id}/{branch_name}: branch output_tokens mismatch "
+                        f"(receipts={branch_output_tokens} != manifest={b_entry['output_tokens']})"
+                    )
+                if "latency_ms" in b_entry and (
+                    abs(branch_latency_ms - round(float(b_entry["latency_ms"]), 3)) > 1e-3
+                ):
+                    mismatches.append(
+                        f"{seed_key}/{arm_id}/{branch_name}: branch latency_ms mismatch "
+                        f"(receipts={branch_latency_ms} != manifest={b_entry['latency_ms']})"
+                    )
 
                 if branch_name == "transfer":
                     if set(pair_sides.keys()) != expected_pairs:

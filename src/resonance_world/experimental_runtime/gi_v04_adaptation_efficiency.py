@@ -320,7 +320,7 @@ def build_interactive_prompt(
     else:
         lines.append(f"[MEMORY_SLOT: DETERMINISTIC:{arm_id}]")
 
-    if arm_id != "RAW_LLM" and interactive_history:
+    if arm_id not in {"RAW_LLM", "RAW_HISTORY_LLM"} and interactive_history:
         lines.append("")
         lines.append("[INTERACTIVE_BRANCH_OUTCOMES]")
         for item in interactive_history:
@@ -536,11 +536,16 @@ def run_adaptation_branch(
                         interactive_history=interactive_hist,
                     )
                     low_p = prompt.lower()
+                    step_violations: list[str] = []
                     for tok in forbidden:
                         if tok.lower() in low_p:
-                            prompt_audit_violations.append(
-                                f"{regime}/{arm_id}/step={step_idx}: leaked {tok!r}"
-                            )
+                            msg = f"{regime}/{arm_id}/step={step_idx}: leaked {tok!r}"
+                            prompt_audit_violations.append(msg)
+                            step_violations.append(msg)
+                    if step_violations:
+                        raise RuntimeError(
+                            f"Pre-call audit failed in Adaptation: {step_violations}"
+                        )
                     prompt_digest = hashlib.sha256(prompt.encode()).hexdigest()
                     matched_p = (
                         _match_active_m5_principle(rep.report_text, mem.m5_principles)
@@ -847,11 +852,16 @@ def run_efficiency_branch(
                         interactive_history=(),
                     )
                     low_p = prompt.lower()
+                    step_violations: list[str] = []
                     for tok in forbidden:
                         if tok.lower() in low_p:
-                            prompt_audit_violations.append(
-                                f"efficiency/{arm_id}/{rep.case_id}: leaked {tok!r}"
-                            )
+                            msg = f"efficiency/{arm_id}/{rep.case_id}: leaked {tok!r}"
+                            prompt_audit_violations.append(msg)
+                            step_violations.append(msg)
+                    if step_violations:
+                        raise RuntimeError(
+                            f"Pre-call audit failed in Efficiency: {step_violations}"
+                        )
                     prompt_digest = hashlib.sha256(prompt.encode()).hexdigest()
                     res = llm_backend.complete(
                         prompt=prompt,
