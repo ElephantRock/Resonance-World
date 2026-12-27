@@ -33,6 +33,7 @@ from resonance_world.experimental_runtime.gi_v04_m5 import (
     extract_m5_from_public_ledger,
     m5_hybrid_decision_fn,
     verify_a8_a9_minus_m5_equivalence,
+    verify_g2_lexical_disjointness,
 )
 
 
@@ -134,29 +135,58 @@ def test_m5_abstains_on_insufficient_evidence_and_emits_immutable_kernel_events(
 
 
 def test_m5_compiler_from_public_ledger_and_inverted_world_polarity() -> None:
-    """M5 compiled purely from public source ledger adapts to normal AND inverted world laws."""
+    """M5 compiled purely from public source ledger covers all 4 causal laws & falsifications."""
 
+    allowed = (
+        "scale_pool",
+        "throttle_concurrency",
+        "stale_while_revalidate",
+        "trip_circuit_breaker",
+    )
     for polarity in ("normal", "inverted"):
         world = build_gi_v04_world(seed=20270401, law_polarity=polarity)
         ledger = build_neutral_source_ledger(world)
         book = extract_m5_from_public_ledger(ledger, min_independent_support=2)
         by_pattern = {p.failure_pattern: p for p in book.principles}
 
-        # Both cache & circuit have a Gen-1 proposal + independent Gen-2 validation -> active!
-        assert by_pattern["ttl_expiry=>origin_miss_burst"].status == "active"
-        assert by_pattern["dependency_stall=>caller_backlog"].status == "active"
-        # Concurrency sub-patterns each appear on 1 source service -> never active.
-        assert by_pattern["concurrency_up=>throughput_up,wait_down"].status == "abstained"
-        if "concurrency_up=>wait_up,throughput_down" in by_pattern:
-            assert by_pattern["concurrency_up=>wait_up,throughput_down"].status == "abstained"
+        # All 4 causal laws (including both concurrency polarities) have G1 proposal + G2 validation
+        assert set(by_pattern.keys()) == {
+            "concurrency_up=>throughput_up,wait_down",
+            "concurrency_up=>wait_up,throughput_down",
+            "ttl_expiry=>origin_miss_burst",
+            "dependency_stall=>caller_backlog",
+        }
+        for pat, principle in by_pattern.items():
+            assert principle.status == "active", (polarity, pat)
+            assert len(principle.support_services) == 2
+            chosen = principle.resolve_action(allowed)
+            assert chosen is not None
+            assert len(principle.falsified_actions) == 3
+            assert chosen not in principle.falsified_actions
+            assert set(principle.falsified_actions) | {chosen} == set(allowed)
 
-        # Active M5 action matches the local world's law polarity
+        # Active M5 actions match the local world's full-derangement polarity
         expected_cache = (
-            "stale_while_revalidate" if polarity == "normal" else "throttle_concurrency"
+            "stale_while_revalidate" if polarity == "normal" else "trip_circuit_breaker"
         )
-        assert by_pattern["ttl_expiry=>origin_miss_burst"].resolve_action(
-            ("scale_pool", "throttle_concurrency", "stale_while_revalidate", "trip_circuit_breaker")
-        ) == expected_cache
+        expected_circuit = (
+            "trip_circuit_breaker" if polarity == "normal" else "stale_while_revalidate"
+        )
+        expected_conc_pos = "scale_pool" if polarity == "normal" else "throttle_concurrency"
+        expected_conc_neg = "throttle_concurrency" if polarity == "normal" else "scale_pool"
+        assert by_pattern["ttl_expiry=>origin_miss_burst"].resolve_action(allowed) == expected_cache
+        assert (
+            by_pattern["dependency_stall=>caller_backlog"].resolve_action(allowed)
+            == expected_circuit
+        )
+        assert (
+            by_pattern["concurrency_up=>throughput_up,wait_down"].resolve_action(allowed)
+            == expected_conc_pos
+        )
+        assert (
+            by_pattern["concurrency_up=>wait_up,throughput_down"].resolve_action(allowed)
+            == expected_conc_neg
+        )
 
 
 def test_deterministic_baselines_symbolic_rule_and_keyword_order_sensitivity() -> None:
@@ -327,7 +357,7 @@ def test_m5_strict_gen2_validation_and_gen1_falsification() -> None:
         book = extract_m5_from_public_ledger(ledger, min_independent_support=2)
         by_seq = {f"seq:{r.seq}": r for r in ledger}
         active = [p for p in book.principles if p.status == "active"]
-        assert len(active) == 2
+        assert len(active) == 4
         for p in active:
             first_rec = by_seq[p.evidence_refs[0]]
             assert first_rec.generation == 1
@@ -401,3 +431,34 @@ def test_m5_strict_gen2_validation_and_gen1_falsification() -> None:
     assert len(fail_book.principles) == 1
     assert len(fail_book.principles[0].falsifications) >= 1
     assert fail_book.principles[0].status != "active"
+
+
+def test_symbolic_keyword_cannot_exploit_lexically_disjoint_g2_schema() -> None:
+    """SYMBOLIC_KEYWORD works on same-schema G1 but falls near chance on held-out G2."""
+
+    kw = SymbolicKeywordV04Policy()
+    for pol in ("normal", "inverted"):
+        g2_ok = 0
+        g2_tot = 0
+        for seed in (20270401, 20270402, 20270403):
+            w = build_gi_v04_world(seed=seed, law_polarity=pol)
+            assert verify_g2_lexical_disjointness(w)["passed"] is True
+            led = build_neutral_source_ledger(w)
+            mem = derive_arm_memory_from_ledger("SYMBOLIC_KEYWORD", led)
+            opp_pol = "inverted" if pol == "normal" else "normal"
+            opp_w = build_gi_v04_world(seed=seed, law_polarity=opp_pol)
+            opp_mem = derive_arm_memory_from_ledger(
+                "SYMBOLIC_KEYWORD", build_neutral_source_ledger(opp_w)
+            )
+            for case in w.transfer_cases:
+                if case.schema_level != "G2":
+                    continue
+                use_mem = (
+                    opp_mem if (case.axis == "local_law_shift" and case.pair_side == "B") else mem
+                )
+                act, _, calls = kw.decide(case, use_mem)
+                assert calls == 0
+                g2_tot += 1
+                g2_ok += int(act == w.evaluator.audit_optimal_action(case.case_id))
+        assert g2_tot == 18
+        assert (g2_ok / g2_tot) <= 0.40, (pol, g2_ok, g2_tot)

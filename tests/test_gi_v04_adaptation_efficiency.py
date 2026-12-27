@@ -18,6 +18,7 @@ from pathlib import Path
 
 from resonance_world.experimental_runtime.gi_v04_adaptation_efficiency import (
     AdaptiveMockLLMBackend,
+    build_interactive_prompt,
     compute_economic_breakeven,
     run_adaptation_branch,
     run_efficiency_branch,
@@ -287,3 +288,63 @@ def test_pre_call_audit_fail_closed_blocks_llm_calls_in_adaptation_and_efficienc
             llm_backend=eff_backend,
         )
     assert eff_backend.calls == 0
+
+
+def test_adaptation_matches_all_four_seed_law_variants_both_polarities_and_a9_minus_m5(
+    tmp_path: Path,
+) -> None:
+    """Adaptation respects seed-driven law_variants across all 4 seeds x 2 polarities."""
+
+    backend = AdaptiveMockLLMBackend()
+    for seed in (20270401, 20270402, 20270403, 20270404):
+        for pol in ("normal", "inverted"):
+            world = build_gi_v04_world(seed=seed, law_polarity=pol)
+            ledger = build_neutral_source_ledger(world)
+            memories, _ = prepare_arm_memories(
+                source_ledger=ledger, arms=("A9_ABSTRACT_PRINCIPLES", "A9_MINUS_M5")
+            )
+            # Verify A9_MINUS_M5 interactive prompt renders neutral slot cleanly
+            p_minus = build_interactive_prompt(
+                arm_id="A9_MINUS_M5",
+                report=world.adaptation_cases[0],
+                memory=memories["A9_MINUS_M5"],
+                interactive_history=(),
+            )
+            assert "[MEMORY_SLOT: ACTIVE_M5_PRINCIPLES]" in p_minus
+            assert "[NEUTRAL_CONTEXT_SLOT]#0" in p_minus
+            assert "DETERMINISTIC:A9_MINUS_M5" not in p_minus
+
+            sdir = tmp_path / f"s{seed}_{pol}"
+            sdir.mkdir(parents=True, exist_ok=True)
+            snap = sdir / "snapshot.json"
+            freeze_post_g2_snapshot(
+                world=world,
+                arm_id="A9_ABSTRACT_PRINCIPLES",
+                source_ledger=ledger,
+                store_path=sdir / "kernel.sqlite",
+                snapshot_path=snap,
+                memory_override=memories["A9_ABSTRACT_PRINCIPLES"],
+            )
+            res = run_adaptation_branch(
+                world=world,
+                arm_id="A9_ABSTRACT_PRINCIPLES",
+                snapshot_path=snap,
+                llm_backend=backend,
+                falsification_threshold=2,
+            )
+            assert res["pre_call_audit_passed"] is True, (seed, pol)
+            assert res["regimes"]["stable"]["accuracy"] == 1.0, (
+                seed,
+                pol,
+                res["regimes"]["stable"],
+            )
+            assert res["regimes"]["stable"]["false_alarm_rate"] == 0.0, (seed, pol)
+            assert res["regimes"]["noisy_stable"]["false_alarm_rate"] == 0.0, (seed, pol)
+            shift = res["regimes"]["single_family_shift"]
+            assert shift["initial_shift_loss"] == 1.0, (seed, pol)
+            assert shift["trials_to_recovery"] is not None and shift["trials_to_recovery"] <= 3, (
+                seed,
+                pol,
+                shift,
+            )
+            assert shift["collateral_impact_intact_error_rate"] == 0.0, (seed, pol, shift)

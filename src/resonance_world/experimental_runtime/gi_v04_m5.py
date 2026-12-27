@@ -28,6 +28,7 @@ from typing import Any
 from resonance_world.experimental_runtime import WorldKernel
 from resonance_world.experimental_runtime.gi_v04_arena import (
     ArmMemoryState,
+    GIV04WorldSpec,
     PublicEvidenceRecord,
     PublicIncidentReport,
     sha256_json,
@@ -53,8 +54,19 @@ _NEUTRAL_PLACEHOLDER = "[NEUTRAL_CONTEXT_SLOT]"
 _NEUTRAL_SLOT_FILLER = (
     "pattern=neutral_unassigned | applies_if=['neutral_unassigned'] | "
     "action_class=neutral_unassigned (none) | "
+    "failed_on_pattern=[neutral_a, neutral_b, neutral_c] | "
     "predicted=neutral_placeholder_no_effect | "
     "falsifier=neutral_placeholder_no_effect"
+)
+
+_PRESCRIPTIVE_G2_HINT_TOKENS: tuple[str, ...] = (
+    "isolat",
+    "shedding",
+    "cutting calls",
+    "circuit",
+    "scale_pool",
+    "throttle",
+    "revalidate",
 )
 
 # Frozen public linguistic feature rules (order-sensitive bigrams & negation pairs).
@@ -170,6 +182,7 @@ class M5Principle:
     evidence_refs: tuple[str, ...] = ()
     support_services: tuple[str, ...] = ()
     falsifications: tuple[str, ...] = ()
+    falsified_actions: tuple[str, ...] = ()
     last_verified_gen: int = 1
     failure_count: int = 0
 
@@ -191,6 +204,7 @@ class M5Principle:
             "evidence_refs": list(self.evidence_refs),
             "support_services": list(self.support_services),
             "falsifications": list(self.falsifications),
+            "falsified_actions": list(self.falsified_actions),
             "last_verified_gen": self.last_verified_gen,
             "failure_count": self.failure_count,
         }
@@ -216,6 +230,7 @@ class M5Principle:
             evidence_refs=tuple(str(x) for x in data.get("evidence_refs", ())),
             support_services=tuple(str(x) for x in data.get("support_services", ())),
             falsifications=tuple(str(x) for x in data.get("falsifications", ())),
+            falsified_actions=tuple(str(x) for x in data.get("falsified_actions", ())),
             last_verified_gen=int(data.get("last_verified_gen", 1)),
             failure_count=int(data.get("failure_count", 0)),
         )
@@ -464,10 +479,13 @@ def extract_m5_from_public_ledger(
     g1_successes: dict[str, list[PublicEvidenceRecord]] = defaultdict(list)
     g1_failures: dict[str, list[PublicEvidenceRecord]] = defaultdict(list)
     g2_records_by_cue: dict[str, list[PublicEvidenceRecord]] = defaultdict(list)
+    failed_actions_by_cue: dict[str, set[str]] = defaultdict(set)
 
     for rec in source_ledger:
         cues = _extract_direction_signature(rec.report_text)
         if not rec.succeeded:
+            for cue in cues:
+                failed_actions_by_cue[cue].add(rec.chosen_action)
             if rec.generation == 1:
                 for cue in cues:
                     g1_failures[cue].append(rec)
@@ -515,7 +533,7 @@ def extract_m5_from_public_ledger(
         first = g1_recs[0]
         pid = f"p-{idx:04d}"
         idx += 1
-        book.propose(
+        principle = book.propose(
             principle_id=pid,
             scope="global",
             failure_pattern=cue,
@@ -528,6 +546,9 @@ def extract_m5_from_public_ledger(
             evidence_ref=f"seq:{first.seq}",
             service_alias=first.service_alias,
             generation=first.generation,
+        )
+        principle.falsified_actions = tuple(
+            sorted(a for a in failed_actions_by_cue.get(cue, set()) if a != chosen_action)
         )
         # Record any Gen-1 matching-action failures as explicit falsifications.
         for rec in g1_failures.get(cue, []):
@@ -783,4 +804,38 @@ def verify_a8_a9_minus_m5_equivalence(
         "equivalent": len(mismatches) == 0,
         "checked_cases": len(cases),
         "mismatches": mismatches,
+    }
+
+
+def verify_g2_lexical_disjointness(world: GIV04WorldSpec) -> dict[str, Any]:
+    """Verify G2 target reports share zero order-features with G1 source & have no action hints.
+
+    Ensures held-out G2 distributed telemetry cannot be solved by surface n-gram
+    matching (``SYMBOLIC_KEYWORD``) and does not inject prescriptive pretraining-prior
+    hints (e.g., ``isolating/shedding/cutting``) into ``probe-summary``.
+    """
+
+    source_features: set[str] = set()
+    for src in world.source_cases:
+        source_features.update(extract_order_features(src.report_text))
+
+    violations: list[str] = []
+    checked_g2 = 0
+    for case in world.transfer_cases:
+        if case.schema_level != "G2":
+            continue
+        checked_g2 += 1
+        g2_feats = extract_order_features(case.report_text)
+        overlap = sorted(g2_feats & source_features)
+        if overlap:
+            violations.append(f"{case.case_id}: shared G1/G2 order features {overlap}")
+        low = case.report_text.lower()
+        for hint in _PRESCRIPTIVE_G2_HINT_TOKENS:
+            if hint in low:
+                violations.append(f"{case.case_id}: prescriptive hint token {hint!r} in G2 text")
+
+    return {
+        "passed": len(violations) == 0,
+        "checked_g2_cases": checked_g2,
+        "violations": violations,
     }

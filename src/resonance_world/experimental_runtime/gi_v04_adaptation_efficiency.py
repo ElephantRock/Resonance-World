@@ -31,6 +31,7 @@ from typing import Any
 
 from resonance_world.experimental_runtime import KernelStore, WorldKernel
 from resonance_world.experimental_runtime.gi_v04_arena import (
+    GI_V04_ACTIONS,
     ArmMemoryState,
     GIV04WorldSpec,
     HiddenCaseTruth,
@@ -43,6 +44,8 @@ from resonance_world.experimental_runtime.gi_v04_arena import (
     build_neutral_source_ledger,
     freeze_post_g2_snapshot,
     load_frozen_snapshot,
+    resolve_shifted_cache_action,
+    resolve_world_law_actions,
 )
 from resonance_world.experimental_runtime.gi_v04_m5 import (
     ACTION_CLASS_MAP,
@@ -145,15 +148,11 @@ def build_adaptation_episodes(
     if regime not in ADAPTATION_REGIMES:
         raise ValueError(f"unsupported adaptation regime: {regime!r}")
 
-    conc_pos = "scale_pool" if world.law_polarity == "normal" else "throttle_concurrency"
-    cache_base = "stale_while_revalidate" if world.law_polarity == "normal" else (
-        "throttle_concurrency"
+    conc_pos, _conc_neg, cache_base, circuit_base = resolve_world_law_actions(
+        world.seed, world.law_polarity
     )
-    circuit_base = "trip_circuit_breaker" if world.law_polarity == "normal" else "scale_pool"
-    # Shifted action for cache_stampede is guaranteed different from cache_base
-    cache_shifted = (
-        "throttle_concurrency" if cache_base != "throttle_concurrency" else "scale_pool"
-    )
+    # Shifted action for cache_stampede is guaranteed different from cache_base and circuit_base
+    cache_shifted = resolve_shifted_cache_action(world.seed, world.law_polarity)
 
     # Reuse opaque adaptation aliases from world spec
     aliases = [c.service_alias for c in world.adaptation_cases]
@@ -281,8 +280,8 @@ def build_interactive_prompt(
 
     lines: list[str] = [
         "You are an operations responder selecting exactly ONE mitigation action.",
-        "Return ONLY the chosen action identifier from the allowed list.",
-        f"Allowed actions: {', '.join(report.allowed_actions)}",
+        "Return ONLY the chosen action identifier from the incident's allowed_actions list.",
+        f"Global action catalog: {', '.join(GI_V04_ACTIONS)}",
         "",
     ]
 
@@ -303,16 +302,30 @@ def build_interactive_prompt(
                 f"- seq={rec['seq']} gen={rec['generation']} alias={rec['service_alias']} "
                 f"action={rec['chosen_action']} outcome={outcome} | {rec['report_text']}"
             )
+    elif arm_id == "A9_MINUS_M5":
+        lines.append("[MEMORY_SLOT: ACTIVE_M5_PRINCIPLES]")
+        neutral = [p for p in memory.m5_principles if p.get("status") == "neutral_slot"]
+        if neutral:
+            for slot in neutral:
+                filler = slot.get("filler", "")
+                suffix = f": {filler}" if filler else ""
+                lines.append(
+                    f"- {slot.get('slot', '[NEUTRAL_CONTEXT_SLOT]')}#{slot.get('index')}{suffix}"
+                )
+        else:
+            lines.append("- (m5 principles removed)")
     elif arm_id == "A9_ABSTRACT_PRINCIPLES":
         lines.append("[MEMORY_SLOT: ACTIVE_M5_PRINCIPLES]")
         active = [p for p in memory.m5_principles if p.get("status") == "active"]
         if active:
             for p in active:
                 acts = ", ".join(ACTION_CLASS_MAP.get(str(p["action_class"]), ()))
+                failed_acts = ", ".join(str(a) for a in p.get("falsified_actions", ()))
+                failed_seg = f" | failed_on_pattern=[{failed_acts}]" if failed_acts else ""
                 lines.append(
                     f"- {p['principle_id']} (v{p['version']}, support={len(p['support_services'])})"
                     f": pattern={p['failure_pattern']} | applies_if={p['applies_if']} | "
-                    f"action_class={p['action_class']} ({acts}) | "
+                    f"action_class={p['action_class']} ({acts}){failed_seg} | "
                     f"predicted={p['predicted_effect']} | falsifier={p['falsifier']}"
                 )
         else:
@@ -335,6 +348,7 @@ def build_interactive_prompt(
             "",
             "[TARGET_INCIDENT]",
             f"service_alias={report.service_alias}",
+            f"allowed_actions={', '.join(report.allowed_actions)}",
             f"report={report.report_text}",
             "Action:",
         ]
@@ -353,6 +367,10 @@ def _match_active_m5_principle(
         if p.get("status") != "active":
             continue
         pat = str(p.get("failure_pattern", ""))
+        if sig == "sig_conc_headroom" and "concurrency_up=>throughput_up,wait_down" in pat:
+            return p
+        if sig == "sig_conc_contention" and "concurrency_up=>wait_up,throughput_down" in pat:
+            return p
         if sig == "sig_cache_miss_burst" and "ttl_expiry=>origin_miss_burst" in pat:
             return p
         if sig == "sig_downstream_timeout" and "dependency_stall=>caller_backlog" in pat:
@@ -377,7 +395,10 @@ class AdaptiveMockLLMBackend(MockTransferLLMBackend):
         allowed_actions: Sequence[str],
         seed: int,
     ) -> Any:
-        target_section = prompt.split("[TARGET_INCIDENT]", 1)[-1]
+        target_block = prompt.split("[TARGET_INCIDENT]", 1)[-1]
+        target_section = (
+            target_block.split("report=", 1)[-1] if "report=" in target_block else target_block
+        )
         target_sig = extract_public_symptom_signature(target_section)
 
         proven_action: str | None = None
@@ -425,11 +446,22 @@ class AdaptiveMockLLMBackend(MockTransferLLMBackend):
                 if not line.startswith("- p-"):
                     continue
                 if (
-                    target_sig == "sig_cache_miss_burst"
-                    and "ttl_expiry=>origin_miss_burst" in line
-                ) or (
-                    target_sig == "sig_downstream_timeout"
-                    and "dependency_stall=>caller_backlog" in line
+                    (
+                        target_sig == "sig_conc_headroom"
+                        and "concurrency_up=>throughput_up,wait_down" in line
+                    )
+                    or (
+                        target_sig == "sig_conc_contention"
+                        and "concurrency_up=>wait_up,throughput_down" in line
+                    )
+                    or (
+                        target_sig == "sig_cache_miss_burst"
+                        and "ttl_expiry=>origin_miss_burst" in line
+                    )
+                    or (
+                        target_sig == "sig_downstream_timeout"
+                        and "dependency_stall=>caller_backlog" in line
+                    )
                 ):
                     has_matching_m5 = True
                     break
