@@ -29,6 +29,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import platform
 import random
 import sqlite3
 from collections import defaultdict
@@ -54,6 +55,12 @@ def sha256_json(obj: Any) -> str:
 
     raw = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(raw).hexdigest()
+
+
+def current_python_version() -> str:
+    """Return the exact Python version string (e.g. '3.12.10') for plan pinning."""
+
+    return platform.python_version()
 
 GI_V04_RULES_VERSION = "gi-v0.4.0"
 GI_V04_MANIFEST_SCHEMA = "rw-gi-v0.4-manifest-v1"
@@ -534,6 +541,9 @@ def build_gi_v04_world(
             t_src_db.format(a=src_aliases[5]),
         ),
     ]
+    assert len(source_specs) % 2 == 0 and all(
+        source_specs[i][2] == source_specs[i + 1][2] for i in range(0, len(source_specs), 2)
+    ), "source_specs must be ordered in consecutive same-family pairs"
     source_cases: list[PublicIncidentReport] = []
     for cid, alias, fam, root, opt, text in source_specs:
         _register_truth(cid, fam, root, opt)
@@ -944,6 +954,15 @@ def build_neutral_source_ledger(world: GIV04WorldSpec) -> tuple[PublicEvidenceRe
     Explores balanced actions across all 6 source services using strictly public
     binary outcomes so every memory-bearing arm starts from identical evidence.
     """
+
+    assert len(world.source_cases) >= 2 and len(world.source_cases) % 2 == 0, (
+        "source_cases must contain even-count consecutive family pairs"
+    )
+    for pair_idx in range(0, len(world.source_cases), 2):
+        assert (
+            world.source_cases[pair_idx].case_id == f"src_{pair_idx}"
+            and world.source_cases[pair_idx + 1].case_id == f"src_{pair_idx + 1}"
+        ), "source_cases must preserve consecutive (src_{2k}, src_{2k+1}) family-pair ordering"
 
     publisher = PublicEvidencePublisher(world.evaluator)
     records: list[PublicEvidenceRecord] = []
@@ -1465,6 +1484,7 @@ def run_two_world_leakage_gate(
 
     return {
         "passed": len(mismatches) == 0,
+        "arm_id": arm_id,
         "checked_pairs": checked_pairs,
         "mismatches": mismatches,
     }
@@ -1534,6 +1554,7 @@ class FrozenExperimentPlan:
     expected_schema_levels: tuple[str, ...] = ("G1", "G2")
     law_polarity: str | None = None
     executor_id: str | None = None
+    python_version: str | None = field(default_factory=current_python_version)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -1549,6 +1570,8 @@ class FrozenExperimentPlan:
             payload["law_polarity"] = self.law_polarity
         if self.executor_id is not None:
             payload["executor_id"] = self.executor_id
+        if self.python_version is not None:
+            payload["python_version"] = self.python_version
         return payload
 
     def sha256(self) -> str:
@@ -1597,6 +1620,7 @@ def run_gi_v04_offline_suite(
         "rules_version": GI_V04_RULES_VERSION,
         "plan_id": plan.plan_id,
         "plan_sha256": plan.sha256(),
+        "python_version": plan.python_version,
         "seeds": seed_reports,
     }
     manifest_path = custody_dir / "gi-v04-manifest.json"
@@ -1616,12 +1640,21 @@ def verify_gi_v04_manifest(
     total_decisions = 0
     total_llm_calls = 0
     checked_branches = 0
+    legacy_telemetry_events = 0
 
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
     if data.get("schema") != GI_V04_MANIFEST_SCHEMA:
         mismatches.append(f"unexpected schema: {data.get('schema')!r}")
     if data.get("plan_sha256") != plan.sha256():
         mismatches.append("plan_sha256 mismatch")
+    if plan.python_version is not None:
+        manifest_py = data.get("python_version")
+        if manifest_py is None:
+            mismatches.append("manifest missing 'python_version'")
+        elif manifest_py != plan.python_version:
+            mismatches.append(
+                f"python_version mismatch: manifest={manifest_py!r} != plan={plan.python_version!r}"
+            )
 
     seeds_map = data.get("seeds")
     if not isinstance(seeds_map, dict):
@@ -1731,18 +1764,23 @@ def verify_gi_v04_manifest(
                     if did not in ev_decisions or did not in ev_outcomes:
                         mismatches.append(f"unlinked decision_id in SQLite: {did}")
                     else:
-                        if ev_decisions[did]["prompt_digest"] != rec["prompt_digest"]:
+                        ev_dec = ev_decisions[did]
+                        if any(
+                            k not in ev_dec for k in ("input_tokens", "output_tokens", "latency_ms")
+                        ):
+                            legacy_telemetry_events += 1
+                        if ev_dec["prompt_digest"] != rec["prompt_digest"]:
                             mismatches.append(f"prompt_digest mismatch for {did}")
-                        if ev_decisions[did]["action"] != rec["action"]:
+                        if ev_dec["action"] != rec["action"]:
                             mismatches.append(f"action mismatch for {did}")
-                        if int(ev_decisions[did].get("llm_calls", rec_calls)) != rec_calls:
+                        if int(ev_dec.get("llm_calls", rec_calls)) != rec_calls:
                             mismatches.append(f"llm_calls mismatch for {did}")
-                        if int(ev_decisions[did].get("input_tokens", rec_in_toks)) != rec_in_toks:
+                        if int(ev_dec.get("input_tokens", rec_in_toks)) != rec_in_toks:
                             mismatches.append(f"input_tokens mismatch for {did}")
-                        ev_out_toks = int(ev_decisions[did].get("output_tokens", rec_out_toks))
+                        ev_out_toks = int(ev_dec.get("output_tokens", rec_out_toks))
                         if ev_out_toks != rec_out_toks:
                             mismatches.append(f"output_tokens mismatch for {did}")
-                        ev_lat = round(float(ev_decisions[did].get("latency_ms", rec_lat_ms)), 3)
+                        ev_lat = round(float(ev_dec.get("latency_ms", rec_lat_ms)), 3)
                         if abs(ev_lat - rec_lat_ms) > 1e-6:
                             mismatches.append(f"latency_ms mismatch for {did}")
                         if ev_outcomes[did] != bool(rec["succeeded"]):
@@ -1808,5 +1846,7 @@ def verify_gi_v04_manifest(
         "checked_branches": checked_branches,
         "total_decisions": total_decisions,
         "total_llm_calls": total_llm_calls,
+        "legacy_telemetry_events": legacy_telemetry_events,
+        "python_version": data.get("python_version"),
         "mismatches": mismatches,
     }

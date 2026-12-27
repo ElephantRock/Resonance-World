@@ -180,6 +180,7 @@ def test_gi_v04_2_prompt_paths_pass_two_world_zero_leakage_gate(tmp_path: Path) 
             memory_builder=_mem_builder,
         )
         assert clean["passed"] is True, (arm_id, clean)
+        assert clean["arm_id"] == arm_id
         assert len(rendered_prompts) > 0
         if arm_id == "A9_ABSTRACT_PRINCIPLES":
             assert all("- p-" in p and "pattern=" in p for p in rendered_prompts)
@@ -312,6 +313,24 @@ def test_a9_minus_m5_neutral_slot_and_telemetry_receipt_verification(tmp_path: P
     assert bad_lat["verified"] is False
     assert any("latency_ms" in m for m in bad_lat["mismatches"]), bad_lat
 
-    # Restore original -> passes again
+    # Restore original -> passes again with python_version pinned and 0 legacy telemetry events
     receipts_path.write_text(orig_text, encoding="utf-8")
-    assert verify_gi_v04_manifest(manifest_path, plan)["verified"] is True
+    ok_ver = verify_gi_v04_manifest(manifest_path, plan)
+    assert ok_ver["verified"] is True
+    assert ok_ver["legacy_telemetry_events"] == 0
+    assert ok_ver["python_version"] == plan.python_version
+
+    # Different pinned python_version in plan -> must fail manifest verification
+    other_py_plan = FrozenExperimentPlan(
+        plan_id="gi-v04-2-telemetry-test",
+        seeds=(20270401,),
+        arms=("A9_ABSTRACT_PRINCIPLES", "A9_MINUS_M5"),
+        branches=("transfer",),
+        expected_transfer_pairs=GI_V04_2_EXPECTED_PAIRS,
+        law_polarity="normal",
+        executor_id="mock-transfer-llm-v04",
+        python_version="3.9.0-mismatch",
+    )
+    bad_py = verify_gi_v04_manifest(manifest_path, other_py_plan)
+    assert bad_py["verified"] is False
+    assert any("python_version" in m for m in bad_py["mismatches"]), bad_py

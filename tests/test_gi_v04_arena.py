@@ -326,3 +326,76 @@ def test_seed_diversity_across_10_seeds_and_cross_polarity_law_shift_pairing() -
         law_polarity="inverted",
     )
     assert plan_norm.sha256() != plan_inv.sha256()
+
+
+def test_source_pair_order_assert_and_legacy_telemetry_event_counting(tmp_path: Path) -> None:
+    """Reordered source_cases fail-fast; legacy SQLite events without telemetry are counted."""
+
+    from dataclasses import replace
+
+    import pytest
+
+    world = build_gi_v04_world(seed=20270401, law_polarity="normal")
+    swapped = (world.source_cases[1], world.source_cases[0], *world.source_cases[2:])
+    reordered = replace(world, source_cases=swapped)
+    with pytest.raises(AssertionError, match="family-pair ordering"):
+        build_neutral_source_ledger(reordered)
+
+    plan = FrozenExperimentPlan(
+        plan_id="gi-v04-legacy-telemetry-test",
+        seeds=(20270401,),
+        arms=("SYMBOLIC_RULE",),
+        branches=("transfer",),
+        expected_transfer_pairs=(
+            "pair_para_g1",
+            "pair_para_g2",
+            "pair_inv_g1",
+            "pair_inv_g2",
+            "pair_law_g1",
+            "pair_law_g2",
+        ),
+    )
+    suite = run_gi_v04_offline_suite(plan=plan, custody_dir=tmp_path / "legacy-custody")
+    manifest_path = Path(suite["manifest_path"])
+    sqlite_path = Path(
+        suite["seeds"]["20270401"]["arms"]["SYMBOLIC_RULE"]["branches"]["transfer"][
+            "kernel_sqlite"
+        ]
+    )
+    # Re-sign one SQLite decision_recorded event without telemetry fields to simulate a legacy run
+    import sqlite3
+
+    from resonance_world.experimental_runtime.events import event_digest
+    from resonance_world.experimental_runtime.gi_v04_arena import sha256_json
+
+    with closing(sqlite3.connect(sqlite_path)) as db:
+        db.row_factory = sqlite3.Row
+        row = db.execute(
+            "SELECT seq, tick, kind, source, visibility, depends_on, payload "
+            "FROM events WHERE branch_id = 'transfer' "
+            "AND kind = 'decision_recorded' ORDER BY seq LIMIT 1"
+        ).fetchone()
+        assert row is not None
+        payload = json.loads(row["payload"])
+        for k in ("input_tokens", "output_tokens", "latency_ms"):
+            payload.pop(k, None)
+        new_p_sha = sha256_json(payload)
+        new_e_sha = event_digest(
+            seq=row["seq"],
+            tick=row["tick"],
+            kind=row["kind"],
+            source=row["source"],
+            visibility=row["visibility"],
+            payload_sha256=new_p_sha,
+            depends_on=tuple(json.loads(row["depends_on"])),
+        )
+        db.execute(
+            "UPDATE events SET payload = ?, payload_sha256 = ?, event_sha256 = ? "
+            "WHERE branch_id = 'transfer' AND seq = ?",
+            (json.dumps(payload), new_p_sha, new_e_sha, row["seq"]),
+        )
+        db.commit()
+
+    res = verify_gi_v04_manifest(manifest_path, plan)
+    assert res["verified"] is True, res
+    assert res["legacy_telemetry_events"] == 1

@@ -876,6 +876,7 @@ def run_gi_v04_2_transfer_pilot(
         "rules_version": "gi-v0.4.0",
         "plan_id": plan.plan_id,
         "plan_sha256": plan.sha256(),
+        "python_version": plan.python_version,
         "seeds": seed_manifest_entries,
     }
     manifest_path = custody_dir / "gi-v04-manifest.json"
