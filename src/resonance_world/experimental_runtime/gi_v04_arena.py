@@ -1617,7 +1617,7 @@ def run_gi_v04_offline_suite(
             )
         seed_reports[str(seed)] = {"world_id": world.world_id, "arms": arm_reports}
 
-    _attach_relative_custody_paths(seed_reports, custody_dir)
+    attach_relative_custody_paths(seed_reports, custody_dir)
     manifest = {
         "schema": GI_V04_MANIFEST_SCHEMA,
         "rules_version": GI_V04_RULES_VERSION,
@@ -1700,16 +1700,20 @@ def verify_gi_v04_manifest(
             for branch_name in sorted(expected_branches):
                 b_entry = branches_map[branch_name]
                 custody_root = manifest_path.parent
-                sqlite_path = _resolve_custody_path(
-                    custody_root,
-                    b_entry.get("kernel_sqlite_rel"),
-                    b_entry["kernel_sqlite"],
-                )
-                receipts_path = _resolve_custody_path(
-                    custody_root,
-                    b_entry.get("receipts_jsonl_rel"),
-                    b_entry["receipts_jsonl"],
-                )
+                try:
+                    sqlite_path = _resolve_custody_path(
+                        custody_root,
+                        b_entry.get("kernel_sqlite_rel"),
+                        b_entry["kernel_sqlite"],
+                    )
+                    receipts_path = _resolve_custody_path(
+                        custody_root,
+                        b_entry.get("receipts_jsonl_rel"),
+                        b_entry["receipts_jsonl"],
+                    )
+                except ValueError as exc:
+                    mismatches.append(f"{seed_key}/{arm_id}/{branch_name}: {exc}")
+                    continue
                 if not sqlite_path.is_file() or not receipts_path.is_file():
                     mismatches.append(f"{seed_key}/{arm_id}/{branch_name}: missing custody files")
                     continue
@@ -1871,7 +1875,7 @@ def _to_rel_posix(path_str: str, custody_root: Path) -> str | None:
         return None
 
 
-def _attach_relative_custody_paths(seeds_map: Mapping[str, Any], custody_root: Path) -> None:
+def attach_relative_custody_paths(seeds_map: Mapping[str, Any], custody_root: Path) -> None:
     """Attach portable POSIX relative paths alongside absolute paths for cross-host restore."""
 
     for seed_entry in seeds_map.values():
@@ -1893,13 +1897,20 @@ def _resolve_custody_path(
     rel_path: str | None,
     abs_path: str,
 ) -> Path:
-    """Resolve a custody file portably against custody_root first, falling back to abs_path."""
+    """Resolve a custody file portably against custody_root and enforce root containment."""
 
+    root_resolved = custody_root.resolve()
     if rel_path:
-        return custody_root / Path(rel_path)
+        resolved = (root_resolved / Path(rel_path)).resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise ValueError(f"custody relative path escapes root: {rel_path!r}")
+        return resolved
     candidate = Path(abs_path)
     if not candidate.is_absolute():
-        return custody_root / candidate
+        resolved = (root_resolved / candidate).resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise ValueError(f"custody relative path escapes root: {abs_path!r}")
+        return resolved
     return candidate
 
 

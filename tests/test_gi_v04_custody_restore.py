@@ -9,9 +9,12 @@ import sys
 import tarfile
 from pathlib import Path
 
+import pytest
+
 from resonance_world.experimental_runtime.gi_v04_arena import (
     GI_V04_CUSTODY_CHECKSUMS_FILENAME,
     FrozenExperimentPlan,
+    _resolve_custody_path,
     verify_custody_checksum_manifest,
     verify_gi_v04_manifest,
     write_custody_checksum_manifest,
@@ -130,18 +133,37 @@ def test_gi_v04_custody_archive_delete_and_restore_drill(tmp_path: Path) -> None
     assert bad_py["verified"] is False
     assert any("python_version" in m for m in bad_py["mismatches"]), bad_py
 
-    # (b) Corrupt 1 byte in a restored receipt -> fails both checksum & manifest verifiers
+    # (b) Path traversal outside custody_root -> rejected directly and via manifest verifier
+    with pytest.raises(ValueError, match="escapes root"):
+        _resolve_custody_path(restored_dir, "../../etc/x", str(restored_dir / "unused"))
+
+    # (c) Flip 1 byte in a restored receipt -> fails checksum verifier
     a9_entry = manifest_data["seeds"]["20270401"]["arms"]["A9_ABSTRACT_PRINCIPLES"]["branches"][
         "transfer"
     ]
     a9_receipts = restored_dir / Path(a9_entry["receipts_jsonl_rel"])
     orig_bytes = a9_receipts.read_bytes()
-    a9_receipts.write_bytes(orig_bytes + b" ")
+    flipped = bytearray(orig_bytes)
+    flipped[0] ^= 0x01
+    a9_receipts.write_bytes(bytes(flipped))
     bad_sum = verify_custody_checksum_manifest(restored_dir)
     assert bad_sum["verified"] is False
     assert any("sha256 mismatch" in m for m in bad_sum["mismatches"]), bad_sum
+    a9_receipts.write_bytes(orig_bytes)
 
-    # (c) Delete a custody file -> fails both checksum & manifest verifiers
+    # (d) Manifest with traversal relative path -> rejected by verify_gi_v04_manifest
+    escaped_manifest = json.loads(restored_manifest.read_text(encoding="utf-8"))
+    escaped_manifest["seeds"]["20270401"]["arms"]["A9_ABSTRACT_PRINCIPLES"]["branches"][
+        "transfer"
+    ]["receipts_jsonl_rel"] = "../../etc/x"
+    escaped_path = restored_dir / "escaped-manifest.json"
+    escaped_path.write_text(json.dumps(escaped_manifest), encoding="utf-8")
+    bad_escape = verify_gi_v04_manifest(escaped_path, plan)
+    assert bad_escape["verified"] is False
+    assert any("escapes root" in m for m in bad_escape["mismatches"]), bad_escape
+    escaped_path.unlink()
+
+    # (e) Delete a custody file -> fails both checksum & manifest verifiers
     a9_receipts.unlink()
     missing_sum = verify_custody_checksum_manifest(restored_dir)
     assert missing_sum["verified"] is False
