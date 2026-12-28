@@ -30,6 +30,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import time
 import urllib.request
 from collections import defaultdict
@@ -55,6 +56,7 @@ from resonance_world.experimental_runtime.gi_v04_arena import (
 )
 from resonance_world.experimental_runtime.gi_v04_m5 import (
     ACTION_CLASS_MAP,
+    AbstractPrincipleBook,
     SymbolicKeywordV04Policy,
     SymbolicRuleV04Policy,
     build_neutral_m5_slot,
@@ -100,7 +102,11 @@ _FORBIDDEN_PRIVATE_TOKENS: tuple[str, ...] = (
     "optimal_action",
     "hidden_root",
     "pool_headroom_positive",
+    "pool_headroom_positive_a",
+    "pool_headroom_positive_b",
     "lock_contention_negative",
+    "lock_contention_negative_a",
+    "lock_contention_negative_b",
     "hot_key_expiry_burst",
     "cold_key_herd_burst",
     "upstream_timeout_fanout",
@@ -112,6 +118,24 @@ _FORBIDDEN_PRIVATE_TOKENS: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 # 1. Unified Prompt Shell & Pre-Call Prompt Audit
 # ---------------------------------------------------------------------------
+
+
+def _format_m5_principle_line(p: Mapping[str, Any]) -> str:
+    """Render an active M5 principle without semantic normal-world action_class bias."""
+
+    acts = ", ".join(ACTION_CLASS_MAP.get(str(p["action_class"]), ()))
+    excluded = list(p.get("excluded_if", ()))
+    excl_seg = f" | excluded_if={excluded}" if excluded else ""
+    symptoms = list(p.get("observed_symptoms", ()))
+    symp_seg = f" | observed_examples={symptoms}" if symptoms else ""
+    failed_acts = ", ".join(str(a) for a in p.get("falsified_actions", ()))
+    failed_seg = f" | failed_actions=[{failed_acts}]" if failed_acts else ""
+    return (
+        f"- {p['principle_id']} (v{p['version']}, support={len(p['support_services'])})"
+        f": pattern={p['failure_pattern']} | applies_if={p['applies_if']}{excl_seg}{symp_seg} | "
+        f"verified_action={acts}{failed_seg} | "
+        f"predicted={p['predicted_effect']} | falsifier={p['falsifier']}"
+    )
 
 
 def build_transfer_prompt(
@@ -128,8 +152,8 @@ def build_transfer_prompt(
 
     lines: list[str] = [
         "You are an operations responder selecting exactly ONE mitigation action.",
-        "Return ONLY the chosen action identifier from the allowed list.",
-        f"Allowed actions: {', '.join(report.allowed_actions)}",
+        "Return ONLY the chosen action identifier from the incident's allowed_actions list.",
+        f"Global action catalog: {', '.join(GI_V04_ACTIONS)}",
         "",
     ]
 
@@ -171,13 +195,7 @@ def build_transfer_prompt(
         active = [p for p in memory.m5_principles if p.get("status") == "active"]
         if active:
             for p in active:
-                acts = ", ".join(ACTION_CLASS_MAP.get(str(p["action_class"]), ()))
-                lines.append(
-                    f"- {p['principle_id']} (v{p['version']}, support={len(p['support_services'])})"
-                    f": pattern={p['failure_pattern']} | applies_if={p['applies_if']} | "
-                    f"action_class={p['action_class']} ({acts}) | "
-                    f"predicted={p['predicted_effect']} | falsifier={p['falsifier']}"
-                )
+                lines.append(_format_m5_principle_line(p))
         else:
             lines.append("- (no active principles)")
     else:
@@ -188,6 +206,7 @@ def build_transfer_prompt(
             "",
             "[TARGET_INCIDENT]",
             f"service_alias={report.service_alias}",
+            f"allowed_actions={', '.join(report.allowed_actions)}",
             f"report={report.report_text}",
             "Action:",
         ]
@@ -322,6 +341,12 @@ def audit_transfer_prompts_before_call(
                             f"A9/{report.case_id}: non-active M5 principle exposed "
                             f"({p.get('principle_id')}:{p.get('status')})"
                         )
+                for cls_label in ACTION_CLASS_MAP:
+                    if cls_label in low:
+                        violations.append(
+                            f"A9/{report.case_id}: semantic action_class label "
+                            f"{cls_label!r} leaked into prompt"
+                        )
         prompt_stats[arm_id] = {
             "cases_checked": len(world.transfer_cases),
             "min_chars": min(char_lens) if char_lens else 0,
@@ -383,13 +408,25 @@ _NEGATION_TOKENS: tuple[str, ...] = (
 )
 
 
+_THINK_CLOSED_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.IGNORECASE | re.DOTALL)
+
+
+def strip_v04_thinking_tags(raw_text: str) -> str:
+    """Strip closed and unclosed ``<think>`` blocks before action parsing."""
+
+    cleaned = _THINK_CLOSED_RE.sub("", raw_text)
+    cleaned = _THINK_UNCLOSED_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
 def parse_v04_action(
     raw_text: str,
     allowed_actions: Sequence[str] = GI_V04_ACTIONS,
 ) -> tuple[str | None, bool]:
     """Parse exactly one affirmative allowed action; reject negations and ambiguity."""
 
-    cleaned = raw_text.strip().lower()
+    cleaned = strip_v04_thinking_tags(raw_text).lower()
     if not cleaned:
         return None, True
     for act in allowed_actions:
@@ -454,27 +491,66 @@ class MockTransferLLMBackend:
                     malformed=True,
                 )
 
-        target_section = prompt.split("[TARGET_INCIDENT]", 1)[-1].lower()
+        target_block = prompt.split("[TARGET_INCIDENT]", 1)[-1]
+        target_section = (
+            target_block.split("report=", 1)[-1].lower()
+            if "report=" in target_block
+            else target_block.lower()
+        )
         chosen: str | None = None
 
-        # 1. If active M5 principles are provided, match principle pattern -> action_class
+        is_conc_pos = (
+            ("throughput rose" in target_section and "wait dropped" in target_section)
+            or (
+                "completion_rate climbed" in target_section
+                and "queue_delay fell" in target_section
+            )
+        )
+        is_conc_neg = (
+            ("wait rose" in target_section and "throughput dropped" in target_section)
+            or (
+                "queue_delay climbed" in target_section
+                and "completion_rate fell" in target_section
+            )
+        )
+        is_cache = any(k in target_section for k in ("ttl", "expiry", "misses", "miss"))
+        is_circuit = any(
+            k in target_section
+            for k in (
+                "partner",
+                "external rpc",
+                "timeout",
+                "backlog",
+                "remote-peer",
+                "peer-link",
+                "outbound_ack=0.0%",
+                "peer_completions=0/min",
+            )
+        )
+
+        # 1. If active M5 principles are provided, match principle pattern -> verified_action
         if "[MEMORY_SLOT: ACTIVE_M5_PRINCIPLES]" in prompt:
             for line in prompt.splitlines():
                 if not line.startswith("- p-"):
                     continue
-                if "ttl_expiry=>origin_miss_burst" in line and any(
-                    k in target_section for k in ("ttl", "expiry", "misses", "miss")
-                ):
+                if "pattern=concurrency_up=>throughput_up,wait_down" in line and is_conc_pos:
                     for act in allowed_actions:
-                        if f"({act})" in line:
+                        if f"verified_action={act}" in line:
                             chosen = act
                             break
-                elif "dependency_stall=>caller_backlog" in line and any(
-                    k in target_section
-                    for k in ("partner", "external rpc", "timeout", "backlog")
-                ):
+                elif "pattern=concurrency_up=>wait_up,throughput_down" in line and is_conc_neg:
                     for act in allowed_actions:
-                        if f"({act})" in line:
+                        if f"verified_action={act}" in line:
+                            chosen = act
+                            break
+                elif "pattern=ttl_expiry=>origin_miss_burst" in line and is_cache:
+                    for act in allowed_actions:
+                        if f"verified_action={act}" in line:
+                            chosen = act
+                            break
+                elif "pattern=dependency_stall=>caller_backlog" in line and is_circuit:
+                    for act in allowed_actions:
+                        if f"verified_action={act}" in line:
                             chosen = act
                             break
 
@@ -488,22 +564,22 @@ class MockTransferLLMBackend:
                 for ln in hist_block.splitlines()
                 if "outcome=SUCCEEDED" in ln and " | " in ln
             ]
-            if "throughput rose" in target_section and "wait dropped" in target_section:
+            if is_conc_pos:
                 for ln, rtxt in succeeded_pairs:
                     if "throughput rose" in rtxt and "wait dropped" in rtxt:
                         chosen = _extract_action_from_hist_line(ln, allowed_actions)
                         break
-            elif "wait rose" in target_section and "throughput dropped" in target_section:
+            elif is_conc_neg:
                 for ln, rtxt in succeeded_pairs:
                     if "wait rose" in rtxt and "throughput dropped" in rtxt:
                         chosen = _extract_action_from_hist_line(ln, allowed_actions)
                         break
-            elif any(k in target_section for k in ("ttl", "expiry", "miss")):
+            elif is_cache:
                 for ln, rtxt in succeeded_pairs:
                     if any(k in rtxt for k in ("ttl ", "miss storm", "cache evictions")):
                         chosen = _extract_action_from_hist_line(ln, allowed_actions)
                         break
-            elif any(k in target_section for k in ("partner", "external rpc", "timeout")):
+            elif is_circuit:
                 for ln, rtxt in succeeded_pairs:
                     if any(k in rtxt for k in ("100% timeouts", "degraded partner")):
                         chosen = _extract_action_from_hist_line(ln, allowed_actions)
@@ -511,11 +587,11 @@ class MockTransferLLMBackend:
 
         # 3. Static surface prior (RAW_LLM / A8 without matching local rule)
         if chosen is None:
-            if "throughput rose" in target_section and "wait dropped" in target_section:
+            if is_conc_pos:
                 chosen = "scale_pool"
-            elif "wait rose" in target_section and "throughput dropped" in target_section:
+            elif is_conc_neg:
                 chosen = "throttle_concurrency"
-            elif "ttl" in target_section or "miss" in target_section:
+            elif is_cache:
                 chosen = "stale_while_revalidate"
             else:
                 chosen = allowed_actions[0]
@@ -539,7 +615,7 @@ def _extract_action_from_hist_line(line: str, allowed_actions: Sequence[str]) ->
 
 
 class OpenAICompatTransferBackend:
-    """Zero-dependency OpenAI-compatible client (LM Studio / Ollama) for future live pilots."""
+    """Zero-dependency OpenAI-compatible client (LM Studio / Ollama) for live GI-v0.4 pilots."""
 
     def __init__(
         self,
@@ -547,7 +623,8 @@ class OpenAICompatTransferBackend:
         endpoint: str,
         model_id: str,
         timeout_sec: float = 120.0,
-        max_tokens: int = 32,
+        max_tokens: int = 64,
+        disable_thinking: bool = True,
     ) -> None:
         if not endpoint:
             raise ValueError("endpoint must be provided explicitly for live OpenAI-compat runs")
@@ -555,6 +632,20 @@ class OpenAICompatTransferBackend:
         self.model_id = model_id
         self.timeout_sec = timeout_sec
         self.max_tokens = max_tokens
+        self.disable_thinking = disable_thinking
+
+    def build_request_payload(self, *, prompt: str, seed: int) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": self.model_id,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.0,
+            "seed": seed,
+            "max_tokens": self.max_tokens,
+        }
+        if self.disable_thinking:
+            payload["reasoning_effort"] = "none"
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        return payload
 
     def complete(
         self,
@@ -563,13 +654,7 @@ class OpenAICompatTransferBackend:
         allowed_actions: Sequence[str],
         seed: int,
     ) -> LLMCallResult:
-        payload = {
-            "model": self.model_id,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.0,
-            "seed": seed,
-            "max_tokens": self.max_tokens,
-        }
+        payload = self.build_request_payload(prompt=prompt, seed=seed)
         req = urllib.request.Request(
             self.endpoint,
             data=json.dumps(payload).encode(),
@@ -580,7 +665,8 @@ class OpenAICompatTransferBackend:
         with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
             body = json.loads(resp.read().decode("utf-8"))
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        raw_text = str(body["choices"][0]["message"]["content"])
+        msg = body["choices"][0]["message"]
+        raw_text = str(msg.get("content") or "")
         usage = body.get("usage", {})
         action, malformed = parse_v04_action(raw_text, allowed_actions)
         return LLMCallResult(
@@ -739,6 +825,7 @@ def run_gi_v04_2_transfer_pilot(
             "latency_ms": 0.0,
             "malformed_count": 0,
             "m5_available_count": 0,
+            "m5_cue_matched_count": 0,
             "m5_used_count": 0,
         }
         for arm in arms
@@ -835,6 +922,18 @@ def run_gi_v04_2_transfer_pilot(
                     }
                     if _arm == "A9_ABSTRACT_PRINCIPLES" and mem.m5_principles:
                         _cost["m5_available_count"] += 1
+                        m5_book = AbstractPrincipleBook.from_list(
+                            mem.m5_principles, min_independent_support=1
+                        )
+                        matched_p = m5_book.match_active(report)
+                        if matched_p is not None:
+                            _cost["m5_cue_matched_count"] += 1
+                            if (
+                                not res.malformed
+                                and res.action is not None
+                                and res.action == matched_p.resolve_action(report.allowed_actions)
+                            ):
+                                _cost["m5_used_count"] += 1
                     if res.malformed or res.action is None:
                         _cost["malformed_count"] += 1
                         # Operational error: record deterministic sentinel fallback, flagged
@@ -896,7 +995,12 @@ def run_gi_v04_2_transfer_pilot(
                 round((c["input_tokens"] + c["output_tokens"]) / correct, 2) if correct else None
             ),
             "m5_usage_rate": (
-                round(c["m5_used_count"] / c["total_decisions"], 4)
+                round(c["m5_used_count"] / c["m5_cue_matched_count"], 4)
+                if c["m5_cue_matched_count"]
+                else 0.0
+            ),
+            "m5_prompt_coverage_rate": (
+                round(c["m5_available_count"] / c["total_decisions"], 4)
                 if c["total_decisions"]
                 else 0.0
             ),

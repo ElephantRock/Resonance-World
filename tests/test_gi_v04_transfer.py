@@ -14,15 +14,21 @@ from resonance_world.experimental_runtime.gi_v04_arena import (
     run_two_world_leakage_gate,
     verify_gi_v04_manifest,
 )
+from resonance_world.experimental_runtime.gi_v04_m5 import (
+    ACTION_CLASS_MAP,
+    extract_order_features,
+)
 from resonance_world.experimental_runtime.gi_v04_transfer import (
     GI_V04_2_ARMS,
     GI_V04_2_EXPECTED_PAIRS,
     MockTransferLLMBackend,
+    OpenAICompatTransferBackend,
     audit_transfer_prompts_before_call,
     build_transfer_prompt,
     parse_v04_action,
     prepare_arm_memories,
     run_gi_v04_2_transfer_pilot,
+    strip_v04_thinking_tags,
 )
 
 
@@ -32,8 +38,49 @@ def test_pre_call_prompt_audit_passes_clean_and_catches_violations() -> None:
     world = build_gi_v04_world(seed=20270401, law_polarity="normal")
     ledger = build_neutral_source_ledger(world)
     memories, setup_meta = prepare_arm_memories(source_ledger=ledger, arms=GI_V04_2_ARMS)
-    assert setup_meta["m5_active_count"] == 2
-    assert setup_meta["m5_abstained_count"] == 1
+    assert setup_meta["m5_active_count"] == 4
+    assert setup_meta["m5_abstained_count"] == 0
+
+    # Verify M5 renders factual verified_action/failed_actions/observed_examples/excluded_if,
+    # never leaks semantic normal-world action_class labels, and keeps allowed_actions in suffix.
+    sample_prompt = build_transfer_prompt(
+        arm_id="A9_ABSTRACT_PRINCIPLES",
+        report=world.transfer_cases[0],
+        memory=memories["A9_ABSTRACT_PRINCIPLES"],
+    )
+    assert "verified_action=" in sample_prompt
+    assert "failed_actions=[" in sample_prompt
+    assert "observed_examples=[" in sample_prompt
+    assert "excluded_if=['concurrency_up=>wait_up,throughput_down']" in sample_prompt
+    assert "excluded_if=['concurrency_up=>throughput_up,wait_down']" in sample_prompt
+    for cls_label in ACTION_CLASS_MAP:
+        assert cls_label not in sample_prompt
+    prefix, suffix = sample_prompt.split("[TARGET_INCIDENT]", 1)
+    assert "src-" not in prefix
+    assert "allowed_actions=" not in prefix
+    assert "allowed_actions=" in suffix
+    # Entire M5 memory prefix shares zero order features with held-out G2 target reports
+    prefix_feats = extract_order_features(prefix)
+    for case in world.transfer_cases:
+        if case.schema_level == "G2":
+            assert prefix_feats.isdisjoint(extract_order_features(case.report_text))
+    # Changing incident allowed_actions must leave prefix before [TARGET_INCIDENT] byte-identical
+    alt_case = PublicIncidentReport(
+        case_id=world.transfer_cases[0].case_id,
+        service_alias=world.transfer_cases[0].service_alias,
+        schema_level=world.transfer_cases[0].schema_level,
+        axis=world.transfer_cases[0].axis,
+        pair_id=world.transfer_cases[0].pair_id,
+        pair_side=world.transfer_cases[0].pair_side,
+        report_text=world.transfer_cases[0].report_text,
+        allowed_actions=("scale_pool", "trip_circuit_breaker"),
+    )
+    alt_prompt = build_transfer_prompt(
+        arm_id="A9_ABSTRACT_PRINCIPLES",
+        report=alt_case,
+        memory=memories["A9_ABSTRACT_PRINCIPLES"],
+    )
+    assert alt_prompt.split("[TARGET_INCIDENT]", 1)[0] == prefix
 
     clean = audit_transfer_prompts_before_call(
         world=world, source_ledger=ledger, memories=memories
@@ -66,6 +113,17 @@ def test_pre_call_prompt_audit_passes_clean_and_catches_violations() -> None:
     )
     assert res_m5["passed"] is False
     assert any("non-active M5" in v for v in res_m5["violations"])
+
+    # Violation 3: leak a semantic normal-world action_class label into A9 -> must fail audit
+    bad_cls = dict(memories)
+    poisoned_m5 = ArmMemoryState.from_dict(memories["A9_ABSTRACT_PRINCIPLES"].to_dict())
+    poisoned_m5.m5_principles[0]["predicted_effect"] = "isolate_failing_dependency works"
+    bad_cls["A9_ABSTRACT_PRINCIPLES"] = poisoned_m5
+    res_cls = audit_transfer_prompts_before_call(
+        world=world, source_ledger=ledger, memories=bad_cls
+    )
+    assert res_cls["passed"] is False
+    assert any("semantic action_class label" in v for v in res_cls["violations"])
 
 
 def test_gi_v04_2_offline_mock_pilot_3_seeds_6_arms_and_custody(tmp_path: Path) -> None:
@@ -104,8 +162,18 @@ def test_gi_v04_2_offline_mock_pilot_3_seeds_6_arms_and_custody(tmp_path: Path) 
             == 18
         )
 
-    # Decisive control RAW_HISTORY_LLM achieves 100% on mock pilot (full ledger access)
+    # Both RAW_HISTORY_LLM and A9_ABSTRACT_PRINCIPLES achieve 100% on mock pilot across all 3 axes
     assert report["arm_summaries"]["RAW_HISTORY_LLM"]["pair_both_correct_rate"] == 1.0
+    a9_sum = report["arm_summaries"]["A9_ABSTRACT_PRINCIPLES"]
+    assert a9_sum["pair_both_correct_rate"] == 1.0
+    assert a9_sum["by_axis"]["causal_inversion"]["pair_rate"] == 1.0
+    assert a9_sum["cost"]["m5_available_count"] == 36
+    assert a9_sum["cost"]["m5_cue_matched_count"] == 18
+    assert a9_sum["cost"]["m5_used_count"] == 18
+    assert a9_sum["cost"]["m5_usage_rate"] == 1.0
+    assert a9_sum["cost"]["m5_prompt_coverage_rate"] == 1.0
+    # SYMBOLIC_KEYWORD can no longer solve held-out G2 via surface bigrams
+    assert report["arm_summaries"]["SYMBOLIC_KEYWORD"]["g2_pair_rate"] <= 0.25
 
 
 def test_gi_v04_2_malformed_response_counted_separately_and_inverted_polarity(
@@ -334,3 +402,37 @@ def test_a9_minus_m5_neutral_slot_and_telemetry_receipt_verification(tmp_path: P
     bad_py = verify_gi_v04_manifest(manifest_path, other_py_plan)
     assert bad_py["verified"] is False
     assert any("python_version" in m for m in bad_py["mismatches"]), bad_py
+
+
+def test_openai_compat_backend_disable_thinking_and_strip_tags() -> None:
+    """OpenAI-compat backend disables thinking by default and strips closed/unclosed think tags."""
+
+    backend = OpenAICompatTransferBackend(
+        endpoint="http://127.0.0.1:1234/v1/chat/completions",
+        model_id="gemma-4-12b-it",
+    )
+    assert backend.max_tokens == 64
+    payload = backend.build_request_payload(prompt="Action:", seed=42)
+    assert payload["reasoning_effort"] == "none"
+    assert payload["chat_template_kwargs"] == {"enable_thinking": False}
+    assert payload["max_tokens"] == 64
+
+    raw_backend = OpenAICompatTransferBackend(
+        endpoint="http://127.0.0.1:1234/v1/chat/completions",
+        model_id="gemma-4-12b-it",
+        disable_thinking=False,
+    )
+    raw_payload = raw_backend.build_request_payload(prompt="Action:", seed=42)
+    assert "reasoning_effort" not in raw_payload
+    assert "chat_template_kwargs" not in raw_payload
+
+    assert strip_v04_thinking_tags("<think>ignore throttle_concurrency</think>\nscale_pool") == (
+        "scale_pool"
+    )
+    act, bad = parse_v04_action("<think>maybe throttle_concurrency</think>\nscale_pool")
+    assert act == "scale_pool" and bad is False
+
+    # Unclosed <think> truncation must be stripped and flagged malformed (never leak inner text)
+    assert strip_v04_thinking_tags("<think>I should pick scale_pool because") == ""
+    act_unclosed, bad_unclosed = parse_v04_action("<think>I should pick scale_pool because")
+    assert act_unclosed is None and bad_unclosed is True

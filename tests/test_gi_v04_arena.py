@@ -12,6 +12,7 @@ from pathlib import Path
 
 from resonance_world.experimental_runtime import replay_branch
 from resonance_world.experimental_runtime.gi_v04_arena import (
+    GI_V04_ACTIONS,
     GI_V04_BRANCHES,
     FrozenExperimentPlan,
     PublicIncidentReport,
@@ -19,12 +20,14 @@ from resonance_world.experimental_runtime.gi_v04_arena import (
     build_gi_v04_world,
     build_neutral_source_ledger,
     freeze_post_g2_snapshot,
+    resolve_world_law_actions,
     run_frozen_branches,
     run_gi_v04_offline_suite,
     run_solvability_gate,
     run_two_world_leakage_gate,
     verify_gi_v04_manifest,
 )
+from resonance_world.experimental_runtime.gi_v04_m5 import verify_g2_lexical_disjointness
 from resonance_world.experimental_runtime.kernel import WorldKernel
 from resonance_world.experimental_runtime.living_ops import build_living_ops_machine
 from resonance_world.experimental_runtime.store import KernelStore
@@ -62,7 +65,7 @@ def test_gi_v04_world_structure_g1_g2_and_bow_identical_causal_inversion() -> No
     normal = build_gi_v04_world(seed=20270401, law_polarity="normal")
     inverted = build_gi_v04_world(seed=20270401, law_polarity="inverted")
 
-    assert len(normal.source_cases) == 6
+    assert len(normal.source_cases) == 8
     assert len(normal.transfer_cases) == 12
     assert {c.schema_level for c in normal.transfer_cases} == {"G1", "G2"}
     assert {c.axis for c in normal.transfer_cases} == {
@@ -399,3 +402,20 @@ def test_source_pair_order_assert_and_legacy_telemetry_event_counting(tmp_path: 
     res = verify_gi_v04_manifest(manifest_path, plan)
     assert res["verified"] is True, res
     assert res["legacy_telemetry_events"] == 1
+
+
+def test_law_variants_are_full_derangements_and_g2_is_lexically_disjoint_and_neutral() -> None:
+    """All 4 law variants are full 4-action derangements and G2 is lexically disjoint/neutral."""
+
+    for seed in range(20270401, 20270411):
+        norm = resolve_world_law_actions(seed, "normal")
+        inv = resolve_world_law_actions(seed, "inverted")
+        assert set(norm) == set(GI_V04_ACTIONS)
+        assert set(inv) == set(GI_V04_ACTIONS)
+        assert all(n != i for n, i in zip(norm, inv, strict=True))
+        assert norm[0] != norm[1] and inv[0] != inv[1]
+        for pol in ("normal", "inverted"):
+            w = build_gi_v04_world(seed=seed, law_polarity=pol)
+            disj = verify_g2_lexical_disjointness(w)
+            assert disj["passed"] is True, (seed, pol, disj)
+            assert disj["checked_g2_cases"] == 6

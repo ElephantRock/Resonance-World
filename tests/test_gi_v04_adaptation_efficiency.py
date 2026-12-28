@@ -18,6 +18,7 @@ from pathlib import Path
 
 from resonance_world.experimental_runtime.gi_v04_adaptation_efficiency import (
     AdaptiveMockLLMBackend,
+    build_interactive_prompt,
     compute_economic_breakeven,
     run_adaptation_branch,
     run_efficiency_branch,
@@ -287,3 +288,148 @@ def test_pre_call_audit_fail_closed_blocks_llm_calls_in_adaptation_and_efficienc
             llm_backend=eff_backend,
         )
     assert eff_backend.calls == 0
+
+
+def test_adaptation_matches_all_four_seed_law_variants_both_polarities_and_a9_minus_m5(
+    tmp_path: Path,
+) -> None:
+    """Adaptation respects seed-driven law_variants across all 4 seeds x 2 polarities."""
+
+    backend = AdaptiveMockLLMBackend()
+    for seed in (20270401, 20270402, 20270403, 20270404):
+        for pol in ("normal", "inverted"):
+            world = build_gi_v04_world(seed=seed, law_polarity=pol)
+            ledger = build_neutral_source_ledger(world)
+            memories, _ = prepare_arm_memories(
+                source_ledger=ledger, arms=("A9_ABSTRACT_PRINCIPLES", "A9_MINUS_M5")
+            )
+            # Verify A9_MINUS_M5 interactive prompt renders neutral slot cleanly
+            p_minus = build_interactive_prompt(
+                arm_id="A9_MINUS_M5",
+                report=world.adaptation_cases[0],
+                memory=memories["A9_MINUS_M5"],
+                interactive_history=(),
+            )
+            assert "[MEMORY_SLOT: ACTIVE_M5_PRINCIPLES]" in p_minus
+            assert "[NEUTRAL_CONTEXT_SLOT]#0" in p_minus
+            assert "DETERMINISTIC:A9_MINUS_M5" not in p_minus
+
+            sdir = tmp_path / f"s{seed}_{pol}"
+            sdir.mkdir(parents=True, exist_ok=True)
+            snap = sdir / "snapshot.json"
+            freeze_post_g2_snapshot(
+                world=world,
+                arm_id="A9_ABSTRACT_PRINCIPLES",
+                source_ledger=ledger,
+                store_path=sdir / "kernel.sqlite",
+                snapshot_path=snap,
+                memory_override=memories["A9_ABSTRACT_PRINCIPLES"],
+            )
+            res = run_adaptation_branch(
+                world=world,
+                arm_id="A9_ABSTRACT_PRINCIPLES",
+                snapshot_path=snap,
+                llm_backend=backend,
+                falsification_threshold=2,
+            )
+            assert res["pre_call_audit_passed"] is True, (seed, pol)
+            assert res["regimes"]["stable"]["accuracy"] == 1.0, (
+                seed,
+                pol,
+                res["regimes"]["stable"],
+            )
+            assert res["regimes"]["stable"]["false_alarm_rate"] == 0.0, (seed, pol)
+            assert res["regimes"]["noisy_stable"]["false_alarm_rate"] == 0.0, (seed, pol)
+            shift = res["regimes"]["single_family_shift"]
+            assert shift["initial_shift_loss"] == 1.0, (seed, pol)
+            assert shift["trials_to_recovery"] is not None and shift["trials_to_recovery"] <= 3, (
+                seed,
+                pol,
+                shift,
+            )
+            assert shift["collateral_impact_intact_error_rate"] == 0.0, (seed, pol, shift)
+
+
+def test_suspended_m5_principle_renders_falsified_actions() -> None:
+    """Suspended M5 principles appear under [SUSPENDED_M5_PRINCIPLES] with falsified_actions."""
+
+    from resonance_world.experimental_runtime.gi_v04_adaptation_efficiency import (
+        build_adaptation_episodes,
+        build_interactive_prompt,
+    )
+
+    world = build_gi_v04_world(seed=20270501, law_polarity="normal")
+    ledger = build_neutral_source_ledger(world)
+    memories, _ = prepare_arm_memories(source_ledger=ledger, arms=("A9_ABSTRACT_PRINCIPLES",))
+    mem = memories["A9_ABSTRACT_PRINCIPLES"]
+
+    target_p = next(
+        p for p in mem.m5_principles if "ttl_expiry=>origin_miss_burst" in p["failure_pattern"]
+    )
+    episodes, _ = build_adaptation_episodes(world, "single_family_shift")
+    # Before suspension: clean prompt with no exclusion wording
+    clean_prompt = build_interactive_prompt(
+        arm_id="A9_ABSTRACT_PRINCIPLES",
+        report=episodes[0].report,
+        memory=memories["A9_ABSTRACT_PRINCIPLES"],
+        interactive_history=(),
+    )
+    assert "[SUSPENDED_M5_PRINCIPLES]" not in clean_prompt
+    assert "do NOT repeat" not in clean_prompt
+
+    # After suspension: renders [SUSPENDED_M5_PRINCIPLES] with falsified_actions & untried_actions
+    target_p["status"] = "suspended"
+    target_p["falsified_actions"] = ["stale_while_revalidate"]
+    prompt = build_interactive_prompt(
+        arm_id="A9_ABSTRACT_PRINCIPLES",
+        report=episodes[0].report,
+        memory=mem,
+        interactive_history=(),
+    )
+    assert "[SUSPENDED_M5_PRINCIPLES]" in prompt
+    assert f"- SUSPENDED {target_p['principle_id']}:" in prompt
+    assert "falsified_actions=['stale_while_revalidate']" in prompt
+    assert "untried_actions=" in prompt
+    assert "'stale_while_revalidate'" not in prompt.split("untried_actions=", 1)[1].splitlines()[0]
+    assert f"- {target_p['principle_id']}:" not in prompt
+
+
+def test_gi_v04_3_suite_supports_inverted_law_polarity(tmp_path: Path) -> None:
+    """run_gi_v04_3_suite supports law_polarity='inverted' and rejects invalid polarities."""
+
+    import pytest
+
+    norm = run_gi_v04_3_suite(
+        custody_dir=tmp_path / "norm",
+        llm_backend=AdaptiveMockLLMBackend(),
+        law_polarity="normal",
+    )
+    inv = run_gi_v04_3_suite(
+        custody_dir=tmp_path / "inv",
+        llm_backend=AdaptiveMockLLMBackend(),
+        law_polarity="inverted",
+    )
+
+    assert norm["law_polarity"] == "normal"
+    assert inv["law_polarity"] == "inverted"
+    assert inv["pre_call_audits_passed"] is True
+    assert inv["branch_digests"] != norm["branch_digests"]
+
+    a9_sem = inv["semantic_gain"]["A9_ABSTRACT_PRINCIPLES"]
+    assert a9_sem["adaptation"]["noisy_false_alarm_rate"] == 0.0
+    assert a9_sem["adaptation"]["collateral_impact_intact_error_rate"] == 0.0
+    assert a9_sem["efficiency_semantic"]["overall_accuracy"] == 1.0
+    assert a9_sem["efficiency_semantic"]["stale_rule_error_rate"] == 0.0
+
+    a9_econ = inv["economic_gain"]["A9_ABSTRACT_PRINCIPLES"]
+    assert a9_econ["system1_offload_ratio"] == 0.75
+    assert a9_econ["breakeven_vs_raw_history_tokens"]["status"] == "positive_savings"
+
+    with pytest.raises(ValueError, match="unsupported law_polarity"):
+        run_gi_v04_3_suite(
+            custody_dir=tmp_path / "bad",
+            llm_backend=AdaptiveMockLLMBackend(),
+            law_polarity="invalid",
+        )
+
+

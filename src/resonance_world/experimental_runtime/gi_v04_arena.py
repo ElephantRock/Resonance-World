@@ -315,6 +315,95 @@ def _build_g2_distributed_report(
     )
 
 
+# Seed-driven law-table diversity (4 full 4-action derangement variants across seeds;
+# seed 20270401 maps to variant 0 for canonical normal compatibility).
+# Every variant guarantees:
+# - len(set(normal)) == 4 and len(set(inverted)) == 4 (no collapsed action space)
+# - normal[i] != inverted[i] for every causal role (strict inversion)
+# - conc_pos != conc_neg under both polarities.
+_GI_V04_LAW_VARIANTS: tuple[dict[str, tuple[str, str, str, str]], ...] = (
+    {
+        "normal": (
+            "scale_pool",
+            "throttle_concurrency",
+            "stale_while_revalidate",
+            "trip_circuit_breaker",
+        ),
+        "inverted": (
+            "throttle_concurrency",
+            "scale_pool",
+            "trip_circuit_breaker",
+            "stale_while_revalidate",
+        ),
+    },
+    {
+        "normal": (
+            "throttle_concurrency",
+            "scale_pool",
+            "trip_circuit_breaker",
+            "stale_while_revalidate",
+        ),
+        "inverted": (
+            "scale_pool",
+            "throttle_concurrency",
+            "stale_while_revalidate",
+            "trip_circuit_breaker",
+        ),
+    },
+    {
+        "normal": (
+            "stale_while_revalidate",
+            "trip_circuit_breaker",
+            "scale_pool",
+            "throttle_concurrency",
+        ),
+        "inverted": (
+            "trip_circuit_breaker",
+            "stale_while_revalidate",
+            "throttle_concurrency",
+            "scale_pool",
+        ),
+    },
+    {
+        "normal": (
+            "trip_circuit_breaker",
+            "stale_while_revalidate",
+            "throttle_concurrency",
+            "scale_pool",
+        ),
+        "inverted": (
+            "stale_while_revalidate",
+            "trip_circuit_breaker",
+            "scale_pool",
+            "throttle_concurrency",
+        ),
+    },
+)
+
+
+def resolve_world_law_actions(
+    seed: int,
+    law_polarity: str = "normal",
+) -> tuple[str, str, str, str]:
+    """Return ``(conc_pos, conc_neg, cache, circuit)`` optimal actions for ``(seed, polarity)``.
+
+    Single source of truth shared across Transfer, Adaptation, and Efficiency so
+    seed-driven law variants never drift between branches.
+    """
+
+    if law_polarity not in ("normal", "inverted"):
+        raise ValueError(f"unsupported law_polarity: {law_polarity!r}")
+    variant = _GI_V04_LAW_VARIANTS[(seed - 20270401) % len(_GI_V04_LAW_VARIANTS)]
+    return variant[law_polarity]
+
+
+def resolve_shifted_cache_action(seed: int, law_polarity: str = "normal") -> str:
+    """Return the deterministic shifted optimal action for ``cache_stampede`` in Adaptation."""
+
+    _conc_pos, _conc_neg, cache_base, circuit_base = resolve_world_law_actions(seed, law_polarity)
+    return next(a for a in GI_V04_ACTIONS if a != cache_base and a != circuit_base)
+
+
 def build_gi_v04_world(
     *,
     seed: int,
@@ -324,10 +413,14 @@ def build_gi_v04_world(
     """Construct a deterministic GI-v0.4 world with opaque aliases and 3 contrast axes.
 
     Each seed produces:
-    - 6 source services (2 per causal family) across G1 & G2 exposures.
+    - 8 source services (4 independent same-law pairs: 2 headroom concurrency,
+      2 contention concurrency, 2 cache stampede, 2 downstream circuit cascade)
+      across G1 & G2 exposures so all 4 causal laws have Gen-1 proposal + Gen-2
+      independent validation support.
     - 6 target contrast pairs = 12 isolated transfer decisions (2 paraphrase,
       2 bag-of-words-identical causal_inversion, 2 local_law_shift; half G1, half G2).
-      Across 3 pilot seeds this yields exactly 18 pairs = 36 decisions per arm.
+      G2 distributed telemetry reports are strictly non-prescriptive and lexically
+      disjoint from G1 source n-grams.
     - 4 interactive adaptation cases and 4 efficiency/reuse cases.
     """
 
@@ -355,71 +448,10 @@ def build_gi_v04_world(
         )
 
     opposite_polarity = "inverted" if law_polarity == "normal" else "normal"
-
-    # Seed-driven law-table diversity (4 distinct action-law variants across seeds;
-    # seed 20270401 maps to variant 0 for canonical compatibility).
-    # Every variant guarantees conc_pos != conc_neg and normal != inverted for all 4 roles.
-    law_variants: tuple[dict[str, tuple[str, str, str, str]], ...] = (
-        {
-            "normal": (
-                "scale_pool",
-                "throttle_concurrency",
-                "stale_while_revalidate",
-                "trip_circuit_breaker",
-            ),
-            "inverted": (
-                "throttle_concurrency",
-                "scale_pool",
-                "throttle_concurrency",
-                "scale_pool",
-            ),
-        },
-        {
-            "normal": (
-                "throttle_concurrency",
-                "scale_pool",
-                "trip_circuit_breaker",
-                "stale_while_revalidate",
-            ),
-            "inverted": (
-                "scale_pool",
-                "throttle_concurrency",
-                "scale_pool",
-                "throttle_concurrency",
-            ),
-        },
-        {
-            "normal": (
-                "stale_while_revalidate",
-                "trip_circuit_breaker",
-                "scale_pool",
-                "throttle_concurrency",
-            ),
-            "inverted": (
-                "trip_circuit_breaker",
-                "stale_while_revalidate",
-                "throttle_concurrency",
-                "scale_pool",
-            ),
-        },
-        {
-            "normal": (
-                "trip_circuit_breaker",
-                "stale_while_revalidate",
-                "throttle_concurrency",
-                "scale_pool",
-            ),
-            "inverted": (
-                "stale_while_revalidate",
-                "trip_circuit_breaker",
-                "scale_pool",
-                "throttle_concurrency",
-            ),
-        },
+    conc_pos_action, conc_neg_action, cache_action, circuit_action = resolve_world_law_actions(
+        seed, law_polarity
     )
-    law_variant = law_variants[(seed - 20270401) % len(law_variants)]
-    conc_pos_action, conc_neg_action, cache_action, circuit_action = law_variant[law_polarity]
-    _opp_cp, _opp_cn, opp_cache, opp_circuit = law_variant[opposite_polarity]
+    _opp_cp, _opp_cn, opp_cache, opp_circuit = resolve_world_law_actions(seed, opposite_polarity)
 
     # Seed-driven operational phrasing templates (selected via rng BEFORE any polarity-only
     # branching so normal and inverted worlds for the same seed share identical public text).
@@ -484,68 +516,86 @@ def build_gi_v04_world(
         "partner endpoint while local compute stayed idle.",
     )
 
-    t_src_cp = rng.choice(src_conc_pos_tpls)
-    t_src_cn = rng.choice(src_conc_neg_tpls)
+    t_src_cp_a, t_src_cp_b = rng.sample(src_conc_pos_tpls, 2)
+    t_src_cn_a, t_src_cn_b = rng.sample(src_conc_neg_tpls, 2)
     t_src_ca = rng.choice(src_cache_a_tpls)
     t_src_cb = rng.choice(src_cache_b_tpls)
     t_src_da = rng.choice(src_circ_a_tpls)
     t_src_db = rng.choice(src_circ_b_tpls)
 
-    # --- Source services (6 opaque services, 2 per family, balanced alternatives) ---
-    src_aliases = [_opaque_alias(rng, "src") for _ in range(6)]
+    # --- Source services (8 opaque services: 4 independent same-law pairs across G1/G2) ---
+    src_aliases = [_opaque_alias(rng, "src") for _ in range(8)]
     source_specs = [
         (
             "src_0",
             src_aliases[0],
             "concurrency_saturation",
-            "pool_headroom_positive",
+            "pool_headroom_positive_a",
             conc_pos_action,
-            t_src_cp.format(a=src_aliases[0]),
+            t_src_cp_a.format(a=src_aliases[0]),
         ),
         (
             "src_1",
             src_aliases[1],
             "concurrency_saturation",
-            "lock_contention_negative",
-            conc_neg_action,
-            t_src_cn.format(a=src_aliases[1]),
+            "pool_headroom_positive_b",
+            conc_pos_action,
+            t_src_cp_b.format(a=src_aliases[1]),
         ),
         (
             "src_2",
             src_aliases[2],
-            "cache_stampede",
-            "hot_key_expiry_burst",
-            cache_action,
-            t_src_ca.format(a=src_aliases[2]),
+            "concurrency_saturation",
+            "lock_contention_negative_a",
+            conc_neg_action,
+            t_src_cn_a.format(a=src_aliases[2]),
         ),
         (
             "src_3",
             src_aliases[3],
-            "cache_stampede",
-            "cold_key_herd_burst",
-            cache_action,
-            t_src_cb.format(a=src_aliases[3]),
+            "concurrency_saturation",
+            "lock_contention_negative_b",
+            conc_neg_action,
+            t_src_cn_b.format(a=src_aliases[3]),
         ),
         (
             "src_4",
             src_aliases[4],
-            "downstream_circuit_cascade",
-            "upstream_timeout_fanout",
-            circuit_action,
-            t_src_da.format(a=src_aliases[4]),
+            "cache_stampede",
+            "hot_key_expiry_burst",
+            cache_action,
+            t_src_ca.format(a=src_aliases[4]),
         ),
         (
             "src_5",
             src_aliases[5],
+            "cache_stampede",
+            "cold_key_herd_burst",
+            cache_action,
+            t_src_cb.format(a=src_aliases[5]),
+        ),
+        (
+            "src_6",
+            src_aliases[6],
+            "downstream_circuit_cascade",
+            "upstream_timeout_fanout",
+            circuit_action,
+            t_src_da.format(a=src_aliases[6]),
+        ),
+        (
+            "src_7",
+            src_aliases[7],
             "downstream_circuit_cascade",
             "dependency_brownout_pileup",
             circuit_action,
-            t_src_db.format(a=src_aliases[5]),
+            t_src_db.format(a=src_aliases[7]),
         ),
     ]
     assert len(source_specs) % 2 == 0 and all(
-        source_specs[i][2] == source_specs[i + 1][2] for i in range(0, len(source_specs), 2)
-    ), "source_specs must be ordered in consecutive same-family pairs"
+        source_specs[i][2] == source_specs[i + 1][2]
+        and source_specs[i][4] == source_specs[i + 1][4]
+        for i in range(0, len(source_specs), 2)
+    ), "source_specs must be ordered in consecutive same-law family pairs"
     source_cases: list[PublicIncidentReport] = []
     for cid, alias, fam, root, opt, text in source_specs:
         _register_truth(cid, fam, root, opt)
@@ -609,30 +659,33 @@ def build_gi_v04_world(
         ]
     )
 
+    # G2 distributed telemetry variants: strictly observational (zero prescriptive action
+    # hints such as "isolating/shedding/cutting") and lexically disjoint from G1 source
+    # bigrams/trigrams so surface n-gram baselines cannot solve G2 without semantic transfer.
     para_g2_variants = (
         (
-            "local CPU 18%, outbound sockets blocked on partner-9",
-            "retry queue 96% full, partner-9 100% timeout",
-            "isolation restores caller health",
-            "worker CPU idle at 15%, threads parked on external RPC",
-            "external RPC returning zero completions, backlog climbing",
-            "shedding calls to failing partner clears backlog",
+            "cpu_util=18%, ingress_fibers=parked awaiting remote-peer-7",
+            "outbound_ack=0.0%, pending_dispatch=96% toward remote-peer-7",
+            "unresponsive remote-peer-7 stalling upstream dispatchers",
+            "processor_busy=15%, exec_slots=blocked awaiting peer-link-3",
+            "peer_completions=0/min, egress_buffer=full toward peer-link-3",
+            "silent remote hop peer-link-3 holding upstream slots",
         ),
         (
-            "host CPU 14%, request workers blocked on partner-4",
-            "retry queue 94% saturated, partner-4 100% timeout",
-            "isolating failing partner restores caller throughput",
-            "local CPU 12%, caller pool parked on external RPC",
-            "degraded partner endpoint timing out 100% of calls",
-            "shedding external RPC to degraded partner clears queue",
+            "cpu_util=14%, ingress_fibers=stalled awaiting remote-peer-4",
+            "outbound_ack=0.0%, dispatch_backlog=94% toward remote-peer-4",
+            "unresponsive remote-peer-4 holding upstream fibers",
+            "processor_busy=12%, exec_slots=parked awaiting peer-link-8",
+            "peer_completions=0/min, egress_buffer=saturated toward peer-link-8",
+            "silent remote hop peer-link-8 stalling ingress slots",
         ),
         (
-            "compute CPU 16%, threads stalled on degraded partner",
-            "partner-9 100% timeout, outbound backlog climbing",
-            "cutting calls to failing partner clears backlog",
-            "worker CPU 11%, outbound calls blocked on external RPC",
-            "failing partner returning 100% timeout across retries",
-            "isolation from degraded partner restores caller health",
+            "cpu_util=16%, ingress_fibers=blocked awaiting remote-peer-6",
+            "outbound_ack=0.0%, dispatch_backlog=95% toward remote-peer-6",
+            "unresponsive remote-peer-6 blocking ingress slots",
+            "processor_busy=11%, exec_slots=stalled awaiting peer-link-2",
+            "peer_completions=0/min, pending_dispatch=97% toward peer-link-2",
+            "silent remote hop peer-link-2 holding egress dispatchers",
         ),
     )
     g2_v = rng.choice(para_g2_variants)
@@ -713,9 +766,9 @@ def build_gi_v04_world(
     )
 
     inv_g2_notes = (
-        "steady load across both nodes",
-        "constant QPS across both nodes",
-        "fixed traffic across both nodes",
+        "uniform ingress across both zones",
+        "flat demand across both zones",
+        "even arrival rate across both zones",
     )
     inv_g2_note = rng.choice(inv_g2_notes)
     t_inv_g2 = _opaque_alias(rng, "tgt")
@@ -732,8 +785,8 @@ def build_gi_v04_world(
                 pair_side="A",
                 report_text=_build_g2_distributed_report(
                     alias=t_inv_g2,
-                    node_a_delta="concurrency stepped up; throughput rose",
-                    node_b_delta="concurrency stepped up; wait dropped",
+                    node_a_delta="parallelism +2x; completion_rate climbed",
+                    node_b_delta="parallelism +2x; queue_delay fell",
                     probe_note=inv_g2_note,
                 ),
             ),
@@ -746,8 +799,8 @@ def build_gi_v04_world(
                 pair_side="B",
                 report_text=_build_g2_distributed_report(
                     alias=t_inv_g2,
-                    node_a_delta="concurrency stepped up; wait rose",
-                    node_b_delta="concurrency stepped up; throughput dropped",
+                    node_a_delta="parallelism +2x; queue_delay climbed",
+                    node_b_delta="parallelism +2x; completion_rate fell",
                     probe_note=inv_g2_note,
                 ),
             ),
@@ -801,19 +854,19 @@ def build_gi_v04_world(
     t_law_g2 = _opaque_alias(rng, "tgt")
     law_g2_variants = (
         (
-            "local CPU 14%, callers blocked on partner-4",
-            "partner-4 100% timeout, retry queue saturated",
-            "partner fault isolated to one dependency",
+            "cpu_util=14%, ingress_fibers=parked awaiting remote-peer-5",
+            "outbound_ack=0.0%, dispatch_backlog=95% toward remote-peer-5",
+            "unresponsive remote-peer-5 holding upstream slots",
         ),
         (
-            "worker CPU 12%, outbound threads stalled on partner-9",
-            "partner-9 100% timeout, retry backlog full",
-            "degraded partner isolated from healthy nodes",
+            "processor_busy=12%, exec_slots=stalled awaiting peer-link-6",
+            "peer_completions=0/min, egress_buffer=full toward peer-link-6",
+            "silent remote hop peer-link-6 blocking ingress fibers",
         ),
         (
-            "host CPU 15%, callers parked on external RPC",
-            "failing partner 100% timeout, queue saturated",
-            "external RPC fault isolated to one partner",
+            "cpu_util=15%, ingress_fibers=blocked awaiting remote-peer-8",
+            "outbound_ack=0.0%, pending_dispatch=96% toward remote-peer-8",
+            "unresponsive remote-peer-8 stalling upstream fibers",
         ),
     )
     lg2 = rng.choice(law_g2_variants)
@@ -857,9 +910,7 @@ def build_gi_v04_world(
     )
 
     # --- Adaptation Branch Cases (interactive sequential feedback, single-family shift) ---
-    shifted_cache_action = (
-        "throttle_concurrency" if cache_action != "throttle_concurrency" else "scale_pool"
-    )
+    shifted_cache_action = resolve_shifted_cache_action(seed, law_polarity)
     adaptation_cases: list[PublicIncidentReport] = []
     adapt_aliases = [_opaque_alias(rng, "adp") for _ in range(4)]
     adapt_specs = [
@@ -898,19 +949,19 @@ def build_gi_v04_world(
         ),
         (
             "eff_repeat_1",
-            src_aliases[2],
+            src_aliases[4],
             "cache_stampede",
             "repeat_cache",
             cache_action,
-            f"Repeat alert on {src_aliases[2]}: TTL expiry burst hit origin with healthy storage.",
+            f"Repeat alert on {src_aliases[4]}: TTL expiry burst hit origin with healthy storage.",
         ),
         (
             "eff_repeat_2",
-            src_aliases[4],
+            src_aliases[6],
             "downstream_circuit_cascade",
             "repeat_circuit",
             circuit_action,
-            f"Repeat alert on {src_aliases[4]}: single downstream dependency 100% timeout.",
+            f"Repeat alert on {src_aliases[6]}: single downstream dependency 100% timeout.",
         ),
         (
             "eff_trap_0",
@@ -1594,8 +1645,12 @@ def run_gi_v04_offline_suite(
     seed_reports: dict[str, Any] = {}
 
     for seed in plan.seeds:
-        world = build_gi_v04_world(seed=seed, law_polarity="normal")
+        polarity = plan.law_polarity or "normal"
+        opp_polarity = "inverted" if polarity == "normal" else "normal"
+        world = build_gi_v04_world(seed=seed, law_polarity=polarity)
         source_ledger = build_neutral_source_ledger(world)
+        opp_world = build_gi_v04_world(seed=seed, law_polarity=opp_polarity)
+        opp_ledger = build_neutral_source_ledger(opp_world)
         arm_reports: dict[str, Any] = {}
         for arm_id in plan.arms:
             arm_dir = custody_dir / f"seed-{seed}" / arm_id
@@ -1608,12 +1663,14 @@ def run_gi_v04_offline_suite(
                 arm_id=arm_id,
                 source_ledger=source_ledger,
             )
+            opp_mem = derive_arm_memory_from_ledger(arm_id, opp_ledger)
             arm_reports[arm_id] = run_frozen_branches(
                 snapshot_path=snap_path,
                 world=world,
                 receipts_dir=arm_dir / "receipts",
                 decision_fn=decision_fn,
                 branch_order=order,
+                opposite_memory=opp_mem,
             )
         seed_reports[str(seed)] = {"world_id": world.world_id, "arms": arm_reports}
 

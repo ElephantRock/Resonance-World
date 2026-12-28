@@ -11,3 +11,6 @@ venv/
 # Test and tooling caches
 .pytest_cache/
 .ruff_cache/
+
+# Local experiment custody bundles and probe scripts
+artifacts/
