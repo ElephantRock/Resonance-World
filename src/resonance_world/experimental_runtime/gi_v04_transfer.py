@@ -74,6 +74,8 @@ GI_V04_2_ARMS: tuple[str, ...] = (
     "A9_ABSTRACT_PRINCIPLES",
 )
 
+GI_V04_CONFIRMATORY_ARMS: tuple[str, ...] = (*GI_V04_2_ARMS, "A9_NO_EXEMPLARS")
+
 GI_V04_2_LLM_ARMS: frozenset[str] = frozenset(
     {
         "RAW_LLM",
@@ -81,6 +83,7 @@ GI_V04_2_LLM_ARMS: frozenset[str] = frozenset(
         "RAW_HISTORY_LLM",
         "A9_MINUS_M5",
         "A9_ABSTRACT_PRINCIPLES",
+        "A9_NO_EXEMPLARS",
     }
 )
 
@@ -120,13 +123,15 @@ _FORBIDDEN_PRIVATE_TOKENS: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 
 
-def _format_m5_principle_line(p: Mapping[str, Any]) -> str:
+def _format_m5_principle_line(
+    p: Mapping[str, Any], *, include_examples: bool = True
+) -> str:
     """Render an active M5 principle without semantic normal-world action_class bias."""
 
     acts = ", ".join(ACTION_CLASS_MAP.get(str(p["action_class"]), ()))
     excluded = list(p.get("excluded_if", ()))
     excl_seg = f" | excluded_if={excluded}" if excluded else ""
-    symptoms = list(p.get("observed_symptoms", ()))
+    symptoms = list(p.get("observed_symptoms", ())) if include_examples else []
     symp_seg = f" | observed_examples={symptoms}" if symptoms else ""
     failed_acts = ", ".join(str(a) for a in p.get("falsified_actions", ()))
     failed_seg = f" | failed_actions=[{failed_acts}]" if failed_acts else ""
@@ -190,12 +195,13 @@ def build_transfer_prompt(
                 )
         else:
             lines.append("- (m5 principles removed)")
-    elif arm_id == "A9_ABSTRACT_PRINCIPLES":
+    elif arm_id in ("A9_ABSTRACT_PRINCIPLES", "A9_NO_EXEMPLARS"):
         lines.append("[MEMORY_SLOT: ACTIVE_M5_PRINCIPLES]")
         active = [p for p in memory.m5_principles if p.get("status") == "active"]
+        include_ex = arm_id == "A9_ABSTRACT_PRINCIPLES"
         if active:
             for p in active:
-                lines.append(_format_m5_principle_line(p))
+                lines.append(_format_m5_principle_line(p, include_examples=include_ex))
         else:
             lines.append("- (no active principles)")
     else:
@@ -256,6 +262,11 @@ def prepare_arm_memories(
             base.m5_principles = build_neutral_m5_slot(len(active_m5))
         elif arm_id == "A9_ABSTRACT_PRINCIPLES":
             base.m5_principles = active_m5
+        elif arm_id == "A9_NO_EXEMPLARS":
+            # Active M5 principles + excluded_if with observed_symptoms stripped
+            base.m5_principles = [
+                {k: v for k, v in p.items() if k != "observed_symptoms"} for p in active_m5
+            ]
         memories[arm_id] = base
 
     setup_meta = {
@@ -334,17 +345,26 @@ def audit_transfer_prompts_before_call(
                             f"A9_MINUS_M5/{report.case_id}: active M5 principle leaked "
                             f"({p.get('principle_id')})"
                         )
-            elif arm_id == "A9_ABSTRACT_PRINCIPLES":
+            elif arm_id in ("A9_ABSTRACT_PRINCIPLES", "A9_NO_EXEMPLARS"):
                 for p in mem.m5_principles:
                     if p.get("status") != "active":
                         violations.append(
-                            f"A9/{report.case_id}: non-active M5 principle exposed "
+                            f"{arm_id}/{report.case_id}: non-active M5 principle exposed "
                             f"({p.get('principle_id')}:{p.get('status')})"
                         )
+                    if arm_id == "A9_NO_EXEMPLARS" and p.get("observed_symptoms"):
+                        violations.append(
+                            f"A9_NO_EXEMPLARS/{report.case_id}: observed_symptoms leaked "
+                            f"in memory ({p.get('principle_id')})"
+                        )
+                if arm_id == "A9_NO_EXEMPLARS" and "observed_examples=" in prompt:
+                    violations.append(
+                        f"A9_NO_EXEMPLARS/{report.case_id}: observed_examples rendered in prompt"
+                    )
                 for cls_label in ACTION_CLASS_MAP:
                     if cls_label in low:
                         violations.append(
-                            f"A9/{report.case_id}: semantic action_class label "
+                            f"{arm_id}/{report.case_id}: semantic action_class label "
                             f"{cls_label!r} leaked into prompt"
                         )
         prompt_stats[arm_id] = {
@@ -764,6 +784,16 @@ def _score_arm_receipts(receipts: Sequence[Mapping[str, Any]]) -> dict[str, Any]
         "g2_pair_rate": _rate(sum(1 for ok in g2_pairs if ok), len(g2_pairs)),
         "by_axis": axis_summary,
         "pair_outcomes": {f"{w}:{p}": ok for (w, p), ok in sorted(pair_both_ok.items())},
+        "g1_pair_outcomes": {
+            f"{w}:{p}": ok
+            for (w, p), ok in sorted(pair_both_ok.items())
+            if pair_schema[(w, p)] == "G1"
+        },
+        "g2_pair_outcomes": {
+            f"{w}:{p}": ok
+            for (w, p), ok in sorted(pair_both_ok.items())
+            if pair_schema[(w, p)] == "G2"
+        },
     }
 
 
@@ -798,6 +828,7 @@ def run_gi_v04_2_transfer_pilot(
     arms: Sequence[str] = GI_V04_2_ARMS,
     law_polarity: str = "normal",
     plan_id: str = "gi-v04-2-transfer-pilot-v1",
+    claim_status: str = "exploratory_pilot_only",
 ) -> dict[str, Any]:
     """Execute the frozen GI-v0.4.2 Transfer pilot across all 6 arms with pre-call audit."""
 
@@ -920,7 +951,7 @@ def run_gi_v04_2_transfer_pilot(
                         "output_tokens": res.output_tokens,
                         "latency_ms": res.latency_ms,
                     }
-                    if _arm == "A9_ABSTRACT_PRINCIPLES" and mem.m5_principles:
+                    if _arm in ("A9_ABSTRACT_PRINCIPLES", "A9_NO_EXEMPLARS") and mem.m5_principles:
                         _cost["m5_available_count"] += 1
                         m5_book = AbstractPrincipleBook.from_list(
                             mem.m5_principles, min_independent_support=1
@@ -1008,18 +1039,29 @@ def run_gi_v04_2_transfer_pilot(
         arm_summaries[arm_id] = scores
 
     discordance_vs_a9: dict[str, Any] = {}
+    discordance_vs_a9_g1: dict[str, Any] = {}
+    discordance_vs_a9_g2: dict[str, Any] = {}
     if "A9_ABSTRACT_PRINCIPLES" in arm_summaries:
         a9_pairs = arm_summaries["A9_ABSTRACT_PRINCIPLES"]["pair_outcomes"]
+        a9_g1_pairs = arm_summaries["A9_ABSTRACT_PRINCIPLES"]["g1_pair_outcomes"]
+        a9_g2_pairs = arm_summaries["A9_ABSTRACT_PRINCIPLES"]["g2_pair_outcomes"]
         for comp in arms:
             if comp == "A9_ABSTRACT_PRINCIPLES":
                 continue
             discordance_vs_a9[comp] = compute_paired_discordance(
                 a9_pairs, arm_summaries[comp]["pair_outcomes"]
             )
+            discordance_vs_a9_g1[comp] = compute_paired_discordance(
+                a9_g1_pairs, arm_summaries[comp]["g1_pair_outcomes"]
+            )
+            discordance_vs_a9_g2[comp] = compute_paired_discordance(
+                a9_g2_pairs, arm_summaries[comp]["g2_pair_outcomes"]
+            )
 
     pilot_report = {
         "stage": "GI-v0.4.2",
-        "claim_status": "exploratory_pilot_only",
+        "plan_id": plan.plan_id,
+        "claim_status": claim_status,
         "model_id": backend.model_id,
         "law_polarity": law_polarity,
         "seeds": list(seeds),
@@ -1032,6 +1074,8 @@ def run_gi_v04_2_transfer_pilot(
         "m5_setup_cost": setup_totals,
         "arm_summaries": arm_summaries,
         "paired_discordance_vs_a9": discordance_vs_a9,
+        "paired_discordance_vs_a9_g1": discordance_vs_a9_g1,
+        "paired_discordance_vs_a9_g2": discordance_vs_a9_g2,
     }
     report_path = custody_dir / "gi-v04-2-pilot-report.json"
     report_path.write_text(json.dumps(pilot_report, indent=2, sort_keys=True), encoding="utf-8")
@@ -1046,8 +1090,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--endpoint", default=os.environ.get("GI_V04_LLM_ENDPOINT", ""))
     parser.add_argument("--model", default="gemma-4-12b-it")
     parser.add_argument("--polarity", choices=("normal", "inverted"), default="normal")
+    parser.add_argument("--seeds", default="", help="Optional comma-separated seed integers.")
+    parser.add_argument(
+        "--confirmatory-arms",
+        action="store_true",
+        help="Include pre-registered A9_NO_EXEMPLARS arm alongside GI_V04_2_ARMS.",
+    )
+    parser.add_argument("--plan-id", default="gi-v04-2-transfer-pilot-v1")
+    parser.add_argument("--claim-status", default="exploratory_pilot_only")
     args = parser.parse_args(argv)
 
+    seeds = (
+        tuple(int(s.strip()) for s in args.seeds.split(",") if s.strip())
+        if args.seeds.strip()
+        else GI_V04_2_PILOT_SEEDS
+    )
+    arms = GI_V04_CONFIRMATORY_ARMS if args.confirmatory_arms else GI_V04_2_ARMS
     backend: GIV04LLMBackend = (
         MockTransferLLMBackend()
         if args.offline_mock
@@ -1056,7 +1114,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = run_gi_v04_2_transfer_pilot(
         custody_dir=args.custody_dir,
         llm_backend=backend,
+        seeds=seeds,
+        arms=arms,
         law_polarity=args.polarity,
+        plan_id=args.plan_id,
+        claim_status=args.claim_status,
     )
     print(
         json.dumps(

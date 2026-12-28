@@ -1,0 +1,247 @@
+{
+  "schema": "rw-gi-v0.4-confirmatory-plan-v1",
+  "plan_id": "gi-v04-confirmatory-campaign-202706",
+  "status": "frozen_preregistered",
+  "frozen_at_utc": "2026-12-28T14:32:00Z",
+  "preregistration_revision": "v1.1-pre-execution-option-a-audit-remediation",
+  "pre_execution_confirmation": "Zero confirmatory LLM calls have been executed on seeds 20270601..20270612 prior to this freeze.",
+  "governance_contract": "docs/mechanism-governance-v0.1.md",
+  "preregistration_document": "docs/gi-v04-confirmatory-preregistration.md",
+  "code_provenance": {
+    "repository": "ElephantRock/Resonance-World",
+    "base_main_commit_sha": "458fcfa6eb930a0848a22c68d65205298ce887ba",
+    "base_main_pr": 320,
+    "frozen_code_commit_sha": "154a6e29a016a58e731e5295b680cccf3e2f0771",
+    "runner_script": "scripts/run_gi_v04_confirmatory.py",
+    "python_version": "3.12.10",
+    "custody_verifier": "verify_gi_v04_manifest",
+    "clean_room_verification": "python -B from restored .tar.gz archive"
+  },
+  "authority_separation": {
+    "proposer_id": "gi_v04_confirmatory_executor",
+    "acceptor_id": "independent_erl_judge",
+    "invariant": "proposer_id != acceptor_id",
+    "target_registry_transition": "proposed -> discovery_supported (and model_generalized if both families pass)",
+    "external_custody_anchor_policy": "All bundle_sha256 and archive_sha256 hashes recorded in repository governance closeout and dual-archived in artifacts/archives/ plus an independent off-workspace secondary custody archive (per docs/gi-v04-custody-and-restore-policy.md Section 2.4)."
+  },
+  "models": [
+    {
+      "model_id": "gemma-4-12b-it",
+      "family": "gemma4",
+      "runtime": "lm_studio_local_rtx3080ti",
+      "temperature": 0.0,
+      "max_tokens": 64,
+      "disable_thinking": true
+    },
+    {
+      "model_id": "qwen3-14b",
+      "family": "qwen3",
+      "runtime": "lm_studio_local_rtx3080ti",
+      "temperature": 0.0,
+      "max_tokens": 64,
+      "disable_thinking": true
+    }
+  ],
+  "model_sampling_characterization_s8": {
+    "required_before_confirmatory_claim": true,
+    "module": "resonance_world.experimental_runtime.gi_v04_confirmatory",
+    "characterization_seed": 20270499,
+    "seed_disjoint_from_confirmatory": true,
+    "n_prompts": 12,
+    "n_replicates": 5,
+    "llm_calls_per_model": 60,
+    "required_metrics": [
+      "unique_response_rate",
+      "action_output_entropy",
+      "repeat_response_rate",
+      "valid_contract_rate",
+      "between_replicate_variance"
+    ],
+    "cross_model_rule": "Primary causal effects estimated strictly within each model (Delta_model = outcome_treatment - outcome_control); provider settings are never treated as a shared stochasticity scale."
+  },
+  "tracks": {
+    "track_a_frozen_transfer": {
+      "module": "resonance_world.experimental_runtime.gi_v04_transfer",
+      "custody_manifest_verified_by": "verify_gi_v04_manifest",
+      "seeds": [
+        20270601,
+        20270602,
+        20270603,
+        20270604,
+        20270605,
+        20270606,
+        20270607,
+        20270608,
+        20270609,
+        20270610,
+        20270611,
+        20270612
+      ],
+      "k_independent_seeds": 12,
+      "law_variants_coverage": "4 law variants x 3 seeds each",
+      "polarities": ["normal", "inverted"],
+      "polarity_pairing_note": "normal and inverted are paired polarities within each seed and do not inflate independent unit count K=12.",
+      "arms": [
+        "SYMBOLIC_RULE",
+        "SYMBOLIC_KEYWORD",
+        "RAW_LLM",
+        "A8_ISOLATED_LAWS",
+        "RAW_HISTORY_LLM",
+        "A9_MINUS_M5",
+        "A9_ABSTRACT_PRINCIPLES",
+        "A9_NO_EXEMPLARS"
+      ],
+      "llm_arms_count": 6,
+      "pairs_per_world": 6,
+      "decisions_per_world": 12,
+      "total_contrast_pairs_per_model": 144,
+      "g1_pairs_per_model": 72,
+      "g2_pairs_per_model": 72,
+      "g1_g2_separation": "mandatory",
+      "llm_calls_per_model": 1728,
+      "pre_registered_exploratory_arm": {
+        "arm_id": "A9_NO_EXEMPLARS",
+        "hypothesis_id": "E1",
+        "purpose": "Isolate pure M5 abstract principles + excluded_if from anonymized observed_examples to distinguish structural abstraction from curated exemplar memory.",
+        "consumes_confirmatory_alpha": false
+      }
+    },
+    "track_b_adaptation_and_efficiency": {
+      "module": "resonance_world.experimental_runtime.gi_v04_adaptation_efficiency",
+      "custody_manifest_verified_by": "verify_gi_v04_manifest",
+      "seeds": [
+        20270601,
+        20270602,
+        20270603,
+        20270604,
+        20270605,
+        20270606,
+        20270607,
+        20270608
+      ],
+      "k_independent_seeds": 8,
+      "law_variants_coverage": "4 law variants x 2 seeds each (ensures both variant balance and exact seed-level Wilcoxon Holm feasibility: 1/2^8 = 0.00390625 < alpha_1 = 0.0125)",
+      "seed_overlap_disclosure": "Seeds 20270601..20270608 overlap with Track A by design for orthogonal hypotheses (H3 efficiency, H4 adaptation) via isolated post-G2 frozen snapshots; zero outcomes cross between tracks.",
+      "polarities": ["normal", "inverted"],
+      "arms": [
+        "SYMBOLIC_RULE",
+        "SYMBOLIC_KEYWORD",
+        "RAW_LLM",
+        "A8_ISOLATED_LAWS",
+        "RAW_HISTORY_LLM",
+        "A9_MINUS_M5",
+        "A9_ABSTRACT_PRINCIPLES"
+      ],
+      "branches": [
+        "adaptation_stable",
+        "adaptation_noisy_stable",
+        "adaptation_single_family_shift",
+        "efficiency"
+      ],
+      "noisy_stable_episodes_per_model": 16,
+      "h4_active_m5_opportunities_per_model": 64,
+      "h4_tested_family_opportunities_per_model": 48,
+      "h4_noise_flip_trials_per_model": 16,
+      "h4_intact_decisions_denominator_per_model": 64,
+      "llm_calls_per_seed_polarity_per_model": 114,
+      "llm_calls_per_model": 1824
+    }
+  },
+  "statistical_contract_s2": {
+    "estimand": "Primary (Option A): within-model cross-schema G2 paired-both-correct transfer accuracy difference Delta_G2 = P(A9_ABSTRACT_PRINCIPLES G2 both-correct) - P(RAW_HISTORY_LLM G2 both-correct) across K=12 unseen seeds (72 G2 contrast pairs per model), paired with a mandatory G1 non-degradation guardrail (Delta_G1 >= -0.02 across 72 G1 contrast pairs). G1, G2, and combined G1+G2 (144 pairs) are all reported separately; decision-level accuracy is descriptive only.",
+    "experimental_unit": "Independent world seed (K=12 for Track A; K=8 for Track B). Normal and inverted polarities are paired within each seed.",
+    "outcome_type": "Primary: paired seed-level continuous difference Delta_G2_seed in [-1, +1] across 6 G2 contrast pairs per seed. Secondary: paired binary pair-both-correct indicator {0, 1} per G2 contrast pair, plus paired G1 and combined G1+G2 indicators.",
+    "paired_or_unpaired_structure": "Strictly paired by identical (seed, law_polarity, pair_id, post-G2 source_ledger snapshot) across all arms.",
+    "hypothesis_direction": "One-sided superiority (Delta > 0) for H1 (G2 primary), H2 (G2 ablation), H3 (token savings), and E1; one-sided non-degradation guardrail for H1_G1 (Delta_G1 >= -0.02) and safety gate for H4 (0/64 active-M5 false alarms, <= 5% collateral).",
+    "alpha": 0.025,
+    "multiplicity_family": {
+      "structure": "Hierarchical gatekeeping across families; Holm-Bonferroni within each m=2 model family.",
+      "primary_family_H1": {
+        "hypotheses": ["H1_gemma4", "H1_qwen3"],
+        "primary_endpoint": "Delta_G2 with mandatory G1 non-degradation guardrail (Delta_G1 >= -0.02)",
+        "m": 2,
+        "holm_thresholds": [0.0125, 0.025]
+      },
+      "secondary_gated_families": {
+        "gate_condition": "Evaluated confirmatively for a model only if H1 rejects null, meets SESOI (Delta_G2 >= +0.10), has bootstrap 95% CI lower bound > 0, and satisfies G1 non-degradation on that model.",
+        "H2_m5_ablation": {"endpoint": "Delta_G2 (A9 - A9_MINUS_M5)", "m": 2, "holm_thresholds": [0.0125, 0.025]},
+        "H3_hybrid_efficiency": {"endpoint": "Seed-level token savings + zero accuracy loss + zero stale-rule error + >=5x token reduction (K=8)", "m": 2, "holm_thresholds": [0.0125, 0.025]},
+        "H4_adaptation_safety": {"endpoint": "0/64 active-M5 false alarms + <=5% intact collateral (K=8)", "m": 2, "gate_type": "exact_safety_gate"}
+      },
+      "exploratory_family_E1": {
+        "arm": "A9_NO_EXEMPLARS",
+        "consumes_confirmatory_alpha": false,
+        "reported_contrasts": [
+          "A9_NO_EXEMPLARS - RAW_HISTORY_LLM (G2, G1, ALL)",
+          "A9_ABSTRACT_PRINCIPLES - A9_NO_EXEMPLARS (G2, G1, ALL)"
+        ]
+      }
+    },
+    "planned_test": "Primary: exact one-sided seed-level Wilcoxon signed-rank test (with exact sign-test cross-check) on K=12 independent Delta_G2_seed values per model (and K=8 independent seed token-savings values for H3). Secondary: exact one-sided paired McNemar binomial test on 72 G2 contrast pairs (and 144 combined pairs) per model.",
+    "confidence_interval_method": "Seed-level cluster bootstrap (B=10000 resamples with replacement over K independent seeds, percentile and BCa 95% CI, fixed RNG seed 20270600); exact one-sided Clopper-Pearson 95% upper bound for H4 0/64 false alarms (<= 4.57%).",
+    "sample_size_justification": "In GI-v0.4.5 exploratory pilots (6 seeds x 6 G2 pairs = 36 G2 pairs/model), G1 on gemma-4-12b-it was ceiling-saturated (A9 36/36=100.0% vs RAW_HISTORY 35/36=97.2%, Delta_G1=+2.78pp), whereas cross-schema G2 transfer showed a large, consistent effect across both families: gemma-4-12b-it Delta_G2=+27.78pp (31/36 vs 21/36; 10-0 discordant, 27.8% discordant rate, sd=0.2509) and qwen3-14b Delta_G2=+30.56pp (18/36 vs 7/36; 11-0 discordant, 30.6% discordant rate, sd=0.2453; combined 21-0). Over K=12 balanced seeds (4 law variants x 3 seeds; 72 G2 pairs/model), empirical seed-level Monte Carlo simulation (4,000 draws) gives joint power P(exact Wilcoxon p <= alpha_1=0.0125 AND Delta_G2 >= +0.10) = 0.989 for gemma-4-12b-it and 0.993 for qwen3-14b at pilot distributions, remaining >= 0.947 under -5pp attenuation and >= 0.931 even under -8pp attenuation (exceeding target_power=0.90). Secondary G2 McNemar binomial power over ~20-22 discordant pairs reaches 0.900-0.982 at 85%-90% win-share (and 0.630-0.733 at 80% win-share, reported in sensitivity). Track B uses K=8 balanced seeds (4 law variants x 2 seeds) so exact one-sided seed-level Wilcoxon (min p = 1/2^8 = 0.00390625) clears Holm alpha_1=0.0125 cleanly and H4 0/64 yields a <5% (4.57%) Clopper-Pearson 95% upper bound.",
+    "target_power": 0.90,
+    "minimum_analyzable_n": {
+      "track_a_seeds_per_model": 12,
+      "track_a_g2_pairs_per_model": 72,
+      "track_a_g1_pairs_per_model": 72,
+      "track_a_total_pairs_per_model": 144,
+      "track_b_seeds_per_model": 8,
+      "track_b_active_m5_opportunities_per_model": 64,
+      "track_b_intact_decisions_per_model": 64
+    },
+    "expected_information_structure": {
+      "H1_g2_discordant_rate_range": [0.25, 0.31],
+      "H1_expected_g2_discordant_pairs_per_model": [18, 22],
+      "H2_expected_g2_discordant_rate_min": 0.45,
+      "H4_active_m5_opportunities_per_model": 64,
+      "H4_tested_family_opportunities_per_model": 48,
+      "H4_noise_flip_trials_per_model": 16,
+      "H4_intact_decisions_per_model": 64
+    },
+    "SESOI_or_materiality_gate": {
+      "H1_min_delta_pair_g2": 0.10,
+      "H1_g1_non_degradation_floor": -0.02,
+      "H2_min_delta_pair_g2": 0.10,
+      "H3_accuracy_loss_max": 0.0,
+      "H3_stale_rate_max": 0.0,
+      "H3_min_token_reduction_factor": 5.0,
+      "H4_max_false_alarms": 0,
+      "H4_false_alarm_denominator_active_m5": 64,
+      "H4_failure_rule": "Any single false alarm (>=1/64 active-M5 opportunities) fails H4 for that model without erasing verified H1-H3 evidence.",
+      "H4_max_collateral_damage_rate": 0.05
+    },
+    "SESOI_type": "conventional",
+    "SESOI_provenance": "Prospectively chosen conventional advancement gate per docs/mechanism-governance-v0.1.md Section 3, anchored on pilot G2 cross-schema separation (gemma-4-12b-it Delta_G2=+27.78pp, qwen3-14b Delta_G2=+30.56pp; GI-v0.4.3 10.06x-11.32x token reduction, 0/18 noisy episodes false alarms) while isolating G2 from G1 ceiling saturation on strong models without claiming natural world-economic materiality.",
+    "stopping_rule": "Fixed-horizon execution: zero interim peeking, zero early stopping, and zero adaptive seed extension.",
+    "missing_or_incomplete_run_policy": "Malformed LLM outputs remain in the denominator and are scored incorrect in both Track A and Track B (never dropped, selectively retried, or attributed to M5 falsification). Transport/hardware interruptions may resume strictly at deterministic bundle/seed boundaries only if verify_gi_v04_manifest passes with zero mismatches.",
+    "replication_requirement": "Within-model confirmation across both gemma-4-12b-it and qwen3-14b on unseen seeds 20270601..20270612, independently reviewed by acceptor_id != proposer_id."
+  },
+  "required_result_record_fields_s2": [
+    "point_estimate",
+    "confidence_interval",
+    "analyzable_n",
+    "information_or_discordance_structure",
+    "raw_p_value_if_used",
+    "adjusted_p_value_if_applicable",
+    "registered_power_assumptions",
+    "sensitivity_to_key_information_assumptions"
+  ],
+  "runtime_budget": {
+    "hardware": "Single local NVIDIA RTX 3080 Ti (12 GB VRAM); models executed sequentially (cannot co-reside in 12 GB).",
+    "cloud_api_spend_usd": 0.0,
+    "s8_calls_per_model": 60,
+    "track_a_calls_per_model": 1728,
+    "track_b_calls_per_model": 1824,
+    "total_llm_calls_per_model": 3612,
+    "total_llm_calls_both_models": 7224,
+    "estimated_serial_hours": {
+      "s8_both_models_hours": 0.1,
+      "track_a_gemma4_hours": 0.4,
+      "track_a_qwen3_hours": 2.7,
+      "track_b_gemma4_hours": 0.4,
+      "track_b_qwen3_hours": 2.9,
+      "combined_serial_range_hours": [6.0, 7.0]
+    }
+  }
+}

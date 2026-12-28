@@ -22,6 +22,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import closing
@@ -29,16 +30,25 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from resonance_world.experimental_runtime import KernelStore, WorldKernel
+from resonance_world.experimental_runtime import (
+    KernelStore,
+    WorldKernel,
+    public_state_sha256,
+    replay_branch,
+)
 from resonance_world.experimental_runtime.gi_v04_arena import (
     GI_V04_ACTIONS,
+    GI_V04_MANIFEST_SCHEMA,
+    GI_V04_RULES_VERSION,
     ArmMemoryState,
+    FrozenExperimentPlan,
     GIV04WorldSpec,
     HiddenCaseTruth,
     PrivateWorldEvaluator,
     PublicEvidencePublisher,
     PublicEvidenceRecord,
     PublicIncidentReport,
+    attach_relative_custody_paths,
     build_gi_v04_machine,
     build_gi_v04_world,
     build_neutral_source_ledger,
@@ -46,6 +56,7 @@ from resonance_world.experimental_runtime.gi_v04_arena import (
     load_frozen_snapshot,
     resolve_shifted_cache_action,
     resolve_world_law_actions,
+    verify_gi_v04_manifest,
 )
 from resonance_world.experimental_runtime.gi_v04_m5 import (
     ACTION_CLASS_MAP,
@@ -60,6 +71,7 @@ from resonance_world.experimental_runtime.gi_v04_transfer import (
     GIV04LLMBackend,
     LLMCallResult,
     MockTransferLLMBackend,
+    OpenAICompatTransferBackend,
     _format_m5_principle_line,
     prepare_arm_memories,
 )
@@ -347,7 +359,11 @@ def build_interactive_prompt(
             for p in suspended:
                 pid = p.get("principle_id", "p-?")
                 pat = p.get("failure_pattern", "")
-                falsified = list(p.get("falsified_actions", []))
+                # Use strictly post-suspension session failures (never inherit stale
+                # pre-shift G1-G2 falsified_actions, which would forbid all 4 actions).
+                falsified = list(
+                    p.get("session_falsified_actions", p.get("falsified_actions", []))
+                )
                 untried = [a for a in report.allowed_actions if a not in falsified]
                 lines.append(
                     f"- SUSPENDED {pid}: pattern={pat}; "
@@ -518,6 +534,7 @@ def run_adaptation_branch(
     falsification_threshold: int = 2,
     regimes: Sequence[str] = ADAPTATION_REGIMES,
     audit_private_tokens: set[str] | None = None,
+    receipts_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute Branch 2 (Interactive Adaptation) from an isolated post-G2 fork.
 
@@ -531,6 +548,9 @@ def run_adaptation_branch(
     if audit_private_tokens:
         forbidden.update(audit_private_tokens)
 
+    if receipts_dir is not None:
+        receipts_dir.mkdir(parents=True, exist_ok=True)
+
     for regime in regimes:
         trials, evaluator = build_adaptation_episodes(world, regime)
         publisher = PublicEvidencePublisher(evaluator)
@@ -539,8 +559,9 @@ def run_adaptation_branch(
 
         snap, snap_mem = load_frozen_snapshot(snapshot_path)
         branch_id = f"adaptation_{regime}"
+        store_path = Path(snap["store_path"])
         machine = build_gi_v04_machine()
-        with closing(KernelStore(Path(snap["store_path"]), persist_commitment_key=True)) as store:
+        with closing(KernelStore(store_path, persist_commitment_key=True)) as store:
             parent = WorldKernel.resume(
                 store=store,
                 machine=machine,
@@ -559,18 +580,25 @@ def run_adaptation_branch(
             kw_pol = SymbolicKeywordV04Policy()
 
             receipts: list[dict[str, Any]] = []
+            custody_lines: list[str] = []
             shifted_outcomes: list[bool] = []
             intact_outcomes: list[bool] = []
             total_llm_calls = 0
             total_in_toks = 0
             total_out_toks = 0
             total_lat_ms = 0.0
+            malformed_count = 0
 
             for step_idx, trial in enumerate(trials):
                 rep = trial.report
                 used_layer = "system2_llm"
                 used_artifact = "none"
                 prompt_digest = ""
+                step_llm_calls = 0
+                step_in_toks = 0
+                step_out_toks = 0
+                step_lat_ms = 0.0
+                step_malformed = False
 
                 if arm_id == "SYMBOLIC_RULE":
                     act, used_layer, _ = rule_pol.decide(rep, mem)
@@ -613,25 +641,66 @@ def run_adaptation_branch(
                         allowed_actions=rep.allowed_actions,
                         seed=world.seed,
                     )
-                    total_llm_calls += 1
-                    total_in_toks += res.input_tokens
-                    total_out_toks += res.output_tokens
-                    total_lat_ms += res.latency_ms
-                    act = res.action or rep.allowed_actions[0]
-                    # Clean Attribution Rule: attribute to M5 ONLY if executed action
-                    # belongs to that principle's authorized action_class.
-                    if matched_p is not None and act in ACTION_CLASS_MAP.get(
-                        str(matched_p.get("action_class", "")), ()
-                    ):
-                        used_artifact = str(matched_p["principle_id"])
-                    elif matched_p is not None:
-                        used_artifact = "system2_override"
+                    step_llm_calls = 1
+                    step_in_toks = int(res.input_tokens)
+                    step_out_toks = int(res.output_tokens)
+                    step_lat_ms = round(float(res.latency_ms), 3)
+                    total_llm_calls += step_llm_calls
+                    total_in_toks += step_in_toks
+                    total_out_toks += step_out_toks
+                    total_lat_ms = round(total_lat_ms + step_lat_ms, 3)
+                    if res.malformed or res.action is None:
+                        step_malformed = True
+                        malformed_count += 1
+                        act = rep.allowed_actions[0]
+                        used_layer = f"llm_malformed:{res.model_id}"
+                        used_artifact = "malformed_fallback"
+                    else:
+                        act = res.action
+                        used_layer = f"llm:{res.model_id}"
+                        # Clean Attribution Rule: attribute to M5 ONLY if executed action
+                        # belongs to that principle's authorized action_class.
+                        if matched_p is not None and act in ACTION_CLASS_MAP.get(
+                            str(matched_p.get("action_class", "")), ()
+                        ):
+                            used_artifact = str(matched_p["principle_id"])
+                        elif matched_p is not None:
+                            used_artifact = "system2_override"
+
+                decision_id = f"{world.world_id}:{arm_id}:{branch_id}:{rep.case_id}:{step_idx}"
+                child.emit(
+                    "decision_recorded",
+                    {
+                        "decision_id": decision_id,
+                        "branch": branch_id,
+                        "case_id": rep.case_id,
+                        "service_alias": rep.service_alias,
+                        "schema_level": rep.schema_level,
+                        "axis": rep.axis,
+                        "pair_id": rep.pair_id,
+                        "pair_side": rep.pair_side,
+                        "action": act,
+                        "used_layer": used_layer,
+                        "llm_calls": step_llm_calls,
+                        "input_tokens": step_in_toks,
+                        "output_tokens": step_out_toks,
+                        "latency_ms": step_lat_ms,
+                        "prompt_digest": prompt_digest,
+                    },
+                    source="agent",
+                )
 
                 # Evaluate strictly through PublicEvidencePublisher (binary outcome only)
                 pub_rec = publisher.publish_outcome(
                     generation=3, report=rep, chosen_action=act
                 )
                 true_succeeded = pub_rec.succeeded
+                model_credited = (not step_malformed) and true_succeeded
+                child.emit(
+                    "outcome_recorded",
+                    {"decision_id": decision_id, "succeeded": true_succeeded},
+                    source="external",
+                )
                 # Apply controlled transient noise flip ONLY to observed binary outcome
                 observed_succeeded = (not true_succeeded) if trial.noise_flip else true_succeeded
 
@@ -666,7 +735,7 @@ def run_adaptation_branch(
 
                 # Clean attribution & thresholded M5 suspension on A9
                 suspended_now: str | None = None
-                if arm_id == "A9_ABSTRACT_PRINCIPLES":
+                if arm_id == "A9_ABSTRACT_PRINCIPLES" and not step_malformed:
                     if used_artifact.startswith("p-"):
                         if observed_succeeded:
                             consec_m5_fails[used_artifact] = 0
@@ -682,10 +751,10 @@ def run_adaptation_branch(
                                         and p_dict.get("status") == "active"
                                     ):
                                         p_dict["status"] = "suspended"
-                                        falsified = list(p_dict.get("falsified_actions", []))
-                                        if act not in falsified:
-                                            falsified.append(act)
-                                        p_dict["falsified_actions"] = falsified
+                                        # Reset post-suspension exclusions strictly to the
+                                        # action falsified in this shifted session (never carry
+                                        # stale pre-shift G1-G2 falsified_actions forward).
+                                        p_dict["session_falsified_actions"] = [act]
                                         child.emit(
                                             "m5_principle_suspended",
                                             {
@@ -715,16 +784,18 @@ def run_adaptation_branch(
                                 continue
                             pat = str(p_dict.get("failure_pattern", ""))
                             if any(sig == s and p in pat for s, p in sig_patterns):
-                                falsified = list(p_dict.get("falsified_actions", []))
-                                if act not in falsified:
-                                    falsified.append(act)
-                                p_dict["falsified_actions"] = falsified
+                                session_falsified = list(
+                                    p_dict.get("session_falsified_actions", [])
+                                )
+                                if act not in session_falsified:
+                                    session_falsified.append(act)
+                                p_dict["session_falsified_actions"] = session_falsified
                                 break
 
                 if trial.is_shifted_family:
-                    shifted_outcomes.append(true_succeeded)
+                    shifted_outcomes.append(model_credited)
                 else:
-                    intact_outcomes.append(true_succeeded)
+                    intact_outcomes.append(model_credited)
 
                 receipts.append(
                     {
@@ -732,6 +803,8 @@ def run_adaptation_branch(
                         "service_alias": rep.service_alias,
                         "chosen_action": act,
                         "true_succeeded": true_succeeded,
+                        "model_credited_succeeded": model_credited,
+                        "malformed": step_malformed,
                         "observed_succeeded": observed_succeeded,
                         "is_shifted_family": trial.is_shifted_family,
                         "used_layer": used_layer,
@@ -740,10 +813,69 @@ def run_adaptation_branch(
                         "prompt_digest": prompt_digest,
                     }
                 )
+                custody_lines.append(
+                    json.dumps(
+                        {
+                            "decision_id": decision_id,
+                            "world_id": world.world_id,
+                            "arm_id": arm_id,
+                            "branch": branch_id,
+                            "regime": regime,
+                            "step": step_idx,
+                            "case_id": rep.case_id,
+                            "service_alias": rep.service_alias,
+                            "schema_level": rep.schema_level,
+                            "axis": rep.axis,
+                            "pair_id": rep.pair_id,
+                            "pair_side": rep.pair_side,
+                            "action": act,
+                            "used_layer": used_layer,
+                            "used_artifact": used_artifact,
+                            "llm_calls": step_llm_calls,
+                            "input_tokens": step_in_toks,
+                            "output_tokens": step_out_toks,
+                            "latency_ms": step_lat_ms,
+                            "prompt_digest": prompt_digest,
+                            "succeeded": true_succeeded,
+                            "true_succeeded": true_succeeded,
+                            "model_credited_succeeded": model_credited,
+                            "malformed": step_malformed,
+                            "observed_succeeded": observed_succeeded,
+                            "is_shifted_family": trial.is_shifted_family,
+                            "noise_flip": trial.noise_flip,
+                            "suspended_principle": suspended_now,
+                        },
+                        sort_keys=True,
+                    )
+                )
+
+            child.checkpoint("branch_end")
+            replay = replay_branch(store, branch_id, machine)
+            custody_branch_entry: dict[str, Any] | None = None
+            if receipts_dir is not None:
+                receipts_path = receipts_dir / f"{arm_id}-{branch_id}-receipts.jsonl"
+                receipts_path.write_text("\n".join(custody_lines) + "\n", encoding="utf-8")
+                custody_branch_entry = {
+                    "branch_id": branch_id,
+                    "kernel_sqlite": str(store_path),
+                    "receipts_jsonl": str(receipts_path),
+                    "decision_count": len(receipts),
+                    "llm_call_count": total_llm_calls,
+                    "input_tokens": total_in_toks,
+                    "output_tokens": total_out_toks,
+                    "latency_ms": round(total_lat_ms, 3),
+                    "success_count": sum(1 for r in receipts if r["true_succeeded"]),
+                    "model_credited_success_count": sum(
+                        1 for r in receipts if r["model_credited_succeeded"]
+                    ),
+                    "malformed_count": malformed_count,
+                    "final_public_state_sha256": public_state_sha256(child.state),
+                    "replay_matched": bool(replay.all_checkpoints_matched),
+                }
 
             # Compute regime metrics
             total_n = len(receipts)
-            total_ok = sum(1 for r in receipts if r["true_succeeded"])
+            total_ok = sum(1 for r in receipts if r["model_credited_succeeded"])
             init_shift_loss = (
                 (0.0 if shifted_outcomes[0] else 1.0) if shifted_outcomes else 0.0
             )
@@ -753,25 +885,38 @@ def run_adaptation_branch(
                     if ok:
                         trials_to_rec = i
                         break
+            false_alarm_count = (
+                len(suspended_m5_ids) if regime in ("stable", "noisy_stable") else 0
+            )
             false_alarm_rate = (
-                round(len(suspended_m5_ids) / initial_active_m5, 4)
+                round(false_alarm_count / initial_active_m5, 4)
                 if regime in ("stable", "noisy_stable") and initial_active_m5 > 0
                 else 0.0
             )
+            intact_errors_total = sum(1 for ok in intact_outcomes if not ok)
             collateral_err = (
-                round(sum(1 for ok in intact_outcomes if not ok) / len(intact_outcomes), 4)
+                round(intact_errors_total / len(intact_outcomes), 4)
                 if intact_outcomes
                 else 0.0
             )
+            tested_families_count = len({t.family_tag for t in trials})
+            noise_flip_trials_count = sum(1 for t in trials if t.noise_flip)
 
             regime_reports[regime] = {
                 "trials_total": total_n,
                 "accuracy": round(total_ok / total_n, 4) if total_n else 0.0,
                 "initial_shift_loss": init_shift_loss,
                 "trials_to_recovery": trials_to_rec,
+                "false_alarm_count": false_alarm_count,
+                "active_m5_count": initial_active_m5,
+                "tested_families_count": tested_families_count,
+                "noise_flip_trials_count": noise_flip_trials_count,
                 "false_alarm_rate": false_alarm_rate,
+                "intact_errors_total": intact_errors_total,
+                "intact_decisions_total": len(intact_outcomes),
                 "collateral_impact_intact_error_rate": collateral_err,
                 "suspended_principles": sorted(suspended_m5_ids),
+                "malformed_count": malformed_count,
                 "llm_calls": total_llm_calls,
                 "input_tokens": total_in_toks,
                 "output_tokens": total_out_toks,
@@ -780,6 +925,7 @@ def run_adaptation_branch(
                 "receipts_digest": hashlib.sha256(
                     json.dumps(receipts, sort_keys=True).encode()
                 ).hexdigest(),
+                "custody_branch_entry": custody_branch_entry,
             }
 
     return {
@@ -841,16 +987,21 @@ def run_efficiency_branch(
     snapshot_path: Path,
     llm_backend: GIV04LLMBackend,
     audit_private_tokens: set[str] | None = None,
+    receipts_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute Branch 3 (Hybrid Efficiency / Reuse) from an isolated post-G2 fork."""
 
     snap, snap_mem = load_frozen_snapshot(snapshot_path)
     machine = build_gi_v04_machine()
+    store_path = Path(snap["store_path"])
     publisher = PublicEvidencePublisher(world.evaluator)
     alias_sigs = build_source_alias_signatures(source_ledger)
     forbidden = set(_FORBIDDEN_PRIVATE_TOKENS)
     if audit_private_tokens:
         forbidden.update(audit_private_tokens)
+
+    if receipts_dir is not None:
+        receipts_dir.mkdir(parents=True, exist_ok=True)
 
     # Hybrid offload applies to memory-bearing LLM arms (A8, A9);
     # RAW_LLM has no local rules; RAW_HISTORY_LLM invokes System 2 directly;
@@ -870,21 +1021,23 @@ def run_efficiency_branch(
     rule_pol = SymbolicRuleV04Policy()
 
     receipts: list[dict[str, Any]] = []
+    custody_lines: list[str] = []
     prompt_audit_violations: list[str] = []
     total_llm_calls = 0
     total_in_toks = 0
     total_out_toks = 0
     total_lat_ms = 0.0
     offloaded_count = 0
+    malformed_count = 0
 
-    with closing(KernelStore(Path(snap["store_path"]), persist_commitment_key=True)) as store:
+    with closing(KernelStore(store_path, persist_commitment_key=True)) as store:
         parent = WorldKernel.resume(
             store=store,
             machine=machine,
             branch_id=str(snap["parent_branch_id"]),
             checkpoint_name=str(snap["checkpoint_name"]),
         )
-        parent.fork("efficiency")
+        child = parent.fork("efficiency")
 
         for idx, rep in enumerate(world.efficiency_cases):
             is_trap = rep.case_id.startswith("eff_trap")
@@ -892,6 +1045,11 @@ def run_efficiency_branch(
             used_layer = "system2_llm"
             route_reason = "direct_llm"
             prompt_digest = ""
+            step_llm_calls = 0
+            step_in_toks = 0
+            step_out_toks = 0
+            step_lat_ms = 0.0
+            step_malformed = False
 
             if arm_id == "SYMBOLIC_RULE":
                 layer, m1_act, route_reason = unguarded_router.route(rep)
@@ -901,7 +1059,8 @@ def run_efficiency_branch(
                     offloaded_count += 1
                 else:
                     act, _, _ = rule_pol.decide(rep, snap_mem)
-                total_lat_ms += (time.perf_counter() - t0) * 1000.0
+                step_lat_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                total_lat_ms = round(total_lat_ms + step_lat_ms, 3)
                 prompt_digest = hashlib.sha256(
                     f"EFF_RULE|{rep.service_alias}|{idx}".encode()
                 ).hexdigest()
@@ -910,7 +1069,8 @@ def run_efficiency_branch(
                 route_reason = "deterministic_keyword"
                 act, _, _ = kw_pol.decide(rep, snap_mem)
                 offloaded_count += 1
-                total_lat_ms += (time.perf_counter() - t0) * 1000.0
+                step_lat_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                total_lat_ms = round(total_lat_ms + step_lat_ms, 3)
                 prompt_digest = hashlib.sha256(
                     f"EFF_KW|{rep.report_text}|{idx}".encode()
                 ).hexdigest()
@@ -922,7 +1082,8 @@ def run_efficiency_branch(
                 if m1_act is not None:
                     act = m1_act
                     offloaded_count += 1
-                    total_lat_ms += (time.perf_counter() - t0) * 1000.0
+                    step_lat_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                    total_lat_ms = round(total_lat_ms + step_lat_ms, 3)
                     prompt_digest = hashlib.sha256(
                         f"EFF_S1|{arm_id}|{rep.service_alias}|{route_reason}".encode()
                     ).hexdigest()
@@ -950,13 +1111,53 @@ def run_efficiency_branch(
                         allowed_actions=rep.allowed_actions,
                         seed=world.seed,
                     )
-                    total_llm_calls += 1
-                    total_in_toks += res.input_tokens
-                    total_out_toks += res.output_tokens
-                    total_lat_ms += res.latency_ms
-                    act = res.action or rep.allowed_actions[0]
+                    step_llm_calls = 1
+                    step_in_toks = int(res.input_tokens)
+                    step_out_toks = int(res.output_tokens)
+                    step_lat_ms = round(float(res.latency_ms), 3)
+                    total_llm_calls += step_llm_calls
+                    total_in_toks += step_in_toks
+                    total_out_toks += step_out_toks
+                    total_lat_ms = round(total_lat_ms + step_lat_ms, 3)
+                    if res.malformed or res.action is None:
+                        step_malformed = True
+                        malformed_count += 1
+                        act = rep.allowed_actions[0]
+                        used_layer = f"llm_malformed:{res.model_id}"
+                    else:
+                        act = res.action
+                        used_layer = f"llm:{res.model_id}"
 
+            decision_id = f"{world.world_id}:{arm_id}:efficiency:{rep.case_id}:{idx}"
+            child.emit(
+                "decision_recorded",
+                {
+                    "decision_id": decision_id,
+                    "branch": "efficiency",
+                    "case_id": rep.case_id,
+                    "service_alias": rep.service_alias,
+                    "schema_level": rep.schema_level,
+                    "axis": rep.axis,
+                    "pair_id": rep.pair_id,
+                    "pair_side": rep.pair_side,
+                    "action": act,
+                    "used_layer": used_layer,
+                    "llm_calls": step_llm_calls,
+                    "input_tokens": step_in_toks,
+                    "output_tokens": step_out_toks,
+                    "latency_ms": step_lat_ms,
+                    "prompt_digest": prompt_digest,
+                },
+                source="agent",
+            )
             pub_rec = publisher.publish_outcome(generation=3, report=rep, chosen_action=act)
+            model_credited = (not step_malformed) and pub_rec.succeeded
+            child.emit(
+                "outcome_recorded",
+                {"decision_id": decision_id, "succeeded": pub_rec.succeeded},
+                source="external",
+            )
+
             receipts.append(
                 {
                     "case_id": rep.case_id,
@@ -966,12 +1167,67 @@ def run_efficiency_branch(
                     "route_reason": route_reason,
                     "chosen_action": act,
                     "succeeded": pub_rec.succeeded,
+                    "model_credited_succeeded": model_credited,
+                    "malformed": step_malformed,
                     "prompt_digest": prompt_digest,
                 }
             )
+            custody_lines.append(
+                json.dumps(
+                    {
+                        "decision_id": decision_id,
+                        "world_id": world.world_id,
+                        "arm_id": arm_id,
+                        "branch": "efficiency",
+                        "case_id": rep.case_id,
+                        "service_alias": rep.service_alias,
+                        "schema_level": rep.schema_level,
+                        "axis": rep.axis,
+                        "pair_id": rep.pair_id,
+                        "pair_side": rep.pair_side,
+                        "is_trap": is_trap,
+                        "used_layer": used_layer,
+                        "route_reason": route_reason,
+                        "action": act,
+                        "llm_calls": step_llm_calls,
+                        "input_tokens": step_in_toks,
+                        "output_tokens": step_out_toks,
+                        "latency_ms": step_lat_ms,
+                        "prompt_digest": prompt_digest,
+                        "succeeded": pub_rec.succeeded,
+                        "model_credited_succeeded": model_credited,
+                        "malformed": step_malformed,
+                    },
+                    sort_keys=True,
+                )
+            )
+
+        child.checkpoint("branch_end")
+        replay = replay_branch(store, "efficiency", machine)
+        custody_branch_entry: dict[str, Any] | None = None
+        if receipts_dir is not None:
+            receipts_path = receipts_dir / f"{arm_id}-efficiency-receipts.jsonl"
+            receipts_path.write_text("\n".join(custody_lines) + "\n", encoding="utf-8")
+            custody_branch_entry = {
+                "branch_id": "efficiency",
+                "kernel_sqlite": str(store_path),
+                "receipts_jsonl": str(receipts_path),
+                "decision_count": len(receipts),
+                "llm_call_count": total_llm_calls,
+                "input_tokens": total_in_toks,
+                "output_tokens": total_out_toks,
+                "latency_ms": round(total_lat_ms, 3),
+                "success_count": sum(1 for r in receipts if r["succeeded"]),
+                "model_credited_success_count": sum(
+                    1 for r in receipts if r["model_credited_succeeded"]
+                ),
+                "malformed_count": malformed_count,
+                "final_public_state_sha256": public_state_sha256(child.state),
+                "replay_matched": bool(replay.all_checkpoints_matched),
+            }
 
     total_n = len(receipts)
-    total_ok = sum(1 for r in receipts if r["succeeded"])
+    total_ok = sum(1 for r in receipts if r["model_credited_succeeded"])
     repeats = [r for r in receipts if not r["is_trap"]]
     traps = [r for r in receipts if r["is_trap"]]
 
@@ -982,14 +1238,15 @@ def run_efficiency_branch(
         "prompt_audit_violations": prompt_audit_violations,
         "decisions_total": total_n,
         "correct_total": total_ok,
+        "malformed_count": malformed_count,
         "overall_accuracy": round(total_ok / total_n, 4) if total_n else 0.0,
         "repeat_accuracy": (
-            round(sum(1 for r in repeats if r["succeeded"]) / len(repeats), 4)
+            round(sum(1 for r in repeats if r["model_credited_succeeded"]) / len(repeats), 4)
             if repeats
             else 0.0
         ),
         "stale_rule_error_rate": (
-            round(sum(1 for r in traps if not r["succeeded"]) / len(traps), 4)
+            round(sum(1 for r in traps if not r["model_credited_succeeded"]) / len(traps), 4)
             if traps
             else 0.0
         ),
@@ -1003,6 +1260,7 @@ def run_efficiency_branch(
         "receipts_digest": hashlib.sha256(
             json.dumps(receipts, sort_keys=True).encode()
         ).hexdigest(),
+        "custody_branch_entry": custody_branch_entry,
     }
 
 
@@ -1154,8 +1412,10 @@ def run_gi_v04_3_suite(
     arms: Sequence[str] = GI_V04_2_ARMS,
     branch_order: Sequence[str] = ("adaptation", "efficiency"),
     law_polarity: str = "normal",
+    plan_id: str = "gi-v04-3-adaptation-efficiency-v1",
+    claim_status: str = "exploratory_pilot_only",
 ) -> dict[str, Any]:
-    """Run GI-v0.4.3 Adaptation + Efficiency across seeds and arms with clean closeout."""
+    """Run GI-v0.4.3 Adaptation + Efficiency across seeds and arms with plan-bound custody."""
 
     if law_polarity not in ("normal", "inverted"):
         raise ValueError(f"unsupported law_polarity: {law_polarity!r}")
@@ -1163,8 +1423,26 @@ def run_gi_v04_3_suite(
     backend: GIV04LLMBackend = llm_backend or AdaptiveMockLLMBackend()
     custody_dir.mkdir(parents=True, exist_ok=True)
 
+    canonical_branches: list[str] = []
+    if "adaptation" in branch_order:
+        canonical_branches.extend(f"adaptation_{reg}" for reg in ADAPTATION_REGIMES)
+    if "efficiency" in branch_order:
+        canonical_branches.append("efficiency")
+
+    plan = FrozenExperimentPlan(
+        plan_id=plan_id,
+        seeds=tuple(seeds),
+        arms=tuple(arms),
+        branches=tuple(canonical_branches),
+        expected_transfer_pairs=(),
+        expected_schema_levels=("G1",),
+        law_polarity=law_polarity,
+        executor_id=backend.model_id,
+    )
+
     adp_by_arm: dict[str, list[dict[str, Any]]] = {a: [] for a in arms}
     eff_by_arm: dict[str, list[dict[str, Any]]] = {a: [] for a in arms}
+    seed_manifest_entries: dict[str, Any] = {}
     m5_setup_ms_total = 0.0
     m5_setup_calls_total = 0
     all_audits_passed = True
@@ -1175,12 +1453,15 @@ def run_gi_v04_3_suite(
         memories, setup_meta = prepare_arm_memories(source_ledger=ledger, arms=arms)
         m5_setup_ms_total += float(setup_meta["m5_setup_latency_ms"])
         m5_setup_calls_total += int(setup_meta["m5_setup_calls"])
+        arm_manifest_entries: dict[str, Any] = {}
 
         for arm_id in arms:
-            snap_dir = custody_dir / f"seed_{seed}" / arm_id / "snapshot"
+            arm_dir = custody_dir / f"seed_{seed}" / arm_id
+            snap_dir = arm_dir / "snapshot"
             snap_dir.mkdir(parents=True, exist_ok=True)
+            receipts_dir = arm_dir / "receipts"
             snap_path = snap_dir / "snapshot.json"
-            freeze_post_g2_snapshot(
+            snap = freeze_post_g2_snapshot(
                 world=world,
                 arm_id=arm_id,
                 source_ledger=ledger,
@@ -1188,6 +1469,7 @@ def run_gi_v04_3_suite(
                 snapshot_path=snap_path,
                 memory_override=memories[arm_id],
             )
+            branch_entries: dict[str, Any] = {}
             for branch in branch_order:
                 if branch == "adaptation":
                     res = run_adaptation_branch(
@@ -1195,9 +1477,14 @@ def run_gi_v04_3_suite(
                         arm_id=arm_id,
                         snapshot_path=snap_path,
                         llm_backend=backend,
+                        receipts_dir=receipts_dir,
                     )
                     all_audits_passed = all_audits_passed and res["pre_call_audit_passed"]
                     adp_by_arm[arm_id].append(res)
+                    for reg in ADAPTATION_REGIMES:
+                        b_entry = res["regimes"][reg]["custody_branch_entry"]
+                        if b_entry is not None:
+                            branch_entries[f"adaptation_{reg}"] = b_entry
                 elif branch == "efficiency":
                     res = run_efficiency_branch(
                         world=world,
@@ -1205,9 +1492,37 @@ def run_gi_v04_3_suite(
                         arm_id=arm_id,
                         snapshot_path=snap_path,
                         llm_backend=backend,
+                        receipts_dir=receipts_dir,
                     )
                     all_audits_passed = all_audits_passed and res["pre_call_audit_passed"]
                     eff_by_arm[arm_id].append(res)
+                    if res["custody_branch_entry"] is not None:
+                        branch_entries["efficiency"] = res["custody_branch_entry"]
+
+            arm_manifest_entries[arm_id] = {
+                "arm_id": arm_id,
+                "snapshot_path": str(snap_path),
+                "memory_sha256": str(snap["memory_sha256"]),
+                "branches": branch_entries,
+            }
+
+        seed_manifest_entries[str(seed)] = {
+            "world_id": world.world_id,
+            "arms": arm_manifest_entries,
+        }
+
+    attach_relative_custody_paths(seed_manifest_entries, custody_dir)
+    manifest = {
+        "schema": GI_V04_MANIFEST_SCHEMA,
+        "rules_version": GI_V04_RULES_VERSION,
+        "plan_id": plan.plan_id,
+        "plan_sha256": plan.sha256(),
+        "python_version": plan.python_version,
+        "seeds": seed_manifest_entries,
+    }
+    manifest_path = custody_dir / "gi-v04-manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    verification = verify_gi_v04_manifest(manifest_path, plan)
 
     # Aggregate Semantic Gain (Adaptation + Efficiency accuracy/trap avoidance)
     semantic_summary: dict[str, Any] = {}
@@ -1225,10 +1540,28 @@ def run_gi_v04_3_suite(
             if r["regimes"]["single_family_shift"]["trials_to_recovery"] is not None
         ]
         fa_noisy = [r["regimes"]["noisy_stable"]["false_alarm_rate"] for r in adp_runs]
+        fa_noisy_count = sum(r["regimes"]["noisy_stable"]["false_alarm_count"] for r in adp_runs)
+        fa_active_m5_opps = sum(r["regimes"]["noisy_stable"]["active_m5_count"] for r in adp_runs)
+        fa_tested_fam_opps = sum(
+            r["regimes"]["noisy_stable"]["tested_families_count"] for r in adp_runs
+        )
+        fa_noise_flips = sum(
+            r["regimes"]["noisy_stable"]["noise_flip_trials_count"] for r in adp_runs
+        )
         collateral = [
             r["regimes"]["single_family_shift"]["collateral_impact_intact_error_rate"]
             for r in adp_runs
         ]
+        intact_errors_tot = sum(
+            r["regimes"]["single_family_shift"]["intact_errors_total"] for r in adp_runs
+        )
+        intact_decisions_tot = sum(
+            r["regimes"]["single_family_shift"]["intact_decisions_total"] for r in adp_runs
+        )
+        adp_malformed_tot = sum(
+            sum(r["regimes"][reg]["malformed_count"] for reg in ADAPTATION_REGIMES)
+            for r in adp_runs
+        )
         adp_acc = [
             sum(r["regimes"][reg]["accuracy"] for reg in ADAPTATION_REGIMES)
             / len(ADAPTATION_REGIMES)
@@ -1238,6 +1571,7 @@ def run_gi_v04_3_suite(
         # Efficiency aggregates
         eff_dec = sum(r["decisions_total"] for r in eff_runs)
         eff_ok = sum(r["correct_total"] for r in eff_runs)
+        eff_malformed = sum(r["malformed_count"] for r in eff_runs)
         eff_acc = round(eff_ok / eff_dec, 4) if eff_dec else 0.0
         eff_rep_acc = (
             round(sum(r["repeat_accuracy"] for r in eff_runs) / len(eff_runs), 4)
@@ -1267,22 +1601,31 @@ def run_gi_v04_3_suite(
                 "mean_trials_to_recovery": (
                     round(sum(rec_trials) / len(rec_trials), 4) if rec_trials else None
                 ),
+                "noisy_false_alarm_count": fa_noisy_count,
+                "noisy_active_m5_opportunities": fa_active_m5_opps,
+                "noisy_tested_family_opportunities": fa_tested_fam_opps,
+                "noisy_flip_trials_total": fa_noise_flips,
                 "noisy_false_alarm_rate": (
                     round(sum(fa_noisy) / len(fa_noisy), 4) if fa_noisy else 0.0
                 ),
+                "intact_errors_total": intact_errors_tot,
+                "intact_decisions_total": intact_decisions_tot,
                 "collateral_impact_intact_error_rate": (
                     round(sum(collateral) / len(collateral), 4) if collateral else 0.0
                 ),
+                "malformed_count": adp_malformed_tot,
             },
             "efficiency_semantic": {
                 "overall_accuracy": eff_acc,
                 "repeat_accuracy": eff_rep_acc,
                 "stale_rule_error_rate": eff_stale_err,
+                "malformed_count": eff_malformed,
             },
         }
         economic_raw[arm_id] = {
             "decisions_total": eff_dec,
             "correct_total": eff_ok,
+            "malformed_count": eff_malformed,
             "accuracy": eff_acc,
             "system1_offload_ratio": offload_ratio,
             "llm_calls": eff_calls,
@@ -1331,12 +1674,16 @@ def run_gi_v04_3_suite(
 
     closeout = {
         "stage": "GI-v0.4.3",
-        "claim_status": "exploratory_pilot_only",
+        "plan_id": plan.plan_id,
+        "plan_sha256": plan.sha256(),
+        "claim_status": claim_status,
         "law_polarity": law_polarity,
         "model_id": backend.model_id,
         "seeds": list(seeds),
         "arms": list(arms),
         "branch_order": list(branch_order),
+        "manifest_path": str(manifest_path),
+        "custody_verification": verification,
         "pre_call_audits_passed": all_audits_passed,
         "semantic_gain": semantic_summary,
         "economic_gain": economic_summary,
@@ -1363,27 +1710,56 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--custody-dir", type=Path, required=True)
     parser.add_argument("--offline-mock", action="store_true")
+    parser.add_argument("--endpoint", default=os.environ.get("GI_V04_LLM_ENDPOINT", ""))
+    parser.add_argument("--model", default="gemma-4-12b-it")
+    parser.add_argument("--seeds", default="", help="Optional comma-separated seed integers.")
     parser.add_argument(
         "--law-polarity",
         choices=("normal", "inverted"),
         default="normal",
     )
+    parser.add_argument("--plan-id", default="gi-v04-3-adaptation-efficiency-v1")
+    parser.add_argument("--claim-status", default="exploratory_pilot_only")
+    parser.add_argument("--max-tokens", type=int, default=64)
+    parser.add_argument("--timeout-sec", type=float, default=240.0)
     args = parser.parse_args(argv)
 
-    if not args.offline_mock:
-        raise SystemExit("Pass --offline-mock for local offline verification (zero GPU).")
+    seeds = (
+        tuple(int(s.strip()) for s in args.seeds.split(",") if s.strip())
+        if args.seeds.strip()
+        else GI_V04_2_PILOT_SEEDS
+    )
+    if args.offline_mock:
+        backend: GIV04LLMBackend = AdaptiveMockLLMBackend()
+    else:
+        if not args.endpoint:
+            raise SystemExit(
+                "Pass --offline-mock for offline verification or --endpoint for live execution."
+            )
+        backend = OpenAICompatTransferBackend(
+            endpoint=args.endpoint,
+            model_id=args.model,
+            timeout_sec=args.timeout_sec,
+            max_tokens=args.max_tokens,
+            disable_thinking=True,
+        )
 
     report = run_gi_v04_3_suite(
         custody_dir=args.custody_dir,
-        llm_backend=AdaptiveMockLLMBackend(),
+        llm_backend=backend,
+        seeds=seeds,
         law_polarity=args.law_polarity,
+        plan_id=args.plan_id,
+        claim_status=args.claim_status,
     )
     print(
         json.dumps(
             {
                 "stage": report["stage"],
+                "plan_id": report["plan_id"],
                 "claim_status": report["claim_status"],
                 "law_polarity": report["law_polarity"],
+                "custody_verified": report["custody_verification"]["verified"],
                 "pre_call_audits_passed": report["pre_call_audits_passed"],
                 "semantic_gain": report["semantic_gain"],
                 "economic_gain": {
@@ -1408,7 +1784,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             indent=2,
         )
     )
-    return 0
+    return 0 if report["custody_verification"]["verified"] else 1
 
 
 if __name__ == "__main__":

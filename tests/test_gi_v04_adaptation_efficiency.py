@@ -433,3 +433,178 @@ def test_gi_v04_3_suite_supports_inverted_law_polarity(tmp_path: Path) -> None:
         )
 
 
+def test_post_suspension_prompt_excludes_only_session_falsified_action_leaving_3_untried(
+    tmp_path: Path,
+) -> None:
+    """Regression test: suspending M5 must NOT inherit pre-shift G1-G2 falsified_actions."""
+
+    from resonance_world.experimental_runtime.gi_v04_arena import resolve_shifted_cache_action
+    from resonance_world.experimental_runtime.gi_v04_transfer import LLMCallResult
+
+    class _SpyBackend(AdaptiveMockLLMBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.suspended_prompts: list[str] = []
+
+        def complete(self, *, prompt: str, allowed_actions, seed: int):  # type: ignore[override]
+            if "[SUSPENDED_M5_PRINCIPLES]" in prompt:
+                self.suspended_prompts.append(prompt)
+            return super().complete(prompt=prompt, allowed_actions=allowed_actions, seed=seed)
+
+    world = build_gi_v04_world(seed=20270501, law_polarity="normal")
+    ledger = build_neutral_source_ledger(world)
+    memories, _ = prepare_arm_memories(source_ledger=ledger, arms=("A9_ABSTRACT_PRINCIPLES",))
+    # Confirm snapshot starts with 3 pre-shift falsified_actions on p-0003
+    p_cache = next(
+        p
+        for p in memories["A9_ABSTRACT_PRINCIPLES"].m5_principles
+        if "ttl_expiry=>origin_miss_burst" in p["failure_pattern"]
+    )
+    assert len(p_cache["falsified_actions"]) == 3
+
+    sdir = tmp_path / "post_susp"
+    sdir.mkdir(parents=True, exist_ok=True)
+    snap = sdir / "snapshot.json"
+    freeze_post_g2_snapshot(
+        world=world,
+        arm_id="A9_ABSTRACT_PRINCIPLES",
+        source_ledger=ledger,
+        store_path=sdir / "kernel.sqlite",
+        snapshot_path=snap,
+        memory_override=memories["A9_ABSTRACT_PRINCIPLES"],
+    )
+
+    spy = _SpyBackend()
+    res = run_adaptation_branch(
+        world=world,
+        arm_id="A9_ABSTRACT_PRINCIPLES",
+        snapshot_path=snap,
+        llm_backend=spy,
+        falsification_threshold=2,
+        regimes=("single_family_shift",),
+    )
+    assert res["pre_call_audit_passed"] is True
+    assert spy.suspended_prompts, "Expected at least one post-suspension prompt"
+
+    first_post = spy.suspended_prompts[0]
+    susp_line = next(ln for ln in first_post.splitlines() if ln.startswith("- SUSPENDED p-"))
+    assert "falsified_actions=['stale_while_revalidate']" in susp_line
+    assert "untried_actions=[]" not in susp_line
+    shifted_opt = resolve_shifted_cache_action(20270501, "normal")
+    untried_seg = susp_line.split("untried_actions=", 1)[1]
+    assert f"'{shifted_opt}'" in untried_seg
+
+    # Also verify malformed responses are never credited and do not corrupt M5 suspension
+    class _AlwaysMalformedBackend:
+        model_id = "mock-malformed-v04"
+
+        def complete(self, *, prompt: str, allowed_actions, seed: int) -> LLMCallResult:
+            del prompt, allowed_actions, seed
+            return LLMCallResult(
+                action=None,
+                raw_text="NOT_AN_ACTION",
+                model_id=self.model_id,
+                input_tokens=50,
+                output_tokens=4,
+                latency_ms=1.0,
+                malformed=True,
+            )
+
+    sdir_mal = tmp_path / "malformed"
+    sdir_mal.mkdir(parents=True, exist_ok=True)
+    snap_mal = sdir_mal / "snapshot.json"
+    freeze_post_g2_snapshot(
+        world=world,
+        arm_id="A9_ABSTRACT_PRINCIPLES",
+        source_ledger=ledger,
+        store_path=sdir_mal / "kernel.sqlite",
+        snapshot_path=snap_mal,
+        memory_override=memories["A9_ABSTRACT_PRINCIPLES"],
+    )
+    mal_adp = run_adaptation_branch(
+        world=world,
+        arm_id="A9_ABSTRACT_PRINCIPLES",
+        snapshot_path=snap_mal,
+        llm_backend=_AlwaysMalformedBackend(),
+        regimes=("noisy_stable",),
+    )
+    ns = mal_adp["regimes"]["noisy_stable"]
+    assert ns["malformed_count"] == ns["trials_total"]
+    assert ns["accuracy"] == 0.0
+    assert ns["false_alarm_count"] == 0
+
+    mal_eff = run_efficiency_branch(
+        world=world,
+        source_ledger=ledger,
+        arm_id="RAW_HISTORY_LLM",
+        snapshot_path=snap_mal,
+        llm_backend=_AlwaysMalformedBackend(),
+    )
+    assert mal_eff["malformed_count"] == mal_eff["decisions_total"]
+    assert mal_eff["overall_accuracy"] == 0.0
+
+
+def test_track_b_plan_bound_custody_manifest_and_tamper_detection(tmp_path: Path) -> None:
+    """run_gi_v04_3_suite writes a plan-bound manifest verified by verify_gi_v04_manifest."""
+
+    import json
+
+    from resonance_world.experimental_runtime.gi_v04_arena import (
+        FrozenExperimentPlan,
+        verify_gi_v04_manifest,
+    )
+
+    cdir = tmp_path / "track_b_custody"
+    report = run_gi_v04_3_suite(
+        custody_dir=cdir,
+        llm_backend=AdaptiveMockLLMBackend(),
+        seeds=(20270501,),
+        arms=("A9_ABSTRACT_PRINCIPLES", "RAW_HISTORY_LLM"),
+        law_polarity="normal",
+        plan_id="gi-v04-3-custody-test",
+        claim_status="candidate_confirmatory_pending_independent_review",
+    )
+    assert report["plan_id"] == "gi-v04-3-custody-test"
+    assert report["claim_status"] == "candidate_confirmatory_pending_independent_review"
+    assert report["custody_verification"]["verified"] is True
+    assert report["custody_verification"]["legacy_telemetry_events"] == 0
+
+    # H4 explicit denominators reported transparently
+    a9_adp = report["semantic_gain"]["A9_ABSTRACT_PRINCIPLES"]["adaptation"]
+    assert a9_adp["noisy_false_alarm_count"] == 0
+    assert a9_adp["noisy_active_m5_opportunities"] == 4
+    assert a9_adp["noisy_tested_family_opportunities"] == 3
+    assert a9_adp["intact_decisions_total"] == 4
+
+    manifest_path = cdir / "gi-v04-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    b_entry = manifest["seeds"]["20270501"]["arms"]["A9_ABSTRACT_PRINCIPLES"]["branches"][
+        "efficiency"
+    ]
+    rpath = cdir / b_entry["receipts_jsonl_rel"]
+    lines = rpath.read_text(encoding="utf-8").splitlines()
+    rec0 = json.loads(lines[0])
+    rec0["input_tokens"] = int(rec0["input_tokens"]) + 77
+    rpath.write_text("\n".join([json.dumps(rec0, sort_keys=True), *lines[1:]]) + "\n", "utf-8")
+
+    plan = FrozenExperimentPlan(
+        plan_id="gi-v04-3-custody-test",
+        seeds=(20270501,),
+        arms=("A9_ABSTRACT_PRINCIPLES", "RAW_HISTORY_LLM"),
+        branches=(
+            "adaptation_stable",
+            "adaptation_noisy_stable",
+            "adaptation_single_family_shift",
+            "efficiency",
+        ),
+        expected_transfer_pairs=(),
+        expected_schema_levels=("G1",),
+        law_polarity="normal",
+        executor_id="mock-transfer-llm-v04",
+    )
+    bad = verify_gi_v04_manifest(manifest_path, plan)
+    assert bad["verified"] is False
+    assert any("input_tokens" in m for m in bad["mismatches"]), bad
+
+
+
