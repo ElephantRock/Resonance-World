@@ -21,6 +21,7 @@ from resonance_world.experimental_runtime.gi_v04_m5 import (
 from resonance_world.experimental_runtime.gi_v04_transfer import (
     GI_V04_2_ARMS,
     GI_V04_2_EXPECTED_PAIRS,
+    GI_V04_CONFIRMATORY_ARMS,
     MockTransferLLMBackend,
     OpenAICompatTransferBackend,
     audit_transfer_prompts_before_call,
@@ -436,3 +437,74 @@ def test_openai_compat_backend_disable_thinking_and_strip_tags() -> None:
     assert strip_v04_thinking_tags("<think>I should pick scale_pool because") == ""
     act_unclosed, bad_unclosed = parse_v04_action("<think>I should pick scale_pool because")
     assert act_unclosed is None and bad_unclosed is True
+
+
+def test_a9_no_exemplars_strips_observed_examples_and_passes_audit_and_custody(
+    tmp_path: Path,
+) -> None:
+    """A9_NO_EXEMPLARS keeps M5 principles + excluded_if and strips observed_examples."""
+
+    assert "A9_NO_EXEMPLARS" in GI_V04_CONFIRMATORY_ARMS
+    assert len(GI_V04_CONFIRMATORY_ARMS) == len(GI_V04_2_ARMS) + 1
+
+    world = build_gi_v04_world(seed=20270401, law_polarity="normal")
+    ledger = build_neutral_source_ledger(world)
+    memories, _ = prepare_arm_memories(source_ledger=ledger, arms=GI_V04_CONFIRMATORY_ARMS)
+
+    no_ex_mem = memories["A9_NO_EXEMPLARS"]
+    assert len(no_ex_mem.m5_principles) == 4
+    for p in no_ex_mem.m5_principles:
+        assert p["status"] == "active"
+        assert "observed_symptoms" not in p
+
+    prompt_full = build_transfer_prompt(
+        arm_id="A9_ABSTRACT_PRINCIPLES",
+        report=world.transfer_cases[0],
+        memory=memories["A9_ABSTRACT_PRINCIPLES"],
+    )
+    prompt_no_ex = build_transfer_prompt(
+        arm_id="A9_NO_EXEMPLARS",
+        report=world.transfer_cases[0],
+        memory=no_ex_mem,
+    )
+    assert "observed_examples=" in prompt_full
+    assert "observed_examples=" not in prompt_no_ex
+    assert "excluded_if=['concurrency_up=>wait_up,throughput_down']" in prompt_no_ex
+    assert "excluded_if=['concurrency_up=>throughput_up,wait_down']" in prompt_no_ex
+    assert "verified_action=" in prompt_no_ex
+    assert "failed_actions=[" in prompt_no_ex
+    assert len(prompt_no_ex) < len(prompt_full)
+    for cls_label in ACTION_CLASS_MAP:
+        assert cls_label not in prompt_no_ex
+
+    clean = audit_transfer_prompts_before_call(
+        world=world, source_ledger=ledger, memories=memories
+    )
+    assert clean["passed"] is True, clean
+
+    # Injecting observed_symptoms back into A9_NO_EXEMPLARS must fail pre-call audit
+    poisoned = dict(memories)
+    bad_mem = ArmMemoryState.from_dict(no_ex_mem.to_dict())
+    bad_mem.m5_principles[0]["observed_symptoms"] = ["leaked exemplar"]
+    poisoned["A9_NO_EXEMPLARS"] = bad_mem
+    audit_bad = audit_transfer_prompts_before_call(
+        world=world, source_ledger=ledger, memories=poisoned
+    )
+    assert audit_bad["passed"] is False
+    assert any("observed_symptoms leaked" in v for v in audit_bad["violations"])
+
+    # End-to-end 8-arm confirmatory mock run with custody verification
+    report = run_gi_v04_2_transfer_pilot(
+        custody_dir=tmp_path / "confirmatory-mock",
+        llm_backend=MockTransferLLMBackend(),
+        seeds=(20270401,),
+        arms=GI_V04_CONFIRMATORY_ARMS,
+        plan_id="gi-v04-confirmatory-no-exemplars-test",
+    )
+    assert report["pre_call_audits_passed"] is True
+    assert report["custody_verification"]["verified"] is True, report["custody_verification"]
+    assert "A9_NO_EXEMPLARS" in report["paired_discordance_vs_a9"]
+    no_ex_sum = report["arm_summaries"]["A9_NO_EXEMPLARS"]
+    assert no_ex_sum["pair_both_correct_rate"] == 1.0
+    assert no_ex_sum["cost"]["m5_usage_rate"] == 1.0
+    assert no_ex_sum["cost"]["m5_prompt_coverage_rate"] == 1.0
