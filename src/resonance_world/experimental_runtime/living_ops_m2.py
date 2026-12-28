@@ -176,6 +176,70 @@ def _escaped_claim_id(arm: str, seq: int) -> str:
     return f"{CLAIM_NAMESPACE_PREFIX}{arm.lower()}:{seq}"
 
 
+EDGE_STATUSES: frozenset[str] = frozenset({"active", "suspended", "invalidated"})
+
+
+@dataclass
+class EdgeLifecycleState:
+    """Mutable lifecycle metadata for one directed ``(source_pair -> target_pair)`` edge."""
+
+    source_pair: tuple[str, str]
+    target_pair: tuple[str, str]
+    status: str = "active"  # "active", "suspended", or "invalidated"
+    version: int = 1
+    consecutive_failures: int = 0
+    total_successes: int = 0
+    total_failures: int = 0
+    suspension_count: int = 0
+    effective_threshold: int = 2
+    first_seen_seq: int = 0
+    last_verified_seq: int = 0
+    last_verified_generation: int = 0
+    last_reason: str = "ingested"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_pair": list(self.source_pair),
+            "target_pair": list(self.target_pair),
+            "status": self.status,
+            "version": self.version,
+            "consecutive_failures": self.consecutive_failures,
+            "total_successes": self.total_successes,
+            "total_failures": self.total_failures,
+            "suspension_count": self.suspension_count,
+            "effective_threshold": self.effective_threshold,
+            "first_seen_seq": self.first_seen_seq,
+            "last_verified_seq": self.last_verified_seq,
+            "last_verified_generation": self.last_verified_generation,
+            "last_reason": self.last_reason,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> EdgeLifecycleState:
+        sp = tuple(str(x) for x in data["source_pair"])
+        tp = tuple(str(x) for x in data["target_pair"])
+        if len(sp) != 2 or len(tp) != 2:
+            raise ValueError("source_pair and target_pair must have length 2")
+        status = str(data["status"])
+        if status not in EDGE_STATUSES:
+            raise ValueError(f"unsupported edge status: {status!r}")
+        return cls(
+            source_pair=(sp[0], sp[1]),
+            target_pair=(tp[0], tp[1]),
+            status=status,
+            version=int(data["version"]),
+            consecutive_failures=int(data["consecutive_failures"]),
+            total_successes=int(data["total_successes"]),
+            total_failures=int(data["total_failures"]),
+            suspension_count=int(data["suspension_count"]),
+            effective_threshold=int(data["effective_threshold"]),
+            first_seen_seq=int(data["first_seen_seq"]),
+            last_verified_seq=int(data["last_verified_seq"]),
+            last_verified_generation=int(data["last_verified_generation"]),
+            last_reason=str(data.get("last_reason", "")),
+        )
+
+
 class EvidenceTopologyGraph:
     """Self-contained topology-aware retrieval adapter for Tier 1 Lab Mode.
 
@@ -184,12 +248,74 @@ class EvidenceTopologyGraph:
     evaluator truth. Designed so a future Tier 2 ``Resonance-ContextGraph``
     v0.1.0 backend can implement the exact same ``retrieve(task, budget)``
     protocol without crossing the production ``observer-only`` boundary.
+
+    Supports M4-aligned edge lifecycle transitions (``active -> suspended``
+    after ``falsification_threshold`` consecutive failures, terminal
+    ``invalidated`` for decommissioned links, optional escalating reinstatement
+    threshold, and optional ``auto_supersede_on_new_target``) while preserving
+    100% backward-compatible behavior for callers that never invoke lifecycle
+    updates.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        falsification_threshold: int = 2,
+        escalating_threshold_cap: int | None = None,
+        auto_supersede_on_new_target: bool = False,
+    ) -> None:
+        if falsification_threshold < 1:
+            raise ValueError("falsification_threshold must be >= 1")
+        if (
+            escalating_threshold_cap is not None
+            and escalating_threshold_cap < falsification_threshold
+        ):
+            raise ValueError("escalating_threshold_cap must be >= falsification_threshold")
+        self._falsification_threshold = falsification_threshold
+        self._escalating_threshold_cap = escalating_threshold_cap
+        self._auto_supersede_on_new_target = auto_supersede_on_new_target
         self._claims: list[GraphEvidenceClaim] = []
         self._adj: dict[str, set[str]] = {}
         self._pair_to_targets: dict[tuple[str, str], list[GraphEvidenceClaim]] = {}
+        self._edge_states: dict[tuple[tuple[str, str], tuple[str, str]], EdgeLifecycleState] = {}
+        self._lifecycle_events: list[dict[str, Any]] = []
+
+    def _rebuild_adjacency(self) -> None:
+        """Rebuild undirected 2-hop adjacency strictly from ``active`` edges."""
+
+        adj: dict[str, set[str]] = {}
+        for (source_pair, target_pair), st in self._edge_states.items():
+            if st.status != "active":
+                continue
+            for src in source_pair:
+                for dst in target_pair:
+                    if src != dst:
+                        adj.setdefault(src, set()).add(dst)
+                        adj.setdefault(dst, set()).add(src)
+        self._adj = adj
+
+    def _record_lifecycle_event(
+        self,
+        *,
+        kind: str,
+        state: EdgeLifecycleState,
+        from_status: str,
+        reason: str,
+    ) -> None:
+        self._lifecycle_events.append(
+            {
+                "event_seq": len(self._lifecycle_events),
+                "kind": kind,
+                "source_pair": list(state.source_pair),
+                "target_pair": list(state.target_pair),
+                "from_status": from_status,
+                "to_status": state.status,
+                "version": state.version,
+                "consecutive_failures": state.consecutive_failures,
+                "effective_threshold": state.effective_threshold,
+                "reason": reason,
+            }
+        )
 
     def ingest(self, claim: GraphEvidenceClaim) -> None:
         if not claim.claim_id.startswith(CLAIM_NAMESPACE_PREFIX):
@@ -198,12 +324,259 @@ class EvidenceTopologyGraph:
             )
         self._claims.append(claim)
         if claim.kind == "dep_edge" and claim.target_pair is not None:
-            for src in claim.source_pair:
-                for dst in claim.target_pair:
-                    if src != dst:
-                        self._adj.setdefault(src, set()).add(dst)
-                        self._adj.setdefault(dst, set()).add(src)
             self._pair_to_targets.setdefault(claim.source_pair, []).append(claim)
+            edge_key = (claim.source_pair, claim.target_pair)
+            st = self._edge_states.get(edge_key)
+            if st is None:
+                st = EdgeLifecycleState(
+                    source_pair=claim.source_pair,
+                    target_pair=claim.target_pair,
+                    status="active",
+                    version=1,
+                    total_successes=1 if claim.succeeded else 0,
+                    total_failures=0 if claim.succeeded else 1,
+                    effective_threshold=self._falsification_threshold,
+                    first_seen_seq=claim.seq,
+                    last_verified_seq=claim.seq,
+                    last_verified_generation=claim.generation,
+                    last_reason="ingested",
+                )
+                self._edge_states[edge_key] = st
+            elif st.status == "active":
+                if claim.succeeded:
+                    st.consecutive_failures = 0
+                    st.total_successes += 1
+                    st.last_verified_seq = claim.seq
+                    st.last_verified_generation = claim.generation
+                else:
+                    st.total_failures += 1
+            elif st.status == "suspended" and claim.succeeded:
+                # Fresh positive evidence reinstates a suspended edge (with optional escalation)
+                from_s = st.status
+                st.status = "active"
+                st.version += 1
+                st.consecutive_failures = 0
+                st.total_successes += 1
+                st.last_verified_seq = claim.seq
+                st.last_verified_generation = claim.generation
+                if self._escalating_threshold_cap is not None:
+                    st.effective_threshold = min(
+                        self._escalating_threshold_cap,
+                        st.effective_threshold + 1,
+                    )
+                st.last_reason = "reinstated_by_positive_dep_edge"
+                self._record_lifecycle_event(
+                    kind="edge_reinstated",
+                    state=st,
+                    from_status=from_s,
+                    reason=st.last_reason,
+                )
+            # Note: permanently "invalidated" edges are never silently reactivated by ingest().
+
+            if self._auto_supersede_on_new_target and claim.succeeded and st.status == "active":
+                for (sp, tp), other in self._edge_states.items():
+                    if (
+                        sp == claim.source_pair
+                        and tp != claim.target_pair
+                        and other.status == "active"
+                    ):
+                        from_s = other.status
+                        other.status = "suspended"
+                        other.version += 1
+                        other.suspension_count += 1
+                        other.last_reason = "superseded_by_new_dep_edge"
+                        self._record_lifecycle_event(
+                            kind="edge_suspended",
+                            state=other,
+                            from_status=from_s,
+                            reason=other.last_reason,
+                        )
+            self._rebuild_adjacency()
+
+    def record_edge_outcome(
+        self,
+        source_pair: tuple[str, str],
+        target_pair: tuple[str, str],
+        *,
+        succeeded: bool,
+        generation: int = 0,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Update an edge's lifecycle from strictly public binary outcome feedback."""
+
+        edge_key = (source_pair, target_pair)
+        st = self._edge_states.get(edge_key)
+        if st is None:
+            raise KeyError(f"unknown dependency edge: {source_pair!r} -> {target_pair!r}")
+
+        transitioned = False
+        from_s = st.status
+        if succeeded:
+            st.consecutive_failures = 0
+            st.total_successes += 1
+            if generation > 0:
+                st.last_verified_generation = generation
+            if st.status == "suspended":
+                st.status = "active"
+                st.version += 1
+                if self._escalating_threshold_cap is not None:
+                    st.effective_threshold = min(
+                        self._escalating_threshold_cap,
+                        st.effective_threshold + 1,
+                    )
+                st.last_reason = reason or "reverified_by_positive_outcome"
+                transitioned = True
+                self._record_lifecycle_event(
+                    kind="edge_reinstated",
+                    state=st,
+                    from_status=from_s,
+                    reason=st.last_reason,
+                )
+                self._rebuild_adjacency()
+        else:
+            st.total_failures += 1
+            if st.status == "active":
+                st.consecutive_failures += 1
+                if st.consecutive_failures >= st.effective_threshold:
+                    st.status = "suspended"
+                    st.version += 1
+                    st.suspension_count += 1
+                    st.last_reason = reason or "consecutive_falsifications"
+                    transitioned = True
+                    self._record_lifecycle_event(
+                        kind="edge_suspended",
+                        state=st,
+                        from_status=from_s,
+                        reason=st.last_reason,
+                    )
+                    self._rebuild_adjacency()
+
+        return {
+            "transitioned": transitioned,
+            "from_status": from_s,
+            "to_status": st.status,
+            "edge": st.to_dict(),
+        }
+
+    def suspend_edge(
+        self,
+        source_pair: tuple[str, str],
+        target_pair: tuple[str, str],
+        *,
+        reason: str = "manual_suspension",
+    ) -> bool:
+        """Reversibly suspend an active dependency edge and prune it from active adjacency."""
+
+        st = self._edge_states.get((source_pair, target_pair))
+        if st is None or st.status != "active":
+            return False
+        from_s = st.status
+        st.status = "suspended"
+        st.version += 1
+        st.suspension_count += 1
+        st.last_reason = reason
+        self._record_lifecycle_event(
+            kind="edge_suspended", state=st, from_status=from_s, reason=reason
+        )
+        self._rebuild_adjacency()
+        return True
+
+    def invalidate_edge(
+        self,
+        source_pair: tuple[str, str],
+        target_pair: tuple[str, str],
+        *,
+        reason: str = "topology_drift_decommissioned",
+    ) -> bool:
+        """Permanently invalidate an obsolete edge so stale ingest cannot reactivate it."""
+
+        st = self._edge_states.get((source_pair, target_pair))
+        if st is None or st.status == "invalidated":
+            return False
+        from_s = st.status
+        st.status = "invalidated"
+        st.version += 1
+        st.last_reason = reason
+        self._record_lifecycle_event(
+            kind="edge_invalidated", state=st, from_status=from_s, reason=reason
+        )
+        self._rebuild_adjacency()
+        return True
+
+    def reinstate_edge(
+        self,
+        source_pair: tuple[str, str],
+        target_pair: tuple[str, str],
+        *,
+        generation: int = 0,
+        reason: str = "explicit_reinstatement",
+    ) -> bool:
+        """Explicitly reactivate a suspended or invalidated edge with a version bump."""
+
+        st = self._edge_states.get((source_pair, target_pair))
+        if st is None or st.status == "active":
+            return False
+        from_s = st.status
+        st.status = "active"
+        st.version += 1
+        st.consecutive_failures = 0
+        if generation > 0:
+            st.last_verified_generation = generation
+        if self._escalating_threshold_cap is not None:
+            st.effective_threshold = min(
+                self._escalating_threshold_cap,
+                st.effective_threshold + 1,
+            )
+        st.last_reason = reason
+        self._record_lifecycle_event(
+            kind="edge_reinstated", state=st, from_status=from_s, reason=reason
+        )
+        self._rebuild_adjacency()
+        return True
+
+    def edge_state(
+        self, source_pair: tuple[str, str], target_pair: tuple[str, str]
+    ) -> dict[str, Any] | None:
+        st = self._edge_states.get((source_pair, target_pair))
+        return st.to_dict() if st is not None else None
+
+    def active_edges(self) -> tuple[tuple[tuple[str, str], tuple[str, str]], ...]:
+        return tuple(sorted(k for k, st in self._edge_states.items() if st.status == "active"))
+
+    def suspended_edges(self) -> tuple[tuple[tuple[str, str], tuple[str, str]], ...]:
+        return tuple(sorted(k for k, st in self._edge_states.items() if st.status == "suspended"))
+
+    def invalidated_edges(self) -> tuple[tuple[tuple[str, str], tuple[str, str]], ...]:
+        return tuple(
+            sorted(k for k, st in self._edge_states.items() if st.status == "invalidated")
+        )
+
+    def lifecycle_events(self) -> tuple[dict[str, Any], ...]:
+        return tuple(dict(ev) for ev in self._lifecycle_events)
+
+    def snapshot_state(self) -> dict[str, Any]:
+        """Return a deterministic JSON-serializable snapshot of edge lifecycle state."""
+
+        return {
+            "falsification_threshold": self._falsification_threshold,
+            "escalating_threshold_cap": self._escalating_threshold_cap,
+            "auto_supersede_on_new_target": self._auto_supersede_on_new_target,
+            "edges": [
+                st.to_dict()
+                for _, st in sorted(self._edge_states.items())
+            ],
+            "lifecycle_events": list(self._lifecycle_events),
+        }
+
+    def restore_state(self, snapshot: Mapping[str, Any]) -> None:
+        """Restore edge lifecycle states & events onto an already-ingested graph."""
+
+        self._edge_states = {}
+        for entry in snapshot.get("edges", []):
+            st = EdgeLifecycleState.from_dict(entry)
+            self._edge_states[(st.source_pair, st.target_pair)] = st
+        self._lifecycle_events = [dict(ev) for ev in snapshot.get("lifecycle_events", [])]
+        self._rebuild_adjacency()
 
     def _reachable_within_hops(self, start_nodes: tuple[str, str], max_hops: int) -> set[str]:
         visited = set(start_nodes)
@@ -230,11 +603,16 @@ class EvidenceTopologyGraph:
             for c in reversed(self._claims)
             if c.kind == "rare_root" and c.source_pair == task.symptom_pair
         ]
-        # 2. Direct dep_edge claims anchored at symptom_pair -> pull linked rare_root.
+        # 2. Direct ACTIVE dep_edge claims anchored at symptom_pair -> pull linked rare_root.
         linked_target_pairs: list[tuple[str, str]] = []
         linked_edges: list[GraphEvidenceClaim] = []
         for edge in reversed(self._pair_to_targets.get(task.symptom_pair, [])):
-            if edge.target_pair is not None and edge.target_pair not in linked_target_pairs:
+            if edge.target_pair is None:
+                continue
+            st = self._edge_states.get((task.symptom_pair, edge.target_pair))
+            if st is not None and st.status != "active":
+                continue
+            if edge.target_pair not in linked_target_pairs:
                 linked_target_pairs.append(edge.target_pair)
                 linked_edges.append(edge)
 
@@ -245,7 +623,7 @@ class EvidenceTopologyGraph:
                     indirect_roots.append(claim)
                     break
 
-        # 3. Fallback 2-hop topology neighborhood if slots remain.
+        # 3. Fallback 2-hop topology neighborhood (active edges only) if slots remain.
         selected: list[GraphEvidenceClaim] = []
         seen_ids: set[str] = set()
         for claim in (*exact_roots, *indirect_roots, *linked_edges):
@@ -711,6 +1089,192 @@ def run_m2_comparison(config: MultiHopConfig | None = None) -> dict[str, Any]:
         "arms": {arm: res.to_dict() for arm, res in results.items()},
         "contextgraph_minus_recency_later": round(cg - rec, 4),
         "contextgraph_minus_flat_later": round(cg - flat, 4),
+    }
+
+
+def run_m2_topology_drift_comparison(
+    *,
+    falsification_threshold: int = 2,
+    escalating_threshold_cap: int = 3,
+    retrieval_budget: int = 4,
+) -> dict[str, Any]:
+    """Offline stress benchmark comparing static vs lifecycle-guarded topology graphs.
+
+    Tests three regimes under identical public evidence streams:
+    - ``noisy_stable``: single transient noise failure on an active edge
+      (verifies 0 false-alarm suspensions).
+    - ``topology_drift``: service ``("edge", "gateway")`` rewires from old root
+      ``("auth", "storage")`` to new root ``("billing", "ledger")`` while intact
+      service ``("router", "queue") -> ("queue", "ledger")`` stays unchanged
+      (verifies stale-edge pruning in both direct & 2-hop retrieval and 0
+      collateral suspensions on intact edges).
+    """
+
+    drifted_symptom = ("edge", "gateway")
+    old_root = ("auth", "storage")
+    new_root = ("billing", "ledger")
+    intact_symptom = ("router", "queue")
+    intact_root = ("queue", "ledger")
+
+    def _seed_graph(graph: EvidenceTopologyGraph) -> int:
+        seq = 0
+        seed_claims = (
+            GraphEvidenceClaim(
+                claim_id=_escaped_claim_id("drift", seq),
+                seq=seq,
+                generation=1,
+                kind="dep_edge",
+                source_pair=drifted_symptom,
+                target_pair=old_root,
+                action="bridge:router",
+                succeeded=True,
+            ),
+            GraphEvidenceClaim(
+                claim_id=_escaped_claim_id("drift", seq + 1),
+                seq=seq + 1,
+                generation=1,
+                kind="rare_root",
+                source_pair=old_root,
+                target_pair=None,
+                action="circuit_break",
+                succeeded=True,
+            ),
+            GraphEvidenceClaim(
+                claim_id=_escaped_claim_id("drift", seq + 2),
+                seq=seq + 2,
+                generation=1,
+                kind="dep_edge",
+                source_pair=intact_symptom,
+                target_pair=intact_root,
+                action="bridge:storage",
+                succeeded=True,
+            ),
+            GraphEvidenceClaim(
+                claim_id=_escaped_claim_id("drift", seq + 3),
+                seq=seq + 3,
+                generation=1,
+                kind="rare_root",
+                source_pair=intact_root,
+                target_pair=None,
+                action="drain_queue",
+                succeeded=True,
+            ),
+        )
+        for c in seed_claims:
+            graph.ingest(c)
+        return len(seed_claims)
+
+    def _eval_arm(enable_lifecycle: bool) -> dict[str, Any]:
+        # 1. Noisy-stable check (1 transient failure followed by success)
+        g_noisy = EvidenceTopologyGraph(
+            falsification_threshold=falsification_threshold,
+            escalating_threshold_cap=escalating_threshold_cap,
+            auto_supersede_on_new_target=enable_lifecycle,
+        )
+        _seed_graph(g_noisy)
+        if enable_lifecycle:
+            g_noisy.record_edge_outcome(drifted_symptom, old_root, succeeded=False, generation=2)
+            g_noisy.record_edge_outcome(drifted_symptom, old_root, succeeded=True, generation=2)
+        noisy_false_alarms = len(g_noisy.suspended_edges()) + len(g_noisy.invalidated_edges())
+
+        # 2. Topology-drift check: old edge fails consecutively, then new edge is discovered
+        g_drift = EvidenceTopologyGraph(
+            falsification_threshold=falsification_threshold,
+            escalating_threshold_cap=escalating_threshold_cap,
+            auto_supersede_on_new_target=enable_lifecycle,
+        )
+        seq = _seed_graph(g_drift)
+        if enable_lifecycle:
+            for _ in range(falsification_threshold):
+                g_drift.record_edge_outcome(
+                    drifted_symptom,
+                    old_root,
+                    succeeded=False,
+                    generation=3,
+                    reason="post_drift_miss",
+                )
+
+        # Before discovering the new root, verify suspended old edge does NOT leak stale root
+        probe_task = MultiHopTask(
+            task_id="drift_probe_0",
+            generation=3,
+            step_in_gen=0,
+            global_step=10,
+            kind="rare",
+            symptom_pair=drifted_symptom,
+            symptom="post-drift symptom",
+        )
+        pre_rediscovery = g_drift.retrieve(probe_task, retrieval_budget)
+        pre_rediscovery_stale_leak = any(
+            c.source_pair == old_root or c.target_pair == old_root for c in pre_rediscovery
+        )
+
+        # Rediscover new topology edge + new root mitigation
+        g_drift.ingest(
+            GraphEvidenceClaim(
+                claim_id=_escaped_claim_id("drift", seq),
+                seq=seq,
+                generation=3,
+                kind="dep_edge",
+                source_pair=drifted_symptom,
+                target_pair=new_root,
+                action="bridge:gateway",
+                succeeded=True,
+            )
+        )
+        g_drift.ingest(
+            GraphEvidenceClaim(
+                claim_id=_escaped_claim_id("drift", seq + 1),
+                seq=seq + 1,
+                generation=3,
+                kind="rare_root",
+                source_pair=new_root,
+                target_pair=None,
+                action="rollback_canary",
+                succeeded=True,
+            )
+        )
+
+        post_rediscovery = g_drift.retrieve(probe_task, retrieval_budget)
+        post_stale_edge_retrieved = any(
+            c.source_pair == old_root or c.target_pair == old_root for c in post_rediscovery
+        )
+        proposed_action = _propose_m2_action(probe_task, post_rediscovery)
+
+        # Verify intact edge was never collaterally suspended
+        intact_task = MultiHopTask(
+            task_id="intact_probe_0",
+            generation=3,
+            step_in_gen=1,
+            global_step=11,
+            kind="rare",
+            symptom_pair=intact_symptom,
+            symptom="intact symptom",
+        )
+        intact_retrieved = g_drift.retrieve(intact_task, retrieval_budget)
+        intact_action = _propose_m2_action(intact_task, intact_retrieved)
+        intact_collateral_suspensions = int(
+            (intact_symptom, intact_root) not in g_drift.active_edges()
+        )
+
+        return {
+            "noisy_false_alarm_suspensions": noisy_false_alarms,
+            "pre_rediscovery_stale_root_leaked": pre_rediscovery_stale_leak,
+            "post_rediscovery_stale_edge_retrieved": post_stale_edge_retrieved,
+            "post_drift_action_correct": proposed_action == "rollback_canary",
+            "intact_action_correct": intact_action == "drain_queue",
+            "intact_collateral_suspensions": intact_collateral_suspensions,
+            "active_edges_count": len(g_drift.active_edges()),
+            "suspended_edges_count": len(g_drift.suspended_edges()),
+            "lifecycle_events_count": len(g_drift.lifecycle_events()),
+        }
+
+    return {
+        "benchmark": "living-ops-m2-topology-drift-v1",
+        "falsification_threshold": falsification_threshold,
+        "escalating_threshold_cap": escalating_threshold_cap,
+        "STATIC_APPEND_ONLY": _eval_arm(enable_lifecycle=False),
+        "LIFECYCLE_GUARDED": _eval_arm(enable_lifecycle=True),
     }
 
 
