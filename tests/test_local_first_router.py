@@ -172,3 +172,11 @@ def test_router_enforces_hard_spend_cap_and_passport_provenance_and_malformed_gu
     )
     with pytest.raises(RuntimeError, match="cloud_spend_cap_exhausted"):
         strict_router.route(RoutingTaskRequest("c3", "g2_cross_schema", criticality=0.95))
+
+    # Local-only deployment (no cloud profile) must NOT mislabel fallback as spend-cap exhaustion
+    local_only = [p for p in build_verified_resonance_router_profiles() if p.tier == "local_llm"]
+    lo_router = LocalFirstEscalationRouter(profiles=local_only)
+    r_lo = lo_router.route(RoutingTaskRequest("lo1", "g2_cross_schema", criticality=0.95))
+    assert r_lo.selected_tier == "local_llm"
+    assert r_lo.degraded_spend_cap_fallback is False
+    assert r_lo.reason.startswith("local_fallback_no_cloud_profile:")

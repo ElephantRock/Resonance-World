@@ -196,7 +196,18 @@ def test_bounded_reasoning_backend_strips_closed_think_and_flags_unclosed() -> N
         prompt="Action:", allowed_actions=("scale_pool", "throttle_concurrency"), seed=1
     )
     assert r_ok.action == "scale_pool" and r_ok.malformed is False
-    assert r_ok.output_tokens > 12
+    # Default simulate_reasoning_tokens=False preserves exact backend output_tokens (no inflation)
+    assert r_ok.output_tokens == 12
+
+    rb64_sim = BoundedReasoningTransferBackend(
+        base_backend=_StubBackend("<think>ok</think>\nscale_pool"),
+        reasoning_budget_tokens=64,
+        simulate_reasoning_tokens=True,
+    )
+    r_sim = rb64_sim.complete(
+        prompt="Action:", allowed_actions=("scale_pool", "throttle_concurrency"), seed=1
+    )
+    assert r_sim.output_tokens > 12
 
     rb64_trunc = BoundedReasoningTransferBackend(
         base_backend=_StubBackend("<think>still thinking about scale_pool"),

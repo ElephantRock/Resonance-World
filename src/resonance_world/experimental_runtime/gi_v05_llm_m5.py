@@ -44,6 +44,7 @@ from resonance_world.experimental_runtime.gi_v04_arena import (
 )
 from resonance_world.experimental_runtime.gi_v04_m5 import (
     _OPPOSITE_CUES,
+    ACTION_CLASS_MAP,
     ACTION_TO_CLASS,
     AbstractPrincipleBook,
     _extract_direction_signature,
@@ -447,11 +448,7 @@ def induce_and_validate_m5_with_llm(
     # Independent Gen-2 Validation (validator_id != proposer_id)
     for pid in proposed_ids:
         p = next(x for x in book.principles if x.principle_id == pid)
-        target_act = next(iter(ACTION_TO_CLASS.keys()))
-        for act_name, cls_name in ACTION_TO_CLASS.items():
-            if cls_name == p.action_class:
-                target_act = act_name
-                break
+        target_act = ACTION_CLASS_MAP[p.action_class][0]
 
         # Also check any contradicting Gen-1 failure for the same pattern & action
         for g1r in g1_records:
@@ -523,11 +520,13 @@ class BoundedReasoningTransferBackend:
         *,
         base_backend: GIV04LLMBackend,
         reasoning_budget_tokens: int = 0,
+        simulate_reasoning_tokens: bool = False,
     ) -> None:
         if reasoning_budget_tokens < 0:
             raise ValueError("reasoning_budget_tokens must be >= 0")
         self._base = base_backend
         self.reasoning_budget_tokens = reasoning_budget_tokens
+        self._simulate_reasoning_tokens = simulate_reasoning_tokens
         self.model_id = f"{base_backend.model_id}:rb{reasoning_budget_tokens}"
 
     def build_budget_request_options(self) -> dict[str, Any]:
@@ -555,7 +554,11 @@ class BoundedReasoningTransferBackend:
         action, malformed = parse_v04_action(res.raw_text, allowed_actions)
         extra_think_toks = (
             min(self.reasoning_budget_tokens, 24)
-            if self.reasoning_budget_tokens > 0 and not malformed
+            if (
+                self._simulate_reasoning_tokens
+                and self.reasoning_budget_tokens > 0
+                and not malformed
+            )
             else 0
         )
         return LLMCallResult(

@@ -380,6 +380,7 @@ class LocalFirstEscalationRouter:
             escalation_reason = "+".join(reasons)
 
         # Escalate to Cloud Frontier within hard spend cap
+        cloud_cap_exhausted = False
         if cloud_cands:
             cloud_prof, cloud_cap, cloud_src = cloud_cands[0]
             if (
@@ -409,11 +410,17 @@ class LocalFirstEscalationRouter:
                         "reason": f"escalated_to_cloud:{escalation_reason}",
                     }
                 )
+            cloud_cap_exhausted = True
             escalation_reason = f"cloud_spend_cap_exhausted({escalation_reason})"
 
-        # Bounded fail-safe fallback if cloud cap exhausted and local fallback allowed
+        # Bounded fail-safe fallback when cloud is unavailable or spend cap exhausted
         if local_cands and self._policy.allow_local_fallback_on_spend_cap:
             local_prof, local_cap, local_src = local_cands[0]
+            fallback_reason = (
+                f"degraded_local_fallback:{escalation_reason}"
+                if cloud_cap_exhausted
+                else f"local_fallback_no_cloud_profile:{escalation_reason}"
+            )
             return self._emit_receipt(
                 {
                     "decision_id": decision_id,
@@ -430,8 +437,8 @@ class LocalFirstEscalationRouter:
                     "w9_budget_allowed": False,
                     "estimated_cost_usd": local_prof.cost_per_call_usd,
                     "escalated": False,
-                    "degraded_spend_cap_fallback": True,
-                    "reason": f"degraded_local_fallback:{escalation_reason}",
+                    "degraded_spend_cap_fallback": cloud_cap_exhausted,
+                    "reason": fallback_reason,
                 }
             )
 
