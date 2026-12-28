@@ -14,3 +14,6 @@ venv/
 
 # Local experiment custody bundles and probe scripts
 artifacts/
+
+# Transient Windows PowerShell module analysis cache created in workspace cwd
+Microsoft/

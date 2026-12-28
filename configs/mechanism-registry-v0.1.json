@@ -1,0 +1,43 @@
+{
+  "schema": "rw-mechanism-registry-v0.1",
+  "governance_contract": "docs/mechanism-governance-v0.1.md",
+  "authority_invariant": "proposer_id != acceptor_id",
+  "nodes": {
+    "gi_v04_m5_abstract_principles": {
+      "mechanism_id": "gi_v04_m5_abstract_principles",
+      "title": "GI-v0.4 Abstract Operational Principles (M5) with Epistemic Isolation & Hybrid Reuse",
+      "status": "proposed",
+      "promotion_eligible": true,
+      "proposer_id": "gi_v04_confirmatory_executor",
+      "preregistration_plan_id": "gi-v04-confirmatory-campaign-202706",
+      "preregistration_plan_path": "configs/gi-v04-confirmatory-plan.json",
+      "preregistration_plan_sha256": "b83c60f8d0b8045036cf9a99048fab6ec87fc98aae3c4f5d579916f78dc911fb",
+      "frozen_code_commit_sha": "154a6e29a016a58e731e5295b680cccf3e2f0771",
+      "preregistration_freeze_commit": "8c9a48f",
+      "highest_supported_scope": "exploratory_pilots_only_pending_confirmatory_202706",
+      "failed_boundaries": [],
+      "s8_characterization_record": {
+        "completed": true,
+        "document": "docs/gi-v04-s8-characterization-record.md",
+        "characterization_seed": 20270499,
+        "bundles": {
+          "gemma4": {
+            "model_id": "gemma-4-12b-it",
+            "bundle_sha256": "b07ee64731ce067e3499e18b67b6ab7869b4c53f490fe21b1f36b7e1b759f118",
+            "archive_sha256": "98f58776505b08aa6a2ef683e57ca9aceae371674c1205178314c61932885631",
+            "valid_contract_rate": 1.0,
+            "between_replicate_variance": 0.0
+          },
+          "qwen3": {
+            "model_id": "qwen3-14b",
+            "bundle_sha256": "95c14787d115ddecb5b0e8826394a04edc9e4d32c5a52d168c429e0aabf8aa92",
+            "archive_sha256": "36b1186d52ea836a6aee5093f527b007d3d9c7a1f343ae956f69fc0057df4fc8",
+            "valid_contract_rate": 1.0,
+            "between_replicate_variance": 0.0
+          }
+        }
+      }
+    }
+  },
+  "events": []
+}
