@@ -279,12 +279,29 @@ def build_interactive_prompt(
     observed so far on the current interactive branch.
     """
 
+    has_suspended_m5 = arm_id == "A9_ABSTRACT_PRINCIPLES" and any(
+        p.get("status") == "suspended" for p in memory.m5_principles
+    )
+
     lines: list[str] = [
         "You are an operations responder selecting exactly ONE mitigation action.",
         "Return ONLY the chosen action identifier from the incident's allowed_actions list.",
-        f"Global action catalog: {', '.join(GI_V04_ACTIONS)}",
-        "",
     ]
+    if arm_id == "A9_ABSTRACT_PRINCIPLES":
+        if has_suspended_m5:
+            lines.append(
+                "Follow any matching active principle while it remains active. "
+                "For any SUSPENDED principle, do NOT repeat its falsified_actions; "
+                "choose from untried_actions (or reuse an action that SUCCEEDED in this session)."
+            )
+        else:
+            lines.append("Follow any matching active principle while it remains active.")
+    lines.extend(
+        [
+            f"Global action catalog: {', '.join(GI_V04_ACTIONS)}",
+            "",
+        ]
+    )
 
     if arm_id == "RAW_LLM":
         lines.append("[MEMORY_SLOT: NONE]")
@@ -323,6 +340,20 @@ def build_interactive_prompt(
                 lines.append(_format_m5_principle_line(p))
         else:
             lines.append("- (no active principles)")
+        suspended = [p for p in memory.m5_principles if p.get("status") == "suspended"]
+        if suspended:
+            lines.append("")
+            lines.append("[SUSPENDED_M5_PRINCIPLES]")
+            for p in suspended:
+                pid = p.get("principle_id", "p-?")
+                pat = p.get("failure_pattern", "")
+                falsified = list(p.get("falsified_actions", []))
+                untried = [a for a in report.allowed_actions if a not in falsified]
+                lines.append(
+                    f"- SUSPENDED {pid}: pattern={pat}; "
+                    f"falsified_actions={falsified}; untried_actions={untried} "
+                    "(do not repeat falsified_actions for this pattern)"
+                )
     else:
         lines.append(f"[MEMORY_SLOT: DETERMINISTIC:{arm_id}]")
 
@@ -635,34 +666,60 @@ def run_adaptation_branch(
 
                 # Clean attribution & thresholded M5 suspension on A9
                 suspended_now: str | None = None
-                if arm_id == "A9_ABSTRACT_PRINCIPLES" and used_artifact.startswith("p-"):
-                    if observed_succeeded:
-                        consec_m5_fails[used_artifact] = 0
-                    else:
-                        consec_m5_fails[used_artifact] = (
-                            consec_m5_fails.get(used_artifact, 0) + 1
+                if arm_id == "A9_ABSTRACT_PRINCIPLES":
+                    if used_artifact.startswith("p-"):
+                        if observed_succeeded:
+                            consec_m5_fails[used_artifact] = 0
+                        else:
+                            consec_m5_fails[used_artifact] = (
+                                consec_m5_fails.get(used_artifact, 0) + 1
+                            )
+                            if consec_m5_fails[used_artifact] >= falsification_threshold:
+                                # Suspend ONLY the attributed principle via immutable kernel event
+                                for p_dict in mem.m5_principles:
+                                    if (
+                                        p_dict.get("principle_id") == used_artifact
+                                        and p_dict.get("status") == "active"
+                                    ):
+                                        p_dict["status"] = "suspended"
+                                        falsified = list(p_dict.get("falsified_actions", []))
+                                        if act not in falsified:
+                                            falsified.append(act)
+                                        p_dict["falsified_actions"] = falsified
+                                        child.emit(
+                                            "m5_principle_suspended",
+                                            {
+                                                "principle_id": str(p_dict["principle_id"]),
+                                                "version": int(p_dict.get("version", 1)),
+                                                "status": "suspended",
+                                                "action_class": str(
+                                                    p_dict.get("action_class", "")
+                                                ),
+                                            },
+                                            source="kernel",
+                                        )
+                                        suspended_m5_ids.add(used_artifact)
+                                        suspended_now = used_artifact
+                                        break
+                    elif not observed_succeeded:
+                        # Record post-suspension failed actions on matching suspended principle
+                        sig = extract_public_symptom_signature(rep.report_text)
+                        sig_patterns = (
+                            ("sig_cache_miss_burst", "ttl_expiry=>origin_miss_burst"),
+                            ("sig_downstream_timeout", "dependency_stall=>caller_backlog"),
+                            ("sig_conc_headroom", "concurrency_up=>throughput_up,wait_down"),
+                            ("sig_conc_contention", "concurrency_up=>wait_up,throughput_down"),
                         )
-                        if consec_m5_fails[used_artifact] >= falsification_threshold:
-                            # Suspend ONLY the attributed principle via immutable kernel event
-                            for p_dict in mem.m5_principles:
-                                if (
-                                    p_dict.get("principle_id") == used_artifact
-                                    and p_dict.get("status") == "active"
-                                ):
-                                    p_dict["status"] = "suspended"
-                                    child.emit(
-                                        "m5_principle_suspended",
-                                        {
-                                            "principle_id": str(p_dict["principle_id"]),
-                                            "version": int(p_dict.get("version", 1)),
-                                            "status": "suspended",
-                                            "action_class": str(p_dict.get("action_class", "")),
-                                        },
-                                        source="kernel",
-                                    )
-                                    suspended_m5_ids.add(used_artifact)
-                                    suspended_now = used_artifact
-                                    break
+                        for p_dict in mem.m5_principles:
+                            if p_dict.get("status") != "suspended":
+                                continue
+                            pat = str(p_dict.get("failure_pattern", ""))
+                            if any(sig == s and p in pat for s, p in sig_patterns):
+                                falsified = list(p_dict.get("falsified_actions", []))
+                                if act not in falsified:
+                                    falsified.append(act)
+                                p_dict["falsified_actions"] = falsified
+                                break
 
                 if trial.is_shifted_family:
                     shifted_outcomes.append(true_succeeded)
@@ -1096,8 +1153,12 @@ def run_gi_v04_3_suite(
     seeds: Sequence[int] = GI_V04_2_PILOT_SEEDS,
     arms: Sequence[str] = GI_V04_2_ARMS,
     branch_order: Sequence[str] = ("adaptation", "efficiency"),
+    law_polarity: str = "normal",
 ) -> dict[str, Any]:
     """Run GI-v0.4.3 Adaptation + Efficiency across seeds and arms with clean closeout."""
+
+    if law_polarity not in ("normal", "inverted"):
+        raise ValueError(f"unsupported law_polarity: {law_polarity!r}")
 
     backend: GIV04LLMBackend = llm_backend or AdaptiveMockLLMBackend()
     custody_dir.mkdir(parents=True, exist_ok=True)
@@ -1109,7 +1170,7 @@ def run_gi_v04_3_suite(
     all_audits_passed = True
 
     for seed in seeds:
-        world = build_gi_v04_world(seed=seed, law_polarity="normal")
+        world = build_gi_v04_world(seed=seed, law_polarity=law_polarity)
         ledger = build_neutral_source_ledger(world)
         memories, setup_meta = prepare_arm_memories(source_ledger=ledger, arms=arms)
         m5_setup_ms_total += float(setup_meta["m5_setup_latency_ms"])
@@ -1271,6 +1332,7 @@ def run_gi_v04_3_suite(
     closeout = {
         "stage": "GI-v0.4.3",
         "claim_status": "exploratory_pilot_only",
+        "law_polarity": law_polarity,
         "model_id": backend.model_id,
         "seeds": list(seeds),
         "arms": list(arms),
@@ -1301,6 +1363,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--custody-dir", type=Path, required=True)
     parser.add_argument("--offline-mock", action="store_true")
+    parser.add_argument(
+        "--law-polarity",
+        choices=("normal", "inverted"),
+        default="normal",
+    )
     args = parser.parse_args(argv)
 
     if not args.offline_mock:
@@ -1309,12 +1376,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = run_gi_v04_3_suite(
         custody_dir=args.custody_dir,
         llm_backend=AdaptiveMockLLMBackend(),
+        law_polarity=args.law_polarity,
     )
     print(
         json.dumps(
             {
                 "stage": report["stage"],
                 "claim_status": report["claim_status"],
+                "law_polarity": report["law_polarity"],
                 "pre_call_audits_passed": report["pre_call_audits_passed"],
                 "semantic_gain": report["semantic_gain"],
                 "economic_gain": {
