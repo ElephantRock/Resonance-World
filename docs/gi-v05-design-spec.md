@@ -1,0 +1,61 @@
+# GI-v0.5 Design Specification — LLM-Proposed M5 Induction, Real Setup Cost (`C > 0`) & Bounded Reasoning (`RB > 0`)
+
+**Status:** Prospective offline specification (`Zero GPU` executed; builds strictly on top of frozen `GI-v0.4` without modifying `gi_v04_*` execution code or `feature/gi-v04-confirmatory-prereg`).  
+**Governance Alignment:** `docs/mechanism-governance-v0.1.md` (`proposed` pre-pilot design; no live claims until `GI-v0.4` confirmatory closes and a separate `GI-v0.5` preregistration is frozen).
+
+---
+
+## 1. Motivation Beyond GI-v0.4
+
+In `GI-v0.4`, `extract_m5_from_public_ledger` compiles `M5` abstract principles via a deterministic compiler (`m5_setup_calls = 0`, `C_tokens = 0`). That design cleanly isolated whether **the `M5` representation itself** beats `RAW_HISTORY_LLM` on `G2` cross-schema transfer, while leaving two open scientific questions documented in `docs/gi-v04-4-to-v04-5-and-v04-3-closeout.md §6`:
+
+1. **Open-ended LLM induction (`C > 0`):** Can an LLM acting as a **Gen-1 Proposer** induce valid, falsifiable `M5` principles strictly from authorized `Gen-1` public outcomes, verified by an **independent Gen-2 Validator** (`validator_id != proposer_id`), and how many downstream decisions `N* = ceil(C / S)` are required to amortize the non-zero induction cost `C > 0`?
+2. **Bounded reasoning budget (`RB > 0`) on `G2`:** For models whose `G2` accuracy plateaus under `RB = 0` (e.g., `qwen3-14b` at `50%` in `GI-v0.4.5` pilots), does a bounded thinking channel (`RB ∈ {32, 64, 128}` with strict `<think>` stripping prior to `parse_v04_action`) raise `G2` accuracy enough to improve `successes_per_1k_output_tokens`, or does `RB = 0` remain Pareto-optimal?
+
+---
+
+## 2. Core GI-v0.5 Architecture (`gi_v05_llm_m5.py`)
+
+### 2.1 Strict Proposer / Validator Separation (`Gen-1 -> Gen-2`)
+
+```text
+Authorized Gen-1 Public Ledger (only generation == 1)
+   ↓  [Pre-Call Privacy Audit — fail-closed]
+LLM M5 Proposer (proposer_id; emits structured JSON candidates; C_tokens > 0, C_latency > 0)
+   ↓  [Strict JSON + action-menu schema parser; malformed proposals isolated]
+AbstractPrincipleBook (all candidates start strictly in status = "proposed")
+   ↓  [Independent Gen-2 Validator; validator_id != proposer_id]
+Authorized Gen-2 Public Ledger (only generation == 2, disjoint service_alias)
+   ↓  [min_independent_support >= 2 distinct services; any Gen-2 failure -> "abstained"]
+Active M5 Principles (status = "active") + Real Induction Cost Report (C > 0)
+```
+
+- **Zero Private Leakage:** Both the `Gen-1` proposer prompt and the `Gen-2` validator consume strictly `PublicEvidenceRecord` (`report_text`, `chosen_action`, binary `succeeded`). Hidden causal family, `hidden_root`, and `optimal_action` are never exposed.
+- **Anti-Self-Ratification Invariant:** `validator_id != proposer_id` is enforced fail-closed before any LLM proposal call is issued.
+- **No Single-Shot Crystallization:** A candidate proposed from `Gen-1` can never reach `active` without independent positive corroboration on a distinct `Gen-2` service (`len(support_services) >= 2`).
+- **Operational Error Isolation:** Malformed JSON, unclosed `<think>` truncations, or out-of-menu actions emitted by the proposer are counted in `setup_malformed_proposals` and discarded without crashing or corrupting valid principles.
+
+### 2.2 Honest Economic Break-Even (`C > 0`)
+
+Unlike `GI-v0.4` (`C_tokens = 0`), `GI-v0.5` records actual induction tokens (`C_tokens = setup_input_tokens + setup_output_tokens`) and induction latency (`C_latency_ms`) and computes:
+
+$$N^*_{\text{tokens}} = \left\lceil \frac{C_{\text{tokens}}}{S_{\text{tokens}}} \right\rceil, \qquad S_{\text{tokens}} = \text{tokens/decision}(\text{RAW\_HISTORY}) - \text{tokens/decision}(\text{A9\_LLM\_M5})$$
+
+Break-even is reported as `positive_savings` **only** when $S > 0$ AND `accuracy(A9_LLM_M5) >= accuracy(RAW_HISTORY)`.
+
+### 2.3 Bounded Reasoning Budget Harness (`RB > 0`)
+
+`BoundedReasoningTransferBackend` parameterizes an explicit `reasoning_budget_tokens` (`0`, `32`, `64`, `128`, `256`):
+- At `RB = 0`: disables thinking (`reasoning_effort="none"`, `enable_thinking=False`, `max_tokens=64`).
+- At `RB > 0`: enables bounded thinking (`max_tokens = RB + 32`), strips closed `<think>...</think>` blocks prior to `parse_v04_action`, and flags unclosed `<think>` truncations as malformed (counted in the denominator, never credited as a model win).
+- Reports `decision_rate`, `pair_both_correct_rate`, `g2_pair_rate`, `malformed_count`, `output_tokens`, and `successes_per_1k_output_tokens`.
+
+---
+
+## 3. Mandatory Offline Zero-GPU Gates (Verified in `tests/test_gi_v05_llm_m5.py`)
+
+1. **Two-World Zero-Leakage Gate:** Paired worlds differing only in private evaluator metadata (`hidden_root`, `causal_family`) produce byte-identical proposer prompts, parsed proposals, active M5 principles, and induction digests; a deliberate negative-control leak MUST fail the gate.
+2. **Anti-Self-Ratification Gate:** Passing `validator_id == proposer_id` raises `ValueError` before issuing any proposer call.
+3. **Malformed / Hallucinated Proposal Gate:** Corrupted JSON or out-of-catalog actions increment `setup_malformed_proposals` without corrupting active principles.
+4. **Honest `C > 0` Break-Even Gate:** `A9_LLM_INDUCED_M5` reports `setup_calls >= 1`, `setup_total_tokens > 0`, and positive integer `break_even_decisions > 0` against `RAW_HISTORY_LLM`.
+5. **Bounded `RB > 0` Channel Gate:** Valid `<think>...</think>\naction` parses cleanly while unclosed `<think>...` truncations are strictly flagged `malformed=True`.
