@@ -500,10 +500,16 @@ def test_a9_no_exemplars_strips_observed_examples_and_passes_audit_and_custody(
         seeds=(20270401,),
         arms=GI_V04_CONFIRMATORY_ARMS,
         plan_id="gi-v04-confirmatory-no-exemplars-test",
+        claim_status="candidate_confirmatory_pending_independent_review",
     )
+    assert report["plan_id"] == "gi-v04-confirmatory-no-exemplars-test"
+    assert report["claim_status"] == "candidate_confirmatory_pending_independent_review"
     assert report["pre_call_audits_passed"] is True
     assert report["custody_verification"]["verified"] is True, report["custody_verification"]
     assert "A9_NO_EXEMPLARS" in report["paired_discordance_vs_a9"]
+    assert "RAW_HISTORY_LLM" in report["paired_discordance_vs_a9_g1"]
+    assert "RAW_HISTORY_LLM" in report["paired_discordance_vs_a9_g2"]
+    assert report["paired_discordance_vs_a9_g2"]["RAW_HISTORY_LLM"]["paired_units"] == 3
     no_ex_sum = report["arm_summaries"]["A9_NO_EXEMPLARS"]
     assert no_ex_sum["pair_both_correct_rate"] == 1.0
     assert no_ex_sum["cost"]["m5_usage_rate"] == 1.0

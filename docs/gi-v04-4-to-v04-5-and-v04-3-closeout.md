@@ -60,7 +60,7 @@ Executed across **6 live bundles** (`v1 normal`, `v2 normal`, `v2 inverted` × `
 
 ## 5. External Custody Anchors (`18` Post-`v0.4.2` Dual-Archived Bundles)
 
-All `18` bundles below are dual-archived in `artifacts/archives/` and `D:\Next AI\Qantara\queues\resonance_world\custody_archives/`, with bit-for-bit verified `SHA-256` equality and isolated `python -B` clean-room restore verification (`verified = true`, `pre_call_audits_passed = true`):
+All `18` bundles below are dual-archived in `artifacts/archives/` and an independent off-workspace secondary custody archive (per `docs/gi-v04-custody-and-restore-policy.md §2.4`), with bit-for-bit verified `SHA-256` equality and isolated `python -B` clean-room restore verification (`verified = true`, `pre_call_audits_passed = true`):
 
 | Archive Filename | Files | Bytes | `bundle_sha256` | Archive `SHA-256` |
 |---|---:|---:|---|---|
