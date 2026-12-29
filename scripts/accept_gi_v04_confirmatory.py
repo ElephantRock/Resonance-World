@@ -14,16 +14,20 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from resonance_world.experimental_runtime.independent_confirmatory_audit import (
+REPO_ROOT = Path(__file__).resolve().parents[1]
+_SRC_DIR = str(REPO_ROOT / "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from resonance_world.experimental_runtime.independent_confirmatory_audit import (  # noqa: E402
     run_independent_confirmatory_archive_audit,
 )
-from resonance_world.experimental_runtime.mechanism_registry import (
+from resonance_world.experimental_runtime.mechanism_registry import (  # noqa: E402
     apply_review_to_registry_file,
     review_gi_v04_confirmatory_candidate,
     verify_registry_integrity,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REGISTRY = REPO_ROOT / "configs" / "mechanism-registry-v0.1.json"
 DEFAULT_PLAN = REPO_ROOT / "configs" / "gi-v04-confirmatory-plan.json"
 

@@ -468,6 +468,10 @@ def review_gi_v04_confirmatory_candidate(
                 cr = anchor.get("clean_room_restore", {})
                 if not isinstance(cr, Mapping) or not cr.get("verified"):
                     audit_failures.append(f"clean-room python -B restore not verified: {bname}")
+                elif cr.get("executed") is not True:
+                    audit_failures.append(
+                        f"clean-room python -B restore subprocess not executed: {bname}"
+                    )
                 elif cr.get("bundle_sha256_matched") is False:
                     audit_failures.append(f"clean-room bundle_sha256 mismatch: {bname}")
                 elif int(cr.get("legacy_telemetry_events", 0)) != 0:
@@ -687,12 +691,50 @@ def review_gi_v04_confirmatory_candidate(
             if isinstance(g1_guard, Mapping)
             else None
         )
+        a9_g1_rate = (
+            _as_finite_float(g1_guard.get("a9_g1_rate"))
+            if isinstance(g1_guard, Mapping)
+            else None
+        )
+        rh_g1_rate = (
+            _as_finite_float(g1_guard.get("raw_history_g1_rate"))
+            if isinstance(g1_guard, Mapping)
+            else None
+        )
+        g1_floor_rep = (
+            _as_finite_float(g1_guard.get("floor_required"))
+            if isinstance(g1_guard, Mapping)
+            else None
+        )
         if delta_g1 is None:
             audit_failures.append(
                 f"H1/{fam}: missing numeric g1_non_degradation_guardrail.delta_g1"
             )
             h1_g1_ok = False
+        elif a9_g1_rate is None or rh_g1_rate is None:
+            audit_failures.append(
+                f"H1/{fam}: missing numeric a9_g1_rate or raw_history_g1_rate in "
+                "g1_non_degradation_guardrail"
+            )
+            h1_g1_ok = False
+        elif not (0.0 <= a9_g1_rate <= 1.0 and 0.0 <= rh_g1_rate <= 1.0):
+            audit_failures.append(
+                f"H1/{fam}: G1 rates out of [0, 1] bounds "
+                f"(a9={a9_g1_rate}, raw_history={rh_g1_rate})"
+            )
+            h1_g1_ok = False
+        elif abs((a9_g1_rate - rh_g1_rate) - delta_g1) > 1e-4:
+            audit_failures.append(
+                f"H1/{fam}: g1_non_degradation_guardrail delta_g1={delta_g1} contradicts "
+                f"a9_g1_rate - raw_history_g1_rate = {a9_g1_rate - rh_g1_rate:.6f}"
+            )
+            h1_g1_ok = False
         else:
+            if g1_floor_rep is not None and abs(g1_floor_rep - h1_g1_floor) > 1e-12:
+                audit_failures.append(
+                    f"H1/{fam}: g1_non_degradation_guardrail.floor_required={g1_floor_rep} "
+                    f"!= registered floor {h1_g1_floor}"
+                )
             h1_g1_ok = delta_g1 >= h1_g1_floor - 1e-12
             if bool(g1_guard.get("passed")) != h1_g1_ok:
                 audit_failures.append(

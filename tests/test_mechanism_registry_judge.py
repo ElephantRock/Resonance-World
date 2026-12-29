@@ -88,6 +88,8 @@ def _make_sample_evaluation(
             "sensitivity_to_key_information_assumptions": {"observed_discordant_pairs": 18},
             "g1_non_degradation_guardrail": {
                 "delta_g1": 0.02,
+                "a9_g1_rate": 0.98,
+                "raw_history_g1_rate": 0.96,
                 "floor_required": -0.02,
                 "passed": True,
             },
@@ -262,6 +264,7 @@ def _make_sample_run_summary(
                 "archive_sha256": asha,
                 "secondary_archive_verified": secondary_ok,
                 "clean_room_restore": {
+                    "executed": clean_room_ok,
                     "verified": clean_room_ok,
                     "bundle_sha256_matched": clean_room_ok,
                     "legacy_telemetry_events": 0,
@@ -573,3 +576,112 @@ def test_s7_judge_rejects_contradictory_evidence_missing_summary_and_mock_claims
     assert "qwen3:H2_m5_ablation" in res_one["gated_by_h1_boundaries"]
     assert "qwen3:H3_hybrid_efficiency" in res_one["gated_by_h1_boundaries"]
     assert "qwen3:H4_adaptation_safety" in res_one["gated_by_h1_boundaries"]
+
+
+def test_s7_hardening_blocks_same_dir_unexecuted_restore_and_inconsistent_g1(
+    tmp_path: Path,
+) -> None:
+    """S7 negative controls: same-dir secondary, executed=False, G1 rate mismatch, CLI."""
+
+    import os
+    import subprocess
+
+    from resonance_world.experimental_runtime.independent_confirmatory_audit import (
+        run_independent_confirmatory_archive_audit,
+    )
+
+    reg = _make_proposed_registry()
+    plan = json.loads((REPO_ROOT / "configs" / "gi-v04-confirmatory-plan.json").read_text("utf-8"))
+    plan_sha = reg["nodes"]["gi_v04_m5_abstract_principles"]["preregistration_plan_sha256"]
+    ev_ok = _make_sample_evaluation()
+
+    # 1. Forged verified=True with executed=False MUST fail closed
+    sum_unexec = _make_sample_run_summary(plan_sha)
+    sum_unexec["custody_anchors"][0]["clean_room_restore"]["executed"] = False
+    res_unexec = review_gi_v04_confirmatory_candidate(
+        registry_data=reg,
+        node_id="gi_v04_m5_abstract_principles",
+        plan_config=plan,
+        plan_sha256=plan_sha,
+        evaluation=ev_ok,
+        candidate_result_hash="4" * 64,
+        run_summary=sum_unexec,
+        acceptor_id="independent_erl_judge",
+        review_commit_or_record="neg-test-unexecuted-restore",
+    )
+    assert res_unexec["audit_passed"] is False
+    assert res_unexec["verdict"] == "rejected"
+    assert res_unexec["to_status"] == "proposed"
+    assert any("subprocess not executed" in f for f in res_unexec["audit_failures"])
+
+    # 2. Inconsistent delta_g1 (0.99 != 0.98 - 0.96) MUST fail closed
+    ev_bad_delta = _make_sample_evaluation()
+    ev_bad_delta["hypotheses"]["H1_transfer_g2_primary"]["qwen3"]["g1_non_degradation_guardrail"][
+        "delta_g1"
+    ] = 0.99
+    res_bad_delta = review_gi_v04_confirmatory_candidate(
+        registry_data=reg,
+        node_id="gi_v04_m5_abstract_principles",
+        plan_config=plan,
+        plan_sha256=plan_sha,
+        evaluation=ev_bad_delta,
+        candidate_result_hash="5" * 64,
+        run_summary=_make_sample_run_summary(plan_sha),
+        acceptor_id="independent_erl_judge",
+        review_commit_or_record="neg-test-inconsistent-g1-delta",
+    )
+    assert res_bad_delta["audit_passed"] is False
+    assert res_bad_delta["verdict"] == "rejected"
+    assert any(
+        "contradicts a9_g1_rate - raw_history_g1_rate" in f
+        for f in res_bad_delta["audit_failures"]
+    )
+
+    # 3. Zeroed a9_g1_rate with unchanged delta_g1 MUST fail closed
+    ev_zero_g1 = _make_sample_evaluation()
+    ev_zero_g1["hypotheses"]["H1_transfer_g2_primary"]["qwen3"]["g1_non_degradation_guardrail"][
+        "a9_g1_rate"
+    ] = 0.0
+    res_zero_g1 = review_gi_v04_confirmatory_candidate(
+        registry_data=reg,
+        node_id="gi_v04_m5_abstract_principles",
+        plan_config=plan,
+        plan_sha256=plan_sha,
+        evaluation=ev_zero_g1,
+        candidate_result_hash="6" * 64,
+        run_summary=_make_sample_run_summary(plan_sha),
+        acceptor_id="independent_erl_judge",
+        review_commit_or_record="neg-test-g1-zero-rate",
+    )
+    assert res_zero_g1["audit_passed"] is False
+    assert res_zero_g1["verdict"] == "rejected"
+    assert any(
+        "contradicts a9_g1_rate - raw_history_g1_rate" in f
+        for f in res_zero_g1["audit_failures"]
+    )
+
+    # 4. Passing the same directory as primary & secondary archive dir MUST raise ValueError
+    arch_dir = tmp_path / "same_archives"
+    arch_dir.mkdir()
+    (arch_dir / "s8_characterization_gemma4.tar.gz").write_bytes(b"placeholder")
+    with pytest.raises(ValueError, match="distinct physical directory"):
+        run_independent_confirmatory_archive_audit(
+            plan_path=REPO_ROOT / "configs" / "gi-v04-confirmatory-plan.json",
+            primary_archive_dir=arch_dir,
+            secondary_archive_dir=arch_dir,
+            expected_plan_sha256=plan_sha,
+            run_clean_room_subprocess=False,
+        )
+
+    # 5. CLI runs cleanly from repo root with PYTHONPATH stripped
+    clean_env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+    proc = subprocess.run(
+        [sys.executable, "-B", "scripts/accept_gi_v04_confirmatory.py", "--verify-only"],
+        cwd=str(REPO_ROOT),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["verified"] is True

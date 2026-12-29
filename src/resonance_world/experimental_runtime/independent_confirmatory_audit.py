@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -518,9 +519,23 @@ def run_independent_confirmatory_archive_audit(
 
             sec_verified: bool | None = None
             if secondary_archive_dir is not None:
+                if primary_archive_dir.resolve() == secondary_archive_dir.resolve() or (
+                    primary_archive_dir.exists()
+                    and secondary_archive_dir.exists()
+                    and os.path.samefile(primary_archive_dir, secondary_archive_dir)
+                ):
+                    raise ValueError(
+                        "secondary_archive_dir must be a distinct physical directory from "
+                        f"primary_archive_dir: {primary_archive_dir}"
+                    )
                 sec_arch = secondary_archive_dir / arch_name
                 if not sec_arch.is_file():
                     raise FileNotFoundError(f"Missing secondary archive: {sec_arch}")
+                if os.path.samefile(primary_arch, sec_arch):
+                    raise ValueError(
+                        f"Secondary archive must be an independent file copy, not samefile as "
+                        f"primary: {sec_arch}"
+                    )
                 sec_sha = sha256_file(sec_arch)
                 sec_verified = sec_sha == primary_sha
                 if not sec_verified:
@@ -565,11 +580,11 @@ def run_independent_confirmatory_archive_audit(
             else:
                 cr = {
                     "executed": False,
-                    "checksum_verified": True,
-                    "manifest_verified": True,
-                    "bundle_sha256_matched": True,
+                    "checksum_verified": False,
+                    "manifest_verified": False,
+                    "bundle_sha256_matched": False,
                     "legacy_telemetry_events": 0,
-                    "verified": True,
+                    "verified": False,
                 }
 
             bundle_sha_map[bundle_name] = b_sha
