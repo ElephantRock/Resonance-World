@@ -453,3 +453,58 @@ def test_precedents_are_scoped_per_world_and_custody_persists_full_evidence(
         assert recomp_flips == arm_sum["fragility_flips"]
         assert recomp_rate == arm_sum["fragility_rate"]
         assert recomp_rate > 0.0
+
+
+def test_resolve_v05_shifted_action_is_invariant_to_catalog_order() -> None:
+    """P2: reordering action_catalog must not change the sampled hidden shifted action."""
+
+    forward = ("act_alpha", "act_beta", "act_gamma", "act_delta")
+    reversed_cat = tuple(reversed(forward))
+    permuted_cat = ("act_gamma", "act_alpha", "act_delta", "act_beta")
+
+    for seed in (20270401, 20270402, 20270403):
+        for pol in ("normal", "inverted"):
+            for base in forward:
+                a_fwd = resolve_v05_shifted_action(
+                    seed=seed, law_polarity=pol, base_action=base, action_catalog=forward
+                )
+                a_rev = resolve_v05_shifted_action(
+                    seed=seed, law_polarity=pol, base_action=base, action_catalog=reversed_cat
+                )
+                a_perm = resolve_v05_shifted_action(
+                    seed=seed, law_polarity=pol, base_action=base, action_catalog=permuted_cat
+                )
+                assert a_fwd == a_rev == a_perm
+                assert a_fwd != base
+
+
+def test_adaptive_neutral_mock_preserves_raw_history_transfer_baseline() -> None:
+    """P2: AdaptiveNeutralMockBackend delegates transfer prompts to parent raw-history logic."""
+
+    parent_summary = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal",),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        executor_backend=NeutralAwareMockTransferBackend(degrade_raw_history_g2=True),
+        include_fragility_probe=False,
+        include_adaptation=False,
+    )
+    adaptive_summary = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal",),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        executor_backend=AdaptiveNeutralMockBackend(degrade_raw_history_g2=True),
+        include_fragility_probe=False,
+        include_adaptation=False,
+    )
+
+    parent_rh = parent_summary["transfer_by_reasoning_budget"]["rb0"]["arms"]["RAW_HISTORY_LLM"][
+        "all_cases"
+    ]
+    adaptive_rh = adaptive_summary["transfer_by_reasoning_budget"]["rb0"]["arms"][
+        "RAW_HISTORY_LLM"
+    ]["all_cases"]
+    assert adaptive_rh["g1_decision_rate"] == 1.0
+    assert adaptive_rh == parent_rh

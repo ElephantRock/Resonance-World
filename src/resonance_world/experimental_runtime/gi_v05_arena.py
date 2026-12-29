@@ -646,7 +646,7 @@ def resolve_v05_shifted_action(
 ) -> str:
     """Sample shifted optimal action uniformly from non-base actions (order-independent)."""
 
-    candidates = [a for a in action_catalog if a != base_action]
+    candidates = sorted(a for a in action_catalog if a != base_action)
     rng = random.Random(f"gi-v05-order-independent-shift:{seed}:{law_polarity}")
     return rng.choice(candidates)
 
@@ -863,6 +863,15 @@ class AdaptiveNeutralMockBackend(NeutralAwareMockTransferBackend):
         allowed_actions: Sequence[str],
         seed: int,
     ) -> LLMCallResult:
+        if (
+            "[INTERACTIVE_BRANCH_OUTCOMES]" not in prompt
+            and "[SUSPENDED_M5_PRINCIPLES]" not in prompt
+        ):
+            return super().complete(
+                prompt=prompt,
+                allowed_actions=allowed_actions,
+                seed=seed,
+            )
         in_toks = max(1, len(prompt) // 4)
         target_block = prompt.split("[TARGET_INCIDENT]", 1)[-1]
         target_report = (
