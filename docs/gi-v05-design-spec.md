@@ -1,7 +1,7 @@
 # GI-v0.5 Design Specification — LLM-Proposed M5 Induction, Real Setup Cost (`C > 0`) & Bounded Reasoning (`RB > 0`)
 
-**Status:** Prospective offline specification (`Zero GPU` executed; builds strictly on top of frozen `GI-v0.4` without modifying `gi_v04_*` execution code or `feature/gi-v04-confirmatory-prereg`).  
-**Governance Alignment:** `docs/mechanism-governance-v0.1.md` (`proposed` pre-pilot design; no live claims until `GI-v0.4` confirmatory closes and a separate `GI-v0.5` preregistration is frozen).
+**Status:** Offline zero-GPU engineering suite complete (`gi_v05_llm_m5.py`, `gi_v05_arena.py`, `scripts/run_gi_v05_pilot.py`; builds strictly on top of frozen `GI-v0.4` without mutating any `gi_v04_*` execution module).
+**Governance Alignment:** `docs/mechanism-governance-v0.1.md` (post-`GI-v0.4` `model_generalized` closeout; no live `GI-v0.5` confirmatory claims until exploratory pilots complete and a dedicated `GI-v0.5` preregistration is frozen on disjoint holdout seeds).
 
 ---
 
@@ -59,3 +59,24 @@ Break-even is reported as `positive_savings` **only** when $S > 0$ AND `accuracy
 3. **Malformed / Hallucinated Proposal Gate:** Corrupted JSON or out-of-catalog actions increment `setup_malformed_proposals` without corrupting active principles.
 4. **Honest `C > 0` Break-Even Gate:** `A9_LLM_INDUCED_M5` reports `setup_calls >= 1`, `setup_total_tokens > 0`, and positive integer `break_even_decisions > 0` against `RAW_HISTORY_LLM`.
 5. **Bounded `RB > 0` Channel Gate:** Valid `<think>...</think>\naction` parses cleanly while unclosed `<think>...` truncations are strictly flagged `malformed=True`.
+
+---
+
+## 4. Post-GI-v0.4 Scientific Extensions (`gi_v05_arena.py` & `RW-IDEA-001` / `RW-IDEA-002`)
+
+Addressing all methodological limitations uncovered during the `GI-v0.4` confirmatory post-closeout analysis (while keeping `gi_v04_*` frozen):
+
+1. **`RW-IDEA-001` — Proposer Calibration & Precedent Gate (`gi_v05_llm_m5.py`):**
+   - Requires structured pre-validation fields (`hypothesis`, `expected_effect`, `abort_if`, `predicted_pass_prob` ∈ `[0, 1]`, and `precedent_digest`) tied to `[REJECTED_PRECEDENTS]`.
+   - Blocks repeat proposals of previously abstained `(failure_pattern, verified_action)` pairs and scores proposer probabilities via exact **Brier score** & **Brier Skill Score** vs historical baseline rate.
+2. **`RW-IDEA-002` — Balanced Cross-Domain Structural Placebo & Dual-Reported Fragility (`gi_v05_arena.py`):**
+   - Adds `PLACEBO_CROSS_DOMAIN_M5` (4 unrelated-domain M5 cards verified by `audit_placebo_balance` for equal count, balanced action coverage, matched length, and zero pattern overlap) so `A9_LLM_INDUCED_M5` must beat both `RAW_HISTORY_LLM` AND structured placebo cards.
+   - Evaluates a semantics-preserving surface-perturbation twin for every transfer case, logging `fragility_rate` and reporting BOTH `all_cases` and `stable_cases_only` (zero silent cherry-picking).
+3. **Neutral Action Space & Full 3-Family `G2` Coverage (`gi_v05_arena.py`):**
+   - Supports `action_mode="neutral"` via a deterministic seed-shuffled bijection (`act_alpha`..`act_delta`) removing lexical bias from action names (directly targeting the `Qwen3` action-group swap collapse observed in `GI-v0.4`).
+   - Adds `pair_cache_g2` so `G2` distributed telemetry covers all 3 operational families (`cache_stampede`, `downstream_circuit_cascade`, `concurrency_saturation`).
+4. **Hardened Bursty-Noise & Order-Independent Sustained Adaptation (`gi_v05_arena.py`):**
+   - Tests `single_blip_noise`, `spaced_two_blip_noise`, and **`bursty_two_blip_noise`** (genuinely capable of tripping `falsification_threshold = 2`, resolving the `GI-v0.4` single-flip ceiling).
+   - Samples the shifted action uniformly independent of `allowed_actions` list order (`resolve_v05_shifted_action`) and tracks `ever_recovered`, `sustained_two_consecutive_recovered`, `final_exposure_correct`, and `relapsed`.
+5. **Full `raw_text` & `parse_v05_action-v1` Receipt Custody (`scripts/run_gi_v05_pilot.py`):**
+   - Every transfer and adaptation JSONL receipt stores verbatim `raw_text` + `parser_version="parse_v05_action-v1"` and seals `CUSTODY_SHA256SUMS.json`.

@@ -23,11 +23,12 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import math
 import re
 import time
 import urllib.request
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -71,6 +72,92 @@ CANONICAL_PUBLIC_PATTERNS: tuple[str, ...] = (
     "dependency_stall=>caller_backlog",
 )
 
+GI_V05_PARSER_VERSION: str = "parse_v05_action-v1"
+GI_V05_NEUTRAL_ACTIONS: tuple[str, ...] = (
+    "act_alpha",
+    "act_beta",
+    "act_gamma",
+    "act_delta",
+)
+
+
+@dataclass(frozen=True)
+class PrecedentLedgerEntry:
+    """Previously rejected or abstained proposal record for RW-IDEA-001 precedent gating."""
+
+    failure_pattern: str
+    verified_action: str
+    status: str = "abstained"
+    reason: str = "failed_gen2_validation"
+    seed_or_run_id: str = "prior"
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "failure_pattern": self.failure_pattern,
+            "verified_action": self.verified_action,
+            "status": self.status,
+            "reason": self.reason,
+            "seed_or_run_id": self.seed_or_run_id,
+        }
+
+
+def compute_precedent_digest(precedents: Sequence[Mapping[str, Any]]) -> str:
+    """Return canonical SHA-256 digest of rejected/abstained precedents (RW-IDEA-001)."""
+
+    if not precedents:
+        return "GENESIS_NO_PRECEDENTS"
+    normalized = sorted(
+        (
+            {
+                "failure_pattern": str(p.get("failure_pattern", "")).strip(),
+                "verified_action": str(p.get("verified_action", "")).strip(),
+                "status": str(p.get("status", "abstained")).strip(),
+                "reason": str(p.get("reason", "")).strip(),
+            }
+            for p in precedents
+        ),
+        key=lambda d: (d["failure_pattern"], d["verified_action"], d["status"], d["reason"]),
+    )
+    raw = json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def compute_brier_calibration_summary(
+    outcomes: Sequence[tuple[float, bool]],
+    *,
+    historical_baseline_rate: float = 0.5,
+) -> dict[str, Any]:
+    """Compute Brier calibration score vs historical base rate (RW-IDEA-001)."""
+
+    n = len(outcomes)
+    if n == 0:
+        return {
+            "n_evaluated": 0,
+            "brier_score": None,
+            "baseline_brier": None,
+            "brier_skill_score": None,
+            "historical_baseline_rate": round(float(historical_baseline_rate), 6),
+            "mean_predicted_prob": None,
+            "empirical_pass_rate": None,
+            "beats_historical_baseline": False,
+        }
+    base = min(1.0, max(0.0, float(historical_baseline_rate)))
+    brier = sum((float(p) - (1.0 if y else 0.0)) ** 2 for p, y in outcomes) / n
+    base_brier = sum((base - (1.0 if y else 0.0)) ** 2 for _, y in outcomes) / n
+    bss = (1.0 - (brier / base_brier)) if base_brier > 1e-12 else None
+    mean_p = sum(float(p) for p, _ in outcomes) / n
+    emp_y = sum(1.0 for _, y in outcomes if y) / n
+    return {
+        "n_evaluated": n,
+        "brier_score": round(brier, 6),
+        "baseline_brier": round(base_brier, 6),
+        "brier_skill_score": round(bss, 6) if bss is not None else None,
+        "historical_baseline_rate": round(base, 6),
+        "mean_predicted_prob": round(mean_p, 6),
+        "empirical_pass_rate": round(emp_y, 6),
+        "beats_historical_baseline": brier < base_brier - 1e-12,
+    }
+
 
 # ---------------------------------------------------------------------------
 # 1. LLM M5 Proposer Protocol, Prompt Builder & Strict Parser
@@ -100,21 +187,61 @@ def build_g1_proposer_prompt(
     g1_records: Sequence[PublicEvidenceRecord],
     *,
     allowed_actions: Sequence[str] = GI_V04_ACTIONS,
+    precedents: Sequence[Mapping[str, Any]] = (),
+    require_calibration_fields: bool = False,
 ) -> str:
-    """Build a strictly public Gen-1 prompt requesting structured JSON M5 proposals."""
+    """Build a strictly public Gen-1 prompt requesting structured JSON M5 proposals.
+
+    When ``require_calibration_fields=True`` (``RW-IDEA-001``), instructs the
+    proposer to emit ``hypothesis``, ``expected_effect``, ``abort_if``,
+    ``predicted_pass_prob`` in ``[0, 1]``, and ``precedent_digest`` matching the
+    ``[REJECTED_PRECEDENTS]`` ledger block.
+    """
+
+    prec_digest = compute_precedent_digest(precedents)
+    required_keys = (
+        '"failure_pattern", "applies_if" (list), "excluded_if" (list), '
+        '"verified_action", "source_alias", "evidence_seq", '
+        '"predicted_effect", "falsifier"'
+    )
+    if require_calibration_fields:
+        required_keys += (
+            ', "hypothesis", "expected_effect", "abort_if", '
+            '"predicted_pass_prob" (float in [0, 1]), "precedent_digest"'
+        )
 
     lines: list[str] = [
         "You are an operations analyst inducing reusable abstract operational principles (M5).",
         "Analyze ONLY the Gen-1 public incident records below (service_alias, action, outcome).",
         "Return ONLY a JSON array of candidate principles for SUCCEEDED patterns.",
-        "Each JSON object MUST contain keys: "
-        '"failure_pattern", "applies_if" (list), "excluded_if" (list), '
-        '"verified_action", "source_alias", "evidence_seq", "predicted_effect", "falsifier".',
+        f"Each JSON object MUST contain keys: {required_keys}.",
         f"Allowed canonical failure_pattern values: {', '.join(CANONICAL_PUBLIC_PATTERNS)}",
         f"Allowed verified_action values: {', '.join(allowed_actions)}",
-        "",
-        "[GEN_1_PUBLIC_LEDGER]",
     ]
+    if require_calibration_fields or precedents:
+        lines.extend(
+            [
+                "",
+                "[REJECTED_PRECEDENTS]",
+                f"precedent_digest={prec_digest}",
+            ]
+        )
+        if precedents:
+            for item in precedents:
+                lines.append(
+                    f"- status={item.get('status', 'abstained')} "
+                    f"pattern={item.get('failure_pattern', '')} "
+                    f"action={item.get('verified_action', '')} "
+                    f"reason={item.get('reason', '')}"
+                )
+            lines.append(
+                "Do NOT re-propose any (failure_pattern, verified_action) listed in "
+                "[REJECTED_PRECEDENTS]."
+            )
+        else:
+            lines.append("- (none)")
+
+    lines.extend(["", "[GEN_1_PUBLIC_LEDGER]"])
     for rec in g1_records:
         out = "SUCCEEDED" if rec.succeeded else "FAILED"
         lines.append(
@@ -130,6 +257,8 @@ def parse_llm_m5_proposals(
     raw_text: str,
     *,
     allowed_actions: Sequence[str] = GI_V04_ACTIONS,
+    require_calibration_fields: bool = False,
+    expected_precedent_digest: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Parse structured JSON proposals strictly after stripping <think> tags.
 
@@ -182,23 +311,61 @@ def parse_llm_m5_proposals(
             or not pred
             or not fals
             or not src_alias
+            or isinstance(ev_seq, bool)
             or not isinstance(ev_seq, int)
         ):
             malformed += 1
             continue
 
-        valid.append(
-            {
-                "failure_pattern": pat,
-                "applies_if": [str(x).strip() for x in applies if str(x).strip()],
-                "excluded_if": [str(x).strip() for x in excluded if str(x).strip()],
-                "verified_action": act,
-                "source_alias": src_alias,
-                "evidence_seq": ev_seq,
-                "predicted_effect": pred,
-                "falsifier": fals,
-            }
-        )
+        entry: dict[str, Any] = {
+            "failure_pattern": pat,
+            "applies_if": [str(x).strip() for x in applies if str(x).strip()],
+            "excluded_if": [str(x).strip() for x in excluded if str(x).strip()],
+            "verified_action": act,
+            "source_alias": src_alias,
+            "evidence_seq": ev_seq,
+            "predicted_effect": pred,
+            "falsifier": fals,
+        }
+
+        if require_calibration_fields:
+            hyp = str(item.get("hypothesis", "")).strip()
+            exp_eff = str(item.get("expected_effect", "")).strip()
+            abort_if = str(item.get("abort_if", "")).strip()
+            p_raw = item.get("predicted_pass_prob")
+            p_dig = str(item.get("precedent_digest", "")).strip()
+            if (
+                not hyp
+                or not exp_eff
+                or not abort_if
+                or isinstance(p_raw, bool)
+                or not isinstance(p_raw, (int, float))
+                or not math.isfinite(float(p_raw))
+                or not (0.0 <= float(p_raw) <= 1.0)
+                or not p_dig
+            ):
+                malformed += 1
+                continue
+            if expected_precedent_digest and p_dig != expected_precedent_digest:
+                malformed += 1
+                continue
+            entry.update(
+                {
+                    "hypothesis": hyp,
+                    "expected_effect": exp_eff,
+                    "abort_if": abort_if,
+                    "predicted_pass_prob": round(float(p_raw), 6),
+                    "precedent_digest": p_dig,
+                }
+            )
+        elif "predicted_pass_prob" in item and not isinstance(
+            item.get("predicted_pass_prob"), bool
+        ):
+            p_opt = item.get("predicted_pass_prob")
+            if isinstance(p_opt, (int, float)) and 0.0 <= float(p_opt) <= 1.0:
+                entry["predicted_pass_prob"] = round(float(p_opt), 6)
+
+        valid.append(entry)
 
     return valid, malformed
 
@@ -208,6 +375,7 @@ class MockLLMM5ProposerBackend:
 
     Reports realistic non-zero ``input_tokens``, ``output_tokens``, and
     ``latency_ms`` so ``C > 0`` break-even amortization is genuinely exercised.
+    Supports ``RW-IDEA-001`` precedent gating and calibrated pass probability output.
     """
 
     def __init__(
@@ -216,10 +384,16 @@ class MockLLMM5ProposerBackend:
         model_id: str = "mock-llm-m5-proposer-v05",
         inject_malformed: bool = False,
         inject_hallucinated_action: bool = False,
+        ignore_precedents: bool = False,
+        predicted_pass_prob: float = 0.85,
+        override_precedent_digest: str | None = None,
     ) -> None:
         self.model_id = model_id
         self._inject_malformed = inject_malformed
         self._inject_hallucinated_action = inject_hallucinated_action
+        self._ignore_precedents = ignore_precedents
+        self._predicted_pass_prob = float(predicted_pass_prob)
+        self._override_precedent_digest = override_precedent_digest
 
     def propose(self, *, prompt: str, seed: int) -> LLMProposalCallResult:
         del seed
@@ -233,6 +407,28 @@ class MockLLMM5ProposerBackend:
                 output_tokens=max(1, len(raw) // 4),
                 latency_ms=12.0,
             )
+
+        precedent_digest = "GENESIS_NO_PRECEDENTS"
+        blocked_pairs: set[tuple[str, str]] = set()
+        if "[REJECTED_PRECEDENTS]" in prompt:
+            pblock = prompt.split("[REJECTED_PRECEDENTS]", 1)[1].split(
+                "[GEN_1_PUBLIC_LEDGER]", 1
+            )[0]
+            for pline in pblock.splitlines():
+                if pline.startswith("precedent_digest="):
+                    precedent_digest = pline.split("=", 1)[1].strip()
+                elif pline.startswith("- status="):
+                    pm = re.search(r"pattern=(\S+)", pline)
+                    am = re.search(r"action=(\S+)", pline)
+                    if pm and am:
+                        blocked_pairs.add((pm.group(1), am.group(1)))
+
+        emit_calibration = '"predicted_pass_prob"' in prompt
+        out_digest = (
+            self._override_precedent_digest
+            if self._override_precedent_digest is not None
+            else precedent_digest
+        )
 
         proposals: list[dict[str, Any]] = []
         seen_pat_act: set[tuple[str, str]] = set()
@@ -258,33 +454,53 @@ class MockLLMM5ProposerBackend:
                 pat = cues[0]
                 if (pat, act) in seen_pat_act:
                     continue
+                if (not self._ignore_precedents) and (pat, act) in blocked_pairs:
+                    continue
                 seen_pat_act.add((pat, act))
-                proposals.append(
-                    {
-                        "failure_pattern": pat,
-                        "applies_if": [pat],
-                        "excluded_if": list(_OPPOSITE_CUES.get(pat, ())),
-                        "verified_action": act,
-                        "source_alias": alias,
-                        "evidence_seq": seq,
-                        "predicted_effect": f"stabilize_incident_via_{act}",
-                        "falsifier": f"outcome_failed_when_{act}_applied_to_{pat}",
-                    }
-                )
+                prop: dict[str, Any] = {
+                    "failure_pattern": pat,
+                    "applies_if": [pat],
+                    "excluded_if": list(_OPPOSITE_CUES.get(pat, ())),
+                    "verified_action": act,
+                    "source_alias": alias,
+                    "evidence_seq": seq,
+                    "predicted_effect": f"stabilize_incident_via_{act}",
+                    "falsifier": f"outcome_failed_when_{act}_applied_to_{pat}",
+                }
+                if emit_calibration:
+                    prop.update(
+                        {
+                            "hypothesis": f"{pat} resolves reliably via {act}",
+                            "expected_effect": f"gen2_independent_support_for_{act}",
+                            "abort_if": f"gen2_outcome_failed_on_{pat}",
+                            "predicted_pass_prob": self._predicted_pass_prob,
+                            "precedent_digest": out_digest,
+                        }
+                    )
+                proposals.append(prop)
 
         if self._inject_hallucinated_action:
-            proposals.append(
-                {
-                    "failure_pattern": "ttl_expiry=>origin_miss_burst",
-                    "applies_if": ["ttl_expiry=>origin_miss_burst"],
-                    "excluded_if": [],
-                    "verified_action": "reboot_datacenter_hallucinated",
-                    "source_alias": "src-fake",
-                    "evidence_seq": 999,
-                    "predicted_effect": "none",
-                    "falsifier": "none",
-                }
-            )
+            bad_prop: dict[str, Any] = {
+                "failure_pattern": "ttl_expiry=>origin_miss_burst",
+                "applies_if": ["ttl_expiry=>origin_miss_burst"],
+                "excluded_if": [],
+                "verified_action": "reboot_datacenter_hallucinated",
+                "source_alias": "src-fake",
+                "evidence_seq": 999,
+                "predicted_effect": "none",
+                "falsifier": "none",
+            }
+            if emit_calibration:
+                bad_prop.update(
+                    {
+                        "hypothesis": "hallucinated",
+                        "expected_effect": "none",
+                        "abort_if": "none",
+                        "predicted_pass_prob": 0.99,
+                        "precedent_digest": out_digest,
+                    }
+                )
+            proposals.append(bad_prop)
 
         raw = json.dumps(proposals, sort_keys=True)
         out_toks = max(1, len(raw) // 4)
@@ -363,6 +579,12 @@ def induce_and_validate_m5_with_llm(
     proposer_id: str = "gi-v05-llm-proposer-g1",
     validator_id: str = "gi-v05-independent-validator-g2",
     audit_private_tokens: set[str] | None = None,
+    allowed_actions: Sequence[str] = GI_V04_ACTIONS,
+    action_to_canonical: Mapping[str, str] | None = None,
+    precedents: Sequence[Mapping[str, Any]] = (),
+    require_calibration_fields: bool = False,
+    historical_baseline_rate: float = 0.5,
+    world_scope_id: str | None = None,
 ) -> tuple[AbstractPrincipleBook, dict[str, Any]]:
     """Induce candidate M5 principles from Gen-1 via LLM and validate on Gen-2.
 
@@ -372,6 +594,8 @@ def induce_and_validate_m5_with_llm(
     - Strict Gen-1 / Gen-2 separation: proposer sees ONLY ``generation == 1``;
       validator tests candidates strictly on ``generation == 2`` records.
     - Real non-zero setup cost ``C`` accounting (tokens, calls, latency, malformed).
+    - Optional ``RW-IDEA-001`` precedent gating & Brier calibration tracking.
+    - Supports both semantic ``GI_V04_ACTIONS`` and neutral opaque action catalogs.
     """
 
     if not proposer_id.strip() or not validator_id.strip():
@@ -383,8 +607,29 @@ def induce_and_validate_m5_with_llm(
 
     g1_records = [r for r in source_ledger if r.generation == 1]
     g2_records = [r for r in source_ledger if r.generation == 2]
+    # Scope precedents strictly to matching world_scope_id when provided so
+    # rejections from one world/seed/polarity never poison independent worlds.
+    if world_scope_id is not None:
+        applicable_precedents = [
+            p
+            for p in precedents
+            if str(p.get("world_id", p.get("seed_or_run_id", ""))).strip()
+            in (world_scope_id, "*")
+        ]
+    else:
+        applicable_precedents = list(precedents)
+    expected_prec_digest = compute_precedent_digest(applicable_precedents)
+    precedent_blocked: set[tuple[str, str]] = {
+        (str(p.get("failure_pattern", "")).strip(), str(p.get("verified_action", "")).strip())
+        for p in applicable_precedents
+    }
 
-    prompt = build_g1_proposer_prompt(g1_records)
+    prompt = build_g1_proposer_prompt(
+        g1_records,
+        allowed_actions=allowed_actions,
+        precedents=applicable_precedents,
+        require_calibration_fields=require_calibration_fields,
+    )
     forbidden = set(_FORBIDDEN_PRIVATE_TOKENS)
     if audit_private_tokens:
         forbidden.update(audit_private_tokens)
@@ -395,31 +640,44 @@ def induce_and_validate_m5_with_llm(
     prompt_digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
     call_res = proposer_backend.propose(prompt=prompt, seed=seed)
-    parsed_proposals, malformed_count = parse_llm_m5_proposals(call_res.raw_text)
+    parsed_proposals, malformed_count = parse_llm_m5_proposals(
+        call_res.raw_text,
+        allowed_actions=allowed_actions,
+        require_calibration_fields=require_calibration_fields,
+        expected_precedent_digest=(expected_prec_digest if require_calibration_fields else None),
+    )
 
     # Index Gen-1 records by seq so proposer cannot fabricate nonexistent evidence_refs
     g1_by_seq = {r.seq: r for r in g1_records}
     book = AbstractPrincipleBook(min_independent_support=min_independent_support)
     proposed_ids: list[str] = []
+    pid_to_public_action: dict[str, str] = {}
+    pid_to_predicted_prob: dict[str, float] = {}
+    duplicate_rejected_blocked = 0
 
     for cand in parsed_proposals:
+        pat = str(cand["failure_pattern"])
+        act = str(cand["verified_action"])
+        if (pat, act) in precedent_blocked:
+            duplicate_rejected_blocked += 1
+            continue
         ev_seq = int(cand["evidence_seq"])
         src_rec = g1_by_seq.get(ev_seq)
         if (
             src_rec is None
             or not src_rec.succeeded
             or src_rec.service_alias != cand["source_alias"]
-            or src_rec.chosen_action != cand["verified_action"]
+            or src_rec.chosen_action != act
         ):
             malformed_count += 1
             continue
-        act = str(cand["verified_action"])
-        act_cls = ACTION_TO_CLASS[act]
+        canon_act = action_to_canonical.get(act, act) if action_to_canonical else act
+        act_cls = ACTION_TO_CLASS.get(canon_act, f"neutral_action:{act}")
         pid = f"p-v05-{len(proposed_ids):04d}"
         book.propose(
             principle_id=pid,
             scope="cross_service_abstract_v05_llm",
-            failure_pattern=str(cand["failure_pattern"]),
+            failure_pattern=pat,
             applies_if=tuple(cand["applies_if"]),
             excluded_if=tuple(cand["excluded_if"]),
             action_class=act_cls,
@@ -431,6 +689,9 @@ def induce_and_validate_m5_with_llm(
             generation=1,
         )
         proposed_ids.append(pid)
+        pid_to_public_action[pid] = act
+        if "predicted_pass_prob" in cand:
+            pid_to_predicted_prob[pid] = float(cand["predicted_pass_prob"])
 
     # Collect public anonymized symptoms & failed actions strictly per pattern across G1-G2
     pattern_symptoms: dict[str, list[str]] = defaultdict(list)
@@ -447,9 +708,13 @@ def induce_and_validate_m5_with_llm(
             pattern_failed_actions[pat].add(rec.chosen_action)
 
     # Independent Gen-2 Validation (validator_id != proposer_id)
+    calibration_pairs: list[tuple[float, bool]] = []
+    proposal_outcomes: list[dict[str, Any]] = []
+    abstained_precedents_emitted: list[dict[str, str]] = []
+    scope_tag = world_scope_id or f"seed-{seed}"
     for pid in proposed_ids:
         p = next(x for x in book.principles if x.principle_id == pid)
-        target_act = ACTION_CLASS_MAP[p.action_class][0]
+        target_act = pid_to_public_action.get(pid) or ACTION_CLASS_MAP[p.action_class][0]
 
         # Also check any contradicting Gen-1 failure for the same pattern & action
         for g1r in g1_records:
@@ -481,24 +746,61 @@ def induce_and_validate_m5_with_llm(
         book.finalize_insufficient_evidence(pid)
         p.observed_symptoms = tuple(pattern_symptoms.get(p.failure_pattern, ())[:2])
         p.falsified_actions = tuple(sorted(pattern_failed_actions.get(p.failure_pattern, set())))
+        activated = p.status == "active"
+        pred_prob = pid_to_predicted_prob.get(pid)
+        proposal_outcomes.append(
+            {
+                "principle_id": pid,
+                "failure_pattern": p.failure_pattern,
+                "verified_action": target_act,
+                "status": p.status,
+                "activated": activated,
+                "predicted_pass_prob": pred_prob,
+            }
+        )
+        if pred_prob is not None:
+            calibration_pairs.append((pred_prob, activated))
+        if p.status == "abstained":
+            abstained_precedents_emitted.append(
+                PrecedentLedgerEntry(
+                    failure_pattern=p.failure_pattern,
+                    verified_action=target_act,
+                    status="abstained",
+                    reason="insufficient_or_contradicted_gen2_evidence",
+                    seed_or_run_id=scope_tag,
+                ).to_dict()
+            )
 
     active_n = sum(1 for p in book.principles if p.status == "active")
     abstained_n = sum(1 for p in book.principles if p.status == "abstained")
     total_tokens = int(call_res.input_tokens) + int(call_res.output_tokens)
+    calibration_summary = compute_brier_calibration_summary(
+        calibration_pairs,
+        historical_baseline_rate=historical_baseline_rate,
+    )
     cost_report = {
+        "world_scope_id": scope_tag,
         "proposer_model_id": call_res.model_id,
         "proposer_id": proposer_id,
         "validator_id": validator_id,
         "prompt_digest": prompt_digest,
+        "proposer_raw_text": call_res.raw_text,
         "setup_calls": 1,
         "setup_input_tokens": int(call_res.input_tokens),
         "setup_output_tokens": int(call_res.output_tokens),
         "setup_total_tokens": total_tokens,
         "setup_latency_ms": round(float(call_res.latency_ms), 3),
         "setup_malformed_proposals": malformed_count,
+        "duplicate_rejected_proposals_blocked": duplicate_rejected_blocked,
+        "precedent_digest_expected": expected_prec_digest,
+        "require_calibration_fields": require_calibration_fields,
+        "proposal_outcomes": proposal_outcomes,
+        "calibration_summary": calibration_summary,
+        "abstained_precedents_emitted": abstained_precedents_emitted,
         "proposed_count": len(proposed_ids),
         "active_count": active_n,
         "abstained_count": abstained_n,
+        "principle_public_actions": pid_to_public_action,
     }
     return book, cost_report
 
@@ -948,11 +1250,16 @@ def run_gi_v05_two_world_zero_leakage_gate(
 __all__ = [
     "BoundedReasoningTransferBackend",
     "CANONICAL_PUBLIC_PATTERNS",
+    "GI_V05_NEUTRAL_ACTIONS",
+    "GI_V05_PARSER_VERSION",
     "LLMProposalCallResult",
     "M5ProposerBackend",
     "MockLLMM5ProposerBackend",
     "OpenAICompatM5ProposerBackend",
+    "PrecedentLedgerEntry",
     "build_g1_proposer_prompt",
+    "compute_brier_calibration_summary",
+    "compute_precedent_digest",
     "induce_and_validate_m5_with_llm",
     "parse_llm_m5_proposals",
     "parse_v05_action",
