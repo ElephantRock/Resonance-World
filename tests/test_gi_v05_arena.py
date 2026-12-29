@@ -508,3 +508,95 @@ def test_adaptive_neutral_mock_preserves_raw_history_transfer_baseline() -> None
     ]["all_cases"]
     assert adaptive_rh["g1_decision_rate"] == 1.0
     assert adaptive_rh == parent_rh
+
+
+def test_audit_placebo_balance_rejects_action_frequency_skew() -> None:
+    """P2: placebo audit must reject mismatched action histograms even if placebo covers all 4."""
+
+    w = build_gi_v05_world(seed=20270401, law_polarity="normal", action_mode="neutral")
+    placebo_cards = build_placebo_cross_domain_m5_cards(
+        action_catalog=w.action_catalog,
+        seed=w.seed,
+    )
+    repeated_action = w.action_catalog[0]
+    skewed_true_cards = [
+        {
+            "principle_id": f"p-skew-{idx:04d}",
+            "failure_pattern": pat,
+            "applies_if": [pat],
+            "excluded_if": [],
+            "recommended_action": repeated_action,
+            "observed_symptoms": [f"Sample operational incident symptom text for pattern {idx}."],
+            "falsified_actions": [a for a in w.action_catalog if a != repeated_action],
+        }
+        for idx, pat in enumerate(
+            (
+                "concurrency_up=>throughput_up,wait_down",
+                "concurrency_up=>wait_up,throughput_down",
+                "ttl_expiry=>origin_miss_burst",
+                "dependency_stall=>caller_backlog",
+            )
+        )
+    ]
+
+    bal = audit_placebo_balance(
+        true_cards=skewed_true_cards,
+        placebo_cards=placebo_cards,
+        action_catalog=w.action_catalog,
+    )
+    assert bal["balanced"] is False
+    assert any("frequency" in m for m in bal["mismatches"])
+    assert bal["true_action_counts"] == {repeated_action: 4}
+    assert bal["placebo_action_counts"] == {a: 1 for a in w.action_catalog}
+
+
+def test_fragility_flip_mock_restricts_flips_to_requested_case_ids() -> None:
+    """P2: NeutralAwareMockTransferBackend flips only case IDs in flip_perturbed_case_ids."""
+
+    nonexistent_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal",),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        executor_backend=NeutralAwareMockTransferBackend(
+            degrade_raw_history_g2=True,
+            flip_perturbed_case_ids=frozenset({"nonexistent_case"}),
+        ),
+        include_fragility_probe=True,
+        include_adaptation=False,
+    )
+    a9_none = nonexistent_sum["transfer_by_reasoning_budget"]["rb0"]["arms"]["A9_LLM_INDUCED_M5"]
+    assert a9_none["fragility_flips"] == 0
+    assert a9_none["fragility_rate"] == 0.0
+    assert (
+        a9_none["stable_cases_only"]["decisions_total"] == a9_none["all_cases"]["decisions_total"]
+    )
+
+    targeted_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal",),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        executor_backend=NeutralAwareMockTransferBackend(
+            degrade_raw_history_g2=True,
+            flip_perturbed_case_ids=frozenset({"tr_para_g2_A"}),
+        ),
+        include_fragility_probe=True,
+        include_adaptation=False,
+    )
+    a9_one = targeted_sum["transfer_by_reasoning_budget"]["rb0"]["arms"]["A9_LLM_INDUCED_M5"]
+    total_cases = a9_one["all_cases"]["decisions_total"]
+    assert a9_one["fragility_flips"] == 1
+    assert a9_one["fragility_rate"] == round(1 / total_cases, 4)
+    assert a9_one["stable_cases_only"]["decisions_total"] == total_cases - 1
+
+    # Verify blinded transfer prompt never leaks case_id into LLM input
+    w = build_gi_v05_world(seed=20270401, law_polarity="normal", action_mode="neutral")
+    cache_rep = next(c for c in w.transfer_cases if c.case_id == "tr_cache_g2_A")
+    prompt = build_v05_transfer_prompt(
+        arm_id="A9_LLM_INDUCED_M5",
+        report=cache_rep,
+        source_ledger=w.source_ledger,
+        m5_cards=(),
+    )
+    assert cache_rep.case_id not in prompt

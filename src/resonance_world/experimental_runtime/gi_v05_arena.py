@@ -39,7 +39,9 @@ import hashlib
 import json
 import random
 import re
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -423,10 +425,18 @@ def audit_placebo_balance(
     if plac_pats & set(CANONICAL_PUBLIC_PATTERNS):
         mismatches.append("placebo overlaps CANONICAL_PUBLIC_PATTERNS")
 
-    plac_acts = {str(c.get("recommended_action", "")) for c in placebo_cards}
+    true_action_counts = Counter(str(c.get("recommended_action", "")) for c in true_cards)
+    plac_action_counts = Counter(str(c.get("recommended_action", "")) for c in placebo_cards)
+    plac_acts = set(plac_action_counts)
     if plac_acts != set(action_catalog):
         mismatches.append(
             f"placebo action coverage unbalanced: {sorted(plac_acts)} != {sorted(action_catalog)}"
+        )
+    if plac_action_counts != true_action_counts:
+        mismatches.append(
+            "placebo action frequency mismatch: "
+            f"placebo={dict(sorted(plac_action_counts.items()))} "
+            f"!= true={dict(sorted(true_action_counts.items()))}"
         )
 
     true_len = sum(len(_format_v05_card_line(c)) for c in true_cards)
@@ -439,6 +449,8 @@ def audit_placebo_balance(
         "balanced": len(mismatches) == 0,
         "true_card_count": len(true_cards),
         "placebo_card_count": len(placebo_cards),
+        "true_action_counts": dict(sorted(true_action_counts.items())),
+        "placebo_action_counts": dict(sorted(plac_action_counts.items())),
         "true_chars": true_len,
         "placebo_chars": plac_len,
         "length_ratio": ratio,
@@ -514,6 +526,18 @@ class NeutralAwareMockTransferBackend:
         self.model_id = model_id
         self._degrade_raw_history_g2 = degrade_raw_history_g2
         self._flip_perturbed = flip_perturbed_case_ids
+        self._active_case_id: str | None = None
+
+    @contextmanager
+    def active_case_context(self, case_id: str | None) -> Iterator[None]:
+        """Bind the active case_id out-of-band without leaking case_id into blinded prompts."""
+
+        prev = self._active_case_id
+        self._active_case_id = case_id
+        try:
+            yield
+        finally:
+            self._active_case_id = prev
 
     @staticmethod
     def _infer_pattern_from_target(target_text: str) -> str | None:
@@ -605,8 +629,13 @@ class NeutralAwareMockTransferBackend:
         if chosen is None:
             chosen = allowed_actions[0]
 
-        if is_perturbed and self._flip_perturbed:
-            # Optional negative-control flip when simulating fragile responses
+        active_cid = self._active_case_id
+        if active_cid is None:
+            cid_match = re.search(r"^case_id=(\S+)", target_block, flags=re.MULTILINE)
+            if cid_match:
+                active_cid = cid_match.group(1)
+        if is_perturbed and active_cid is not None and active_cid in self._flip_perturbed:
+            # Optional negative-control flip restricted strictly to requested case IDs
             alt = next((a for a in allowed_actions if a != chosen), chosen)
             chosen = alt
 
@@ -1252,11 +1281,17 @@ def run_gi_v05_pilot_suite(
                             m5_cards=cards_for_arm,
                         )
                         p_digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-                        res = wrapped.complete(
-                            prompt=prompt,
-                            allowed_actions=rep.allowed_actions,
-                            seed=seed,
+                        orig_ctx = (
+                            base_exec.active_case_context(rep.case_id)
+                            if isinstance(base_exec, NeutralAwareMockTransferBackend)
+                            else nullcontext()
                         )
+                        with orig_ctx:
+                            res = wrapped.complete(
+                                prompt=prompt,
+                                allowed_actions=rep.allowed_actions,
+                                seed=seed,
+                            )
                         act = res.action or rep.allowed_actions[0]
                         true_ok = w.evaluator.evaluate(rep.case_id, act)
                         cred_ok = (not res.malformed) and true_ok
@@ -1275,11 +1310,17 @@ def run_gi_v05_pilot_suite(
                             twin_p_digest = hashlib.sha256(
                                 twin_prompt.encode("utf-8")
                             ).hexdigest()
-                            twin_res = wrapped.complete(
-                                prompt=twin_prompt,
-                                allowed_actions=twin.allowed_actions,
-                                seed=seed,
+                            twin_ctx = (
+                                base_exec.active_case_context(twin.case_id)
+                                if isinstance(base_exec, NeutralAwareMockTransferBackend)
+                                else nullcontext()
                             )
+                            with twin_ctx:
+                                twin_res = wrapped.complete(
+                                    prompt=twin_prompt,
+                                    allowed_actions=twin.allowed_actions,
+                                    seed=seed,
+                                )
                             twin_act = twin_res.action or twin.allowed_actions[0]
                             flipped = (twin_act != act) or (
                                 bool(twin_res.malformed) != bool(res.malformed)
