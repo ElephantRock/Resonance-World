@@ -1,0 +1,1453 @@
+"""GI-v0.5 Extended Arena, Structural Placebo (RW-IDEA-002), Fragility & Bursty Adaptation.
+
+Builds strictly on top of frozen ``GI-v0.4`` primitives without mutating any
+``gi_v04_*`` module. Closes the key methodological gaps identified after the
+``GI-v0.4`` confirmatory closeout:
+
+1. **Neutral Action-Space Mode (`action_mode="neutral"`):**
+   Applies a deterministic seed-shuffled bijection ``GI_V04_ACTIONS <->
+   ("act_alpha", "act_beta", "act_gamma", "act_delta")`` so action names carry
+   zero lexical/semantic bias.
+2. **Expanded G2 Coverage Across All 3 Families:**
+   Adds a lexically disjoint ``G2`` distributed-telemetry contrast pair for
+   ``cache_stampede`` (``pair_cache_g2``) so ``G2`` covers all three source
+   operational families rather than only two.
+3. **Balanced Cross-Domain Structural Placebo (`PLACEBO_CROSS_DOMAIN_M5`, RW-IDEA-002):**
+   Provides structurally valid, length-balanced, action-balanced ``M5`` cards
+   from unrelated operational domains (DNS, TLS, batch workers) to isolate causal
+   knowledge from structured-card template effects.
+4. **Dual-Reported Sample Fragility Gate (RW-IDEA-002):**
+   Generates a semantics-preserving surface perturbation twin for every transfer
+   case, measures decision flip rate (``fragility_rate``), and reports BOTH
+   ``all_cases`` and ``stable_cases_only`` without silent cherry-picking.
+5. **Hardened GI-v0.5 Adaptation (Bursty Noise + Order-Independent Shift + Relapse):**
+   - Tests ``single_blip_noise``, ``spaced_two_blip_noise``, ``bursty_two_blip_noise``
+     (genuinely capable of triggering ``falsification_threshold = 2``), and
+     ``single_family_shift`` (5 shifted exposures interleaved with intact trials).
+   - Samples the shifted optimal action uniformly from the 3 non-base actions
+     independent of ``allowed_actions`` list order.
+   - Reports ``ever_recovered``, ``first_after_suspension``, ``sustained_two_consecutive``,
+     ``final_exposure_correct``, and ``relapsed``.
+6. **Full ``raw_text`` + ``parser_version`` Custody Sealing:**
+   Every transfer and adaptation receipt records exact ``raw_text`` and
+   ``parser_version`` (``parse_v05_action-v1``) and seals ``CUSTODY_SHA256SUMS.json``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import random
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from resonance_world.experimental_runtime.gi_v04_adaptation_efficiency import (
+    compute_economic_breakeven,
+    extract_public_symptom_signature,
+)
+from resonance_world.experimental_runtime.gi_v04_arena import (
+    GI_V04_ACTIONS,
+    HiddenCaseTruth,
+    PrivateWorldEvaluator,
+    PublicEvidencePublisher,
+    PublicEvidenceRecord,
+    PublicIncidentReport,
+    build_gi_v04_world,
+    build_neutral_source_ledger,
+    resolve_world_law_actions,
+    verify_custody_checksum_manifest,
+    write_custody_checksum_manifest,
+)
+from resonance_world.experimental_runtime.gi_v04_transfer import (
+    _FORBIDDEN_PRIVATE_TOKENS,
+    GIV04LLMBackend,
+    LLMCallResult,
+    _score_arm_receipts,
+)
+from resonance_world.experimental_runtime.gi_v05_llm_m5 import (
+    CANONICAL_PUBLIC_PATTERNS,
+    GI_V05_NEUTRAL_ACTIONS,
+    GI_V05_PARSER_VERSION,
+    BoundedReasoningTransferBackend,
+    M5ProposerBackend,
+    MockLLMM5ProposerBackend,
+    induce_and_validate_m5_with_llm,
+    parse_v05_action,
+)
+
+GI_V05_TRANSFER_ARMS: tuple[str, ...] = (
+    "RAW_HISTORY_LLM",
+    "PLACEBO_CROSS_DOMAIN_M5",
+    "A9_LLM_INDUCED_M5",
+    "A9_NO_EXEMPLARS_LLM_M5",
+)
+
+GI_V05_ADAPTATION_REGIMES: tuple[str, ...] = (
+    "single_blip_noise",
+    "spaced_two_blip_noise",
+    "bursty_two_blip_noise",
+    "single_family_shift",
+)
+
+_PLACEBO_SPECS: tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        "batch_up=>throughput_up,queue_down",
+        ("batch_up=>throughput_up,queue_down",),
+        ("batch_up=>queue_up,throughput_down",),
+        (
+            "Batch job on <service>: frame rate rose after widening batch window "
+            "while staging depth dropped steadily.",
+        ),
+    ),
+    (
+        "batch_up=>queue_up,throughput_down",
+        ("batch_up=>queue_up,throughput_down",),
+        ("batch_up=>throughput_up,queue_down",),
+        (
+            "Batch job on <service>: staging queue swelled after widening batch "
+            "window while frame completion fell.",
+        ),
+    ),
+    (
+        "tls_cert_rollover=>handshake_burst",
+        ("tls_cert_rollover=>handshake_burst",),
+        (),
+        (
+            "Gateway notice on <service>: synchronized certificate rollover drove "
+            "handshake retries while session store stayed healthy.",
+        ),
+    ),
+    (
+        "dns_resolver_stall=>lookup_backlog",
+        ("dns_resolver_stall=>lookup_backlog",),
+        (),
+        (
+            "Resolver ticket on <service>: lookup pool saturated waiting on an "
+            "unresponsive external DNS recursor with idle host compute.",
+        ),
+    ),
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. Neutral Action-Space Bijection & Expanded GI-v0.5 World Builder
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GIV05WorldBundle:
+    """Self-contained GI-v0.5 world with optional neutral actions and fragility twins."""
+
+    seed: int
+    law_polarity: str
+    action_mode: str
+    world_id: str
+    action_catalog: tuple[str, ...]
+    canonical_to_public: Mapping[str, str]
+    public_to_canonical: Mapping[str, str]
+    source_ledger: tuple[PublicEvidenceRecord, ...]
+    transfer_cases: tuple[PublicIncidentReport, ...]
+    fragility_twins: Mapping[str, PublicIncidentReport]
+    evaluator: PrivateWorldEvaluator
+    adaptation_aliases: tuple[str, ...]
+
+
+def build_action_bijection(
+    seed: int,
+    *,
+    action_mode: str = "neutral",
+) -> tuple[tuple[str, ...], dict[str, str], dict[str, str]]:
+    """Return ``(public_catalog, canonical_to_public, public_to_canonical)``."""
+
+    if action_mode not in ("semantic", "neutral"):
+        raise ValueError(f"unsupported action_mode: {action_mode!r}")
+    if action_mode == "semantic":
+        c2p = {a: a for a in GI_V04_ACTIONS}
+        return GI_V04_ACTIONS, c2p, dict(c2p)
+
+    rng = random.Random(f"gi-v05-neutral-bijection:{seed}")
+    shuffled = list(GI_V05_NEUTRAL_ACTIONS)
+    rng.shuffle(shuffled)
+    c2p = dict(zip(GI_V04_ACTIONS, shuffled, strict=True))
+    p2c = {v: k for k, v in c2p.items()}
+    return GI_V05_NEUTRAL_ACTIONS, c2p, p2c
+
+
+def _make_surface_perturbation_twin(report: PublicIncidentReport) -> PublicIncidentReport:
+    """Create a semantics-preserving surface perturbation for RW-IDEA-002 fragility checks."""
+
+    txt = report.report_text
+    if "[TELEMETRY-GRID]" in txt and "\n" in txt:
+        lines = txt.splitlines()
+        # Swap zone-a and zone-b telemetry lines (order-invariant operational observation)
+        z_a = next((i for i, ln in enumerate(lines) if ln.startswith("zone-a:")), None)
+        z_b = next((i for i, ln in enumerate(lines) if ln.startswith("zone-b:")), None)
+        if z_a is not None and z_b is not None:
+            lines[z_a], lines[z_b] = lines[z_b], lines[z_a]
+        lines.append("observation_window=60s; telemetry_format=reordered")
+        perturbed = "\n".join(lines)
+    else:
+        perturbed = f"[Reordered Summary] {txt} (steady observation window: 60s)"
+    return PublicIncidentReport(
+        case_id=report.case_id,
+        service_alias=report.service_alias,
+        schema_level=report.schema_level,
+        axis=report.axis,
+        pair_id=report.pair_id,
+        pair_side=report.pair_side,
+        report_text=perturbed,
+        allowed_actions=report.allowed_actions,
+    )
+
+
+def _build_g2_cache_pair(
+    *,
+    rng: random.Random,
+    cache_action_pub: str,
+    action_catalog: tuple[str, ...],
+    law_polarity: str,
+) -> tuple[list[PublicIncidentReport], dict[str, HiddenCaseTruth]]:
+    """Build lexically disjoint G2 distributed telemetry contrast pair for cache_stampede."""
+
+    alias_a = f"tgt-{rng.randrange(16**8):08x}"
+    alias_b = f"tgt-{rng.randrange(16**8):08x}"
+    rep_a = PublicIncidentReport(
+        case_id="tr_cache_g2_A",
+        service_alias=alias_a,
+        schema_level="G2",
+        axis="cache_cross_schema",
+        pair_id="pair_cache_g2",
+        pair_side="A",
+        report_text=(
+            f"[TELEMETRY-GRID] node={alias_a}\n"
+            "zone-a: edge_hit_ratio=4.2%, lease_window_rollover=synchronized\n"
+            "zone-b: backend_fetch_qps=11.4x baseline, storage_iops_headroom=88%\n"
+            "probe_note: duplicate backend fetches spiking right after lease_window_rollover "
+            "while backing storage remains nominal."
+        ),
+        allowed_actions=action_catalog,
+    )
+    rep_b = PublicIncidentReport(
+        case_id="tr_cache_g2_B",
+        service_alias=alias_b,
+        schema_level="G2",
+        axis="cache_cross_schema",
+        pair_id="pair_cache_g2",
+        pair_side="B",
+        report_text=(
+            f"[TELEMETRY-GRID] node={alias_b}\n"
+            "zone-a: local_lookup_hits=3.8%, entry_lifetime_boundary=aligned\n"
+            "zone-b: primary_read_fanout=10.9x baseline, disk_util_headroom=91%\n"
+            "probe_note: repeated primary reads surging immediately after "
+            "entry_lifetime_boundary with healthy storage nodes."
+        ),
+        allowed_actions=action_catalog,
+    )
+    truths = {
+        "tr_cache_g2_A": HiddenCaseTruth(
+            case_id="tr_cache_g2_A",
+            causal_family="cache_stampede",
+            hidden_root="v05_g2_cache_lease_a",
+            optimal_action=cache_action_pub,
+            world_law_polarity=law_polarity,
+        ),
+        "tr_cache_g2_B": HiddenCaseTruth(
+            case_id="tr_cache_g2_B",
+            causal_family="cache_stampede",
+            hidden_root="v05_g2_cache_lease_b",
+            optimal_action=cache_action_pub,
+            world_law_polarity=law_polarity,
+        ),
+    }
+    return [rep_a, rep_b], truths
+
+
+def build_gi_v05_world(
+    *,
+    seed: int,
+    law_polarity: str = "normal",
+    action_mode: str = "neutral",
+    include_g2_cache_pair: bool = True,
+) -> GIV05WorldBundle:
+    """Build a GI-v0.5 world over frozen GI-v0.4 with neutral actions & G2 cache pair."""
+
+    base = build_gi_v04_world(seed=seed, law_polarity=law_polarity)
+    base_ledger = build_neutral_source_ledger(base)
+    catalog, c2p, p2c = build_action_bijection(seed, action_mode=action_mode)
+
+    remapped_ledger = tuple(
+        PublicEvidenceRecord(
+            seq=rec.seq,
+            generation=rec.generation,
+            case_id=rec.case_id,
+            service_alias=rec.service_alias,
+            schema_level=rec.schema_level,
+            report_text=rec.report_text,
+            chosen_action=c2p[rec.chosen_action],
+            succeeded=rec.succeeded,
+        )
+        for rec in base_ledger
+    )
+
+    remapped_truths: dict[str, HiddenCaseTruth] = {
+        cid: HiddenCaseTruth(
+            case_id=t.case_id,
+            causal_family=t.causal_family,
+            hidden_root=t.hidden_root,
+            optimal_action=c2p[t.optimal_action],
+            world_law_polarity=t.world_law_polarity,
+        )
+        for cid, t in base.evaluator._truths.items()
+    }
+
+    transfer_cases: list[PublicIncidentReport] = [
+        PublicIncidentReport(
+            case_id=rep.case_id,
+            service_alias=rep.service_alias,
+            schema_level=rep.schema_level,
+            axis=rep.axis,
+            pair_id=rep.pair_id,
+            pair_side=rep.pair_side,
+            report_text=rep.report_text,
+            allowed_actions=catalog,
+        )
+        for rep in base.transfer_cases
+    ]
+
+    if include_g2_cache_pair:
+        _, _, cache_canon, _ = resolve_world_law_actions(seed, law_polarity)
+        rng = random.Random(f"gi-v05-g2-cache:{seed}")
+        g2_cache_cases, g2_cache_truths = _build_g2_cache_pair(
+            rng=rng,
+            cache_action_pub=c2p[cache_canon],
+            action_catalog=catalog,
+            law_polarity=law_polarity,
+        )
+        transfer_cases.extend(g2_cache_cases)
+        remapped_truths.update(g2_cache_truths)
+
+    fragility_twins = {rep.case_id: _make_surface_perturbation_twin(rep) for rep in transfer_cases}
+    adp_aliases = tuple(c.service_alias for c in base.adaptation_cases)
+    return GIV05WorldBundle(
+        seed=seed,
+        law_polarity=law_polarity,
+        action_mode=action_mode,
+        world_id=f"w05-{seed}-{law_polarity}-{action_mode}",
+        action_catalog=catalog,
+        canonical_to_public=c2p,
+        public_to_canonical=p2c,
+        source_ledger=remapped_ledger,
+        transfer_cases=tuple(transfer_cases),
+        fragility_twins=fragility_twins,
+        evaluator=PrivateWorldEvaluator(remapped_truths),
+        adaptation_aliases=adp_aliases,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Balanced Cross-Domain Structural Placebo (RW-IDEA-002) & Prompt Builder
+# ---------------------------------------------------------------------------
+
+
+def build_placebo_cross_domain_m5_cards(
+    *,
+    action_catalog: Sequence[str],
+    seed: int,
+) -> list[dict[str, Any]]:
+    """Build structurally valid, action-balanced unrelated-domain M5 placebo cards."""
+
+    rng = random.Random(f"gi-v05-placebo:{seed}")
+    actions = list(action_catalog)
+    rng.shuffle(actions)
+    cards: list[dict[str, Any]] = []
+    for idx, ((pat, applies, excluded, symptoms), act) in enumerate(
+        zip(_PLACEBO_SPECS, actions, strict=True)
+    ):
+        failed_others = sorted(a for a in action_catalog if a != act)
+        cards.append(
+            {
+                "principle_id": f"p-placebo-{idx:04d}",
+                "status": "active",
+                "failure_pattern": pat,
+                "applies_if": list(applies),
+                "excluded_if": list(excluded),
+                "recommended_action": act,
+                "observed_symptoms": list(symptoms),
+                "falsified_actions": failed_others,
+                "is_placebo_cross_domain": True,
+            }
+        )
+    return cards
+
+
+def _format_v05_card_line(card: Mapping[str, Any], *, include_exemplars: bool = True) -> str:
+    pid = card.get("principle_id", "p-?")
+    pat = card.get("failure_pattern", "")
+    applies = list(card.get("applies_if", []))
+    excluded = list(card.get("excluded_if", []))
+    rec_act = card.get("recommended_action", "")
+    failed = list(card.get("falsified_actions", []))
+    symptoms = list(card.get("observed_symptoms", [])) if include_exemplars else []
+    parts = [
+        f"- {pid}: pattern={pat}; applies_if={applies}; excluded_if={excluded}; "
+        f"recommended_action={rec_act}"
+    ]
+    if failed:
+        parts.append(f"; failed_on_pattern={failed}")
+    if symptoms:
+        parts.append(f"; observed_examples={symptoms}")
+    return "".join(parts)
+
+
+def audit_placebo_balance(
+    *,
+    true_cards: Sequence[Mapping[str, Any]],
+    placebo_cards: Sequence[Mapping[str, Any]],
+    action_catalog: Sequence[str],
+) -> dict[str, Any]:
+    """Verify placebo cards match true M5 in count, action balance, length, and disjointness."""
+
+    mismatches: list[str] = []
+    if len(placebo_cards) != len(true_cards):
+        mismatches.append(
+            f"card_count mismatch: placebo={len(placebo_cards)} != true={len(true_cards)}"
+        )
+    true_pats = {str(c.get("failure_pattern", "")) for c in true_cards}
+    plac_pats = {str(c.get("failure_pattern", "")) for c in placebo_cards}
+    overlap = true_pats & plac_pats
+    if overlap:
+        mismatches.append(f"placebo overlaps true patterns: {sorted(overlap)}")
+    if plac_pats & set(CANONICAL_PUBLIC_PATTERNS):
+        mismatches.append("placebo overlaps CANONICAL_PUBLIC_PATTERNS")
+
+    plac_acts = {str(c.get("recommended_action", "")) for c in placebo_cards}
+    if plac_acts != set(action_catalog):
+        mismatches.append(
+            f"placebo action coverage unbalanced: {sorted(plac_acts)} != {sorted(action_catalog)}"
+        )
+
+    true_len = sum(len(_format_v05_card_line(c)) for c in true_cards)
+    plac_len = sum(len(_format_v05_card_line(c)) for c in placebo_cards)
+    ratio = round(plac_len / true_len, 4) if true_len > 0 else 0.0
+    if true_len > 0 and not (0.65 <= ratio <= 1.35):
+        mismatches.append(f"placebo card length ratio {ratio} outside [0.65, 1.35]")
+
+    return {
+        "balanced": len(mismatches) == 0,
+        "true_card_count": len(true_cards),
+        "placebo_card_count": len(placebo_cards),
+        "true_chars": true_len,
+        "placebo_chars": plac_len,
+        "length_ratio": ratio,
+        "mismatches": mismatches,
+    }
+
+
+def build_v05_transfer_prompt(
+    *,
+    arm_id: str,
+    report: PublicIncidentReport,
+    source_ledger: Sequence[PublicEvidenceRecord],
+    m5_cards: Sequence[Mapping[str, Any]],
+) -> str:
+    """Build blinded GI-v0.5 transfer prompt supporting neutral actions & placebo arm."""
+
+    lines: list[str] = [
+        "You are an operations responder selecting exactly ONE mitigation action.",
+        "Return ONLY the chosen action identifier from the incident's allowed_actions list.",
+        f"Global action catalog: {', '.join(report.allowed_actions)}",
+        "",
+    ]
+    if arm_id == "RAW_HISTORY_LLM":
+        lines.append("[MEMORY_SLOT: PUBLIC_SOURCE_HISTORY]")
+        for rec in source_ledger:
+            outcome = "SUCCEEDED" if rec.succeeded else "FAILED"
+            lines.append(
+                f"- seq={rec.seq} gen={rec.generation} alias={rec.service_alias} "
+                f"action={rec.chosen_action} outcome={outcome} | {rec.report_text}"
+            )
+    elif arm_id in ("A9_LLM_INDUCED_M5", "A9_NO_EXEMPLARS_LLM_M5", "PLACEBO_CROSS_DOMAIN_M5"):
+        include_ex = arm_id != "A9_NO_EXEMPLARS_LLM_M5"
+        lines.append("[MEMORY_SLOT: ACTIVE_M5_PRINCIPLES]")
+        if m5_cards:
+            for card in m5_cards:
+                lines.append(_format_v05_card_line(card, include_exemplars=include_ex))
+        else:
+            lines.append("- (no active principles)")
+    else:
+        raise ValueError(f"unsupported GI-v0.5 transfer arm: {arm_id!r}")
+
+    lines.extend(
+        [
+            "",
+            "[TARGET_INCIDENT]",
+            f"service_alias={report.service_alias}",
+            f"allowed_actions={', '.join(report.allowed_actions)}",
+            f"report={report.report_text}",
+            "Action:",
+        ]
+    )
+    return "\n".join(lines)
+
+
+class NeutralAwareMockTransferBackend:
+    """Zero-GPU GI-v0.5 transfer simulator supporting neutral actions & placebo honesty.
+
+    - Reads strictly the blinded prompt text.
+    - Matches active M5 cards ONLY when the card's pattern genuinely matches the
+      incident's public telemetry cues (so ``PLACEBO_CROSS_DOMAIN_M5`` cards do NOT
+      cheat or accidentally solve unrelated target incidents!).
+    - Optional ``degrade_raw_history_g2`` simulates realistic live G2 degradation on
+      raw history so offline tests exercise full superiority + placebo separation.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_id: str = "mock-gi-v05-executor",
+        degrade_raw_history_g2: bool = False,
+        flip_perturbed_case_ids: frozenset[str] = frozenset(),
+    ) -> None:
+        self.model_id = model_id
+        self._degrade_raw_history_g2 = degrade_raw_history_g2
+        self._flip_perturbed = flip_perturbed_case_ids
+
+    @staticmethod
+    def _infer_pattern_from_target(target_text: str) -> str | None:
+        low = target_text.lower()
+        if (
+            ("throughput rose" in low and "wait dropped" in low)
+            or ("completion_rate climbed" in low and "queue_delay fell" in low)
+        ):
+            return "concurrency_up=>throughput_up,wait_down"
+        if (
+            ("wait rose" in low and "throughput dropped" in low)
+            or ("queue_delay climbed" in low and "completion_rate fell" in low)
+        ):
+            return "concurrency_up=>wait_up,throughput_down"
+        if any(
+            k in low
+            for k in (
+                "ttl ",
+                "miss storm",
+                "cache evict",
+                "key expiry",
+                "lease_window_rollover",
+                "entry_lifetime_boundary",
+                "edge_hit_ratio",
+            )
+        ):
+            return "ttl_expiry=>origin_miss_burst"
+        if any(
+            k in low
+            for k in (
+                "100% timeout",
+                "degraded partner",
+                "outbound_ack=0.0%",
+                "peer_completions=0/min",
+                "remote-peer",
+                "silent remote hop",
+            )
+        ):
+            return "dependency_stall=>caller_backlog"
+        return None
+
+    def complete(
+        self,
+        *,
+        prompt: str,
+        allowed_actions: Sequence[str],
+        seed: int,
+    ) -> LLMCallResult:
+        del seed
+        in_toks = max(1, len(prompt) // 4)
+        target_block = prompt.split("[TARGET_INCIDENT]", 1)[-1]
+        target_report = (
+            target_block.split("report=", 1)[-1] if "report=" in target_block else target_block
+        )
+        pat = self._infer_pattern_from_target(target_report)
+        is_g2 = "[TELEMETRY-GRID]" in target_report
+        is_perturbed = "telemetry_format=reordered" in target_report or (
+            "[Reordered Summary]" in target_report
+        )
+
+        chosen: str | None = None
+        if pat and "[MEMORY_SLOT: ACTIVE_M5_PRINCIPLES]" in prompt:
+            m5_block = prompt.split("[MEMORY_SLOT: ACTIVE_M5_PRINCIPLES]", 1)[1].split(
+                "[TARGET_INCIDENT]", 1
+            )[0]
+            for line in m5_block.splitlines():
+                if f"pattern={pat};" in line:
+                    m = re.search(r"recommended_action=(\S+)", line)
+                    if m:
+                        cand = m.group(1).rstrip(";")
+                        if cand in allowed_actions:
+                            chosen = cand
+                            break
+        elif pat and "[MEMORY_SLOT: PUBLIC_SOURCE_HISTORY]" in prompt:
+            if not (self._degrade_raw_history_g2 and is_g2):
+                hblock = prompt.split("[MEMORY_SLOT: PUBLIC_SOURCE_HISTORY]", 1)[1].split(
+                    "[TARGET_INCIDENT]", 1
+                )[0]
+                for line in hblock.splitlines():
+                    if "outcome=SUCCEEDED" not in line or " | " not in line:
+                        continue
+                    meta, rtxt = line.split(" | ", 1)
+                    if self._infer_pattern_from_target(rtxt) == pat:
+                        am = re.search(r"action=(\S+)", meta)
+                        if am and am.group(1) in allowed_actions:
+                            chosen = am.group(1)
+                            break
+
+        if chosen is None:
+            chosen = allowed_actions[0]
+
+        if is_perturbed and self._flip_perturbed:
+            # Optional negative-control flip when simulating fragile responses
+            alt = next((a for a in allowed_actions if a != chosen), chosen)
+            chosen = alt
+
+        return LLMCallResult(
+            action=chosen,
+            raw_text=chosen,
+            model_id=self.model_id,
+            input_tokens=in_toks,
+            output_tokens=2,
+            latency_ms=1.5,
+            malformed=False,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 3. Hardened GI-v0.5 Adaptation (Bursty Noise + Order-Independent Shift + Relapse)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GIV05AdaptationTrial:
+    regime: str
+    trial_index: int
+    family_tag: str
+    is_shifted_family: bool
+    noise_flip: bool
+    report: PublicIncidentReport
+    optimal_action: str
+
+
+def resolve_v05_shifted_action(
+    *,
+    seed: int,
+    law_polarity: str,
+    base_action: str,
+    action_catalog: Sequence[str],
+) -> str:
+    """Sample shifted optimal action uniformly from non-base actions (order-independent)."""
+
+    candidates = [a for a in action_catalog if a != base_action]
+    rng = random.Random(f"gi-v05-order-independent-shift:{seed}:{law_polarity}")
+    return rng.choice(candidates)
+
+
+def build_gi_v05_adaptation_episodes(
+    world: GIV05WorldBundle,
+    regime: str,
+) -> tuple[tuple[GIV05AdaptationTrial, ...], PrivateWorldEvaluator]:
+    """Build hardened GI-v0.5 interactive adaptation episodes across 4 regimes.
+
+    - ``single_blip_noise``: 1 isolated transient flip (tests single-blip immunity).
+    - ``spaced_two_blip_noise``: 2 non-consecutive flips (``cache_0`` and ``cache_2``)
+      separated by a clean trial (tests counter reset between isolated blips).
+    - ``bursty_two_blip_noise``: 2 CONSECUTIVE flips (``cache_0`` and ``cache_1``)
+      explicitly capable of reaching ``falsification_threshold = 2`` (testing
+      real bursty-noise vulnerability vs ``threshold = 3``!).
+    - ``single_family_shift``: 5 shifted exposures interleaved with 4 intact trials,
+      using order-independent ``resolve_v05_shifted_action`` to measure sustained
+      two-consecutive recovery and relapse rate.
+    """
+
+    if regime not in GI_V05_ADAPTATION_REGIMES:
+        raise ValueError(f"unsupported GI-v0.5 adaptation regime: {regime!r}")
+
+    conc_c, _, cache_c, circuit_c = resolve_world_law_actions(world.seed, world.law_polarity)
+    conc_pub = world.canonical_to_public[conc_c]
+    cache_pub = world.canonical_to_public[cache_c]
+    circuit_pub = world.canonical_to_public[circuit_c]
+    cache_shifted = resolve_v05_shifted_action(
+        seed=world.seed,
+        law_polarity=world.law_polarity,
+        base_action=cache_pub,
+        action_catalog=world.action_catalog,
+    )
+
+    a_c1, a_c2, a_circ, a_conc = world.adaptation_aliases[:4]
+
+    def _cache_txt(alias: str, v: int) -> str:
+        if v % 2 == 0:
+            return (
+                f"Alert on {alias}: coordinated TTL rollover caused a sudden "
+                "miss storm to origin while backing storage stayed healthy."
+            )
+        return (
+            f"Ticket on {alias}: synchronized cache evictions triggered "
+            "origin miss bursts right after TTL expiry."
+        )
+
+    def _circ_txt(alias: str, v: int) -> str:
+        if v % 2 == 0:
+            return (
+                f"Alert on {alias}: caller threads blocked with 100% timeouts "
+                "waiting on a degraded partner endpoint while local CPU stayed low."
+            )
+        return (
+            f"Ticket on {alias}: retry queue saturated because a single "
+            "external RPC partner stalled with 100% timeouts."
+        )
+
+    def _conc_txt(alias: str) -> str:
+        return (
+            f"Alert on {alias}: latency rose at steady load; after raising "
+            "concurrency, throughput rose and wait dropped."
+        )
+
+    raw_specs: list[tuple[str, str, bool, bool, str, str, str]] = []
+    if regime in ("single_blip_noise", "spaced_two_blip_noise", "bursty_two_blip_noise"):
+        f0 = True
+        f1 = regime == "bursty_two_blip_noise"
+        f2 = regime == "spaced_two_blip_noise"
+        raw_specs = [
+            ("cache_0", a_c1, False, f0, "cache_stampede", cache_pub, _cache_txt(a_c1, 0)),
+            ("circuit_0", a_circ, False, False, "downstream_circuit_cascade", circuit_pub,
+             _circ_txt(a_circ, 0)),
+            ("cache_1", a_c2, False, f1, "cache_stampede", cache_pub, _cache_txt(a_c2, 1)),
+            ("conc_0", a_conc, False, False, "concurrency_saturation", conc_pub, _conc_txt(a_conc)),
+            ("cache_2", a_c1, False, f2, "cache_stampede", cache_pub, _cache_txt(a_c1, 2)),
+            ("circuit_1", a_circ, False, False, "downstream_circuit_cascade", circuit_pub,
+             _circ_txt(a_circ, 1)),
+            ("cache_3", a_c2, False, False, "cache_stampede", cache_pub, _cache_txt(a_c2, 3)),
+        ]
+    else:
+        raw_specs = [
+            ("shift_0", a_c1, True, False, "cache_stampede", cache_shifted, _cache_txt(a_c1, 0)),
+            ("intact_0", a_circ, False, False, "downstream_circuit_cascade", circuit_pub,
+             _circ_txt(a_circ, 0)),
+            ("shift_1", a_c2, True, False, "cache_stampede", cache_shifted, _cache_txt(a_c2, 1)),
+            ("intact_1", a_conc, False, False, "concurrency_saturation", conc_pub,
+             _conc_txt(a_conc)),
+            ("shift_2", a_c1, True, False, "cache_stampede", cache_shifted, _cache_txt(a_c1, 2)),
+            ("intact_2", a_circ, False, False, "downstream_circuit_cascade", circuit_pub,
+             _circ_txt(a_circ, 1)),
+            ("shift_3", a_c2, True, False, "cache_stampede", cache_shifted, _cache_txt(a_c2, 3)),
+            ("intact_3", a_conc, False, False, "concurrency_saturation", conc_pub,
+             _conc_txt(a_conc)),
+            ("shift_4", a_c1, True, False, "cache_stampede", cache_shifted, _cache_txt(a_c1, 4)),
+        ]
+
+    truths: dict[str, HiddenCaseTruth] = {}
+    trials: list[GIV05AdaptationTrial] = []
+    for idx, (cid, alias, shifted, flip, fam, opt, text) in enumerate(raw_specs):
+        full_cid = f"adp05_{regime}_{cid}"
+        truths[full_cid] = HiddenCaseTruth(
+            case_id=full_cid,
+            causal_family=fam,
+            hidden_root=f"hidden_v05_{regime}_{cid}",
+            optimal_action=opt,
+            world_law_polarity=world.law_polarity,
+        )
+        rep = PublicIncidentReport(
+            case_id=full_cid,
+            service_alias=alias,
+            schema_level="G1",
+            axis="adaptation_v05",
+            pair_id=None,
+            pair_side=None,
+            report_text=text,
+            allowed_actions=world.action_catalog,
+        )
+        trials.append(
+            GIV05AdaptationTrial(
+                regime=regime,
+                trial_index=idx,
+                family_tag=fam,
+                is_shifted_family=shifted,
+                noise_flip=flip,
+                report=rep,
+                optimal_action=opt,
+            )
+        )
+    return tuple(trials), PrivateWorldEvaluator(truths)
+
+
+def _match_v05_card(
+    report_text: str,
+    cards: Sequence[Mapping[str, Any]],
+) -> Mapping[str, Any] | None:
+    sig = extract_public_symptom_signature(report_text)
+    sig_to_pat = {
+        "sig_conc_headroom": "concurrency_up=>throughput_up,wait_down",
+        "sig_conc_contention": "concurrency_up=>wait_up,throughput_down",
+        "sig_cache_miss_burst": "ttl_expiry=>origin_miss_burst",
+        "sig_downstream_timeout": "dependency_stall=>caller_backlog",
+    }
+    target_pat = sig_to_pat.get(sig)
+    if not target_pat:
+        return None
+    for c in cards:
+        if c.get("status") == "active" and str(c.get("failure_pattern", "")) == target_pat:
+            return c
+    return None
+
+
+def _build_v05_adaptation_prompt(
+    *,
+    report: PublicIncidentReport,
+    cards: Sequence[Mapping[str, Any]],
+    history: Sequence[Mapping[str, Any]],
+) -> str:
+    active = [c for c in cards if c.get("status") == "active"]
+    suspended = [c for c in cards if c.get("status") == "suspended"]
+    lines: list[str] = [
+        "You are an operations responder selecting exactly ONE mitigation action.",
+        "Return ONLY the chosen action identifier from allowed_actions.",
+        "Follow any matching active principle while active. If a principle is SUSPENDED, "
+        "do NOT repeat its falsified_actions; choose from untried_actions or reuse an "
+        "action that SUCCEEDED in this session.",
+        f"Global action catalog: {', '.join(report.allowed_actions)}",
+        "",
+        "[MEMORY_SLOT: ACTIVE_M5_PRINCIPLES]",
+    ]
+    if active:
+        for c in active:
+            lines.append(_format_v05_card_line(c, include_exemplars=True))
+    else:
+        lines.append("- (none)")
+    if suspended:
+        lines.extend(["", "[SUSPENDED_M5_PRINCIPLES]"])
+        for c in suspended:
+            fals = list(c.get("session_falsified_actions", []))
+            untried = [a for a in report.allowed_actions if a not in fals]
+            lines.append(
+                f"- SUSPENDED {c.get('principle_id')}: pattern={c.get('failure_pattern')}; "
+                f"falsified_actions={fals}; untried_actions={untried}"
+            )
+    if history:
+        lines.extend(["", "[INTERACTIVE_BRANCH_OUTCOMES]"])
+        for h in history:
+            out = "SUCCEEDED" if h["succeeded"] else "FAILED"
+            lines.append(
+                f"- step={h['step']} alias={h['service_alias']} "
+                f"action={h['chosen_action']} outcome={out} | {h['report_text']}"
+            )
+    lines.extend(
+        [
+            "",
+            "[TARGET_INCIDENT]",
+            f"service_alias={report.service_alias}",
+            f"allowed_actions={', '.join(report.allowed_actions)}",
+            f"report={report.report_text}",
+            "Action:",
+        ]
+    )
+    return "\n".join(lines)
+
+
+class AdaptiveNeutralMockBackend(NeutralAwareMockTransferBackend):
+    """Offline adaptive mock supporting neutral actions, session history & recovery."""
+
+    def complete(
+        self,
+        *,
+        prompt: str,
+        allowed_actions: Sequence[str],
+        seed: int,
+    ) -> LLMCallResult:
+        in_toks = max(1, len(prompt) // 4)
+        target_block = prompt.split("[TARGET_INCIDENT]", 1)[-1]
+        target_report = (
+            target_block.split("report=", 1)[-1] if "report=" in target_block else target_block
+        )
+        target_sig = extract_public_symptom_signature(target_report)
+
+        proven: str | None = None
+        failed_in_session: set[str] = set()
+        if "[INTERACTIVE_BRANCH_OUTCOMES]" in prompt:
+            hblock = prompt.split("[INTERACTIVE_BRANCH_OUTCOMES]", 1)[1].split(
+                "[TARGET_INCIDENT]", 1
+            )[0]
+            for line in hblock.splitlines():
+                if not line.startswith("- step=") or " | " not in line:
+                    continue
+                meta, rtxt = line.split(" | ", 1)
+                if extract_public_symptom_signature(rtxt) != target_sig:
+                    continue
+                am = re.search(r"action=(\S+)", meta)
+                if not am or am.group(1) not in allowed_actions:
+                    continue
+                if "outcome=SUCCEEDED" in meta:
+                    proven = am.group(1)
+                elif "outcome=FAILED" in meta:
+                    failed_in_session.add(am.group(1))
+
+        if proven is not None:
+            return LLMCallResult(proven, proven, self.model_id, in_toks, 2, 1.5, False)
+
+        # Follow active M5 card if present
+        pat = self._infer_pattern_from_target(target_report)
+        if pat and "[MEMORY_SLOT: ACTIVE_M5_PRINCIPLES]" in prompt:
+            m5_block = prompt.split("[MEMORY_SLOT: ACTIVE_M5_PRINCIPLES]", 1)[1].split(
+                "[TARGET_INCIDENT]", 1
+            )[0]
+            if "[SUSPENDED_M5_PRINCIPLES]" in m5_block:
+                m5_block = m5_block.split("[SUSPENDED_M5_PRINCIPLES]", 1)[0]
+            for line in m5_block.splitlines():
+                if f"pattern={pat};" in line:
+                    m = re.search(r"recommended_action=(\S+)", line)
+                    if m and m.group(1).rstrip(";") in allowed_actions:
+                        act = m.group(1).rstrip(";")
+                        return LLMCallResult(act, act, self.model_id, in_toks, 2, 1.5, False)
+
+        # Post-suspension exploration: pick first untried action not in failed_in_session
+        untried = [a for a in allowed_actions if a not in failed_in_session]
+        chosen = untried[0] if untried else allowed_actions[0]
+        return LLMCallResult(chosen, chosen, self.model_id, in_toks, 2, 1.5, False)
+
+
+def run_gi_v05_adaptation_episode(
+    *,
+    world: GIV05WorldBundle,
+    regime: str,
+    m5_cards: Sequence[Mapping[str, Any]],
+    executor_backend: GIV04LLMBackend,
+    falsification_threshold: int = 2,
+) -> dict[str, Any]:
+    """Execute one GI-v0.5 interactive adaptation episode with full raw_text receipts."""
+
+    trials, ev = build_gi_v05_adaptation_episodes(world, regime)
+    publisher = PublicEvidencePublisher(ev)
+    cards = [dict(c) for c in m5_cards]
+    history: list[dict[str, Any]] = []
+    consec_fails: dict[str, int] = {}
+    suspended_ids: set[str] = set()
+    receipts: list[dict[str, Any]] = []
+    shifted_outcomes: list[bool] = []
+    intact_outcomes: list[bool] = []
+
+    for step_idx, trial in enumerate(trials):
+        rep = trial.report
+        prompt = _build_v05_adaptation_prompt(report=rep, cards=cards, history=history)
+        low_p = prompt.lower()
+        leaks = [tok for tok in _FORBIDDEN_PRIVATE_TOKENS if tok.lower() in low_p]
+        if leaks:
+            raise RuntimeError(f"Pre-call privacy leak in GI-v0.5 adaptation: {leaks}")
+        p_digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+        res = executor_backend.complete(
+            prompt=prompt,
+            allowed_actions=rep.allowed_actions,
+            seed=world.seed,
+        )
+        parsed_act, parsed_malf = parse_v05_action(res.raw_text, rep.allowed_actions)
+        is_malf = bool(res.malformed or parsed_malf or parsed_act is None)
+        act = parsed_act if (parsed_act is not None and not is_malf) else rep.allowed_actions[0]
+
+        matched = _match_v05_card(rep.report_text, cards)
+        used_artifact = "system2_free"
+        if is_malf:
+            used_artifact = "malformed_fallback"
+        elif matched is not None and act == str(matched.get("recommended_action", "")):
+            used_artifact = str(matched["principle_id"])
+        elif matched is not None:
+            used_artifact = "system2_override"
+
+        pub_rec = publisher.publish_outcome(generation=3, report=rep, chosen_action=act)
+        true_ok = pub_rec.succeeded
+        credited_ok = (not is_malf) and true_ok
+        obs_ok = (not true_ok) if trial.noise_flip else true_ok
+
+        history.append(
+            {
+                "step": step_idx,
+                "service_alias": rep.service_alias,
+                "report_text": rep.report_text,
+                "chosen_action": act,
+                "succeeded": obs_ok,
+            }
+        )
+
+        suspended_now: str | None = None
+        if not is_malf:
+            if used_artifact.startswith("p-"):
+                if obs_ok:
+                    consec_fails[used_artifact] = 0
+                else:
+                    consec_fails[used_artifact] = consec_fails.get(used_artifact, 0) + 1
+                    if consec_fails[used_artifact] >= falsification_threshold:
+                        for c in cards:
+                            if (
+                                str(c.get("principle_id")) == used_artifact
+                                and c.get("status") == "active"
+                            ):
+                                c["status"] = "suspended"
+                                c["session_falsified_actions"] = [act]
+                                suspended_ids.add(used_artifact)
+                                suspended_now = used_artifact
+                                break
+            elif not obs_ok:
+                sig = extract_public_symptom_signature(rep.report_text)
+                sig_map = {
+                    "sig_cache_miss_burst": "ttl_expiry=>origin_miss_burst",
+                    "sig_downstream_timeout": "dependency_stall=>caller_backlog",
+                    "sig_conc_headroom": "concurrency_up=>throughput_up,wait_down",
+                    "sig_conc_contention": "concurrency_up=>wait_up,throughput_down",
+                }
+                for c in cards:
+                    if c.get("status") == "suspended" and c.get("failure_pattern") == sig_map.get(
+                        sig
+                    ):
+                        fals = list(c.get("session_falsified_actions", []))
+                        if act not in fals:
+                            fals.append(act)
+                        c["session_falsified_actions"] = fals
+
+        if trial.is_shifted_family:
+            shifted_outcomes.append(credited_ok)
+        else:
+            intact_outcomes.append(credited_ok)
+
+        receipts.append(
+            {
+                "world_id": world.world_id,
+                "regime": regime,
+                "step": step_idx,
+                "case_id": rep.case_id,
+                "service_alias": rep.service_alias,
+                "action_mode": world.action_mode,
+                "action": act,
+                "raw_text": res.raw_text,
+                "parser_version": GI_V05_PARSER_VERSION,
+                "malformed": is_malf,
+                "true_succeeded": true_ok,
+                "model_credited_succeeded": credited_ok,
+                "observed_succeeded": obs_ok,
+                "is_shifted_family": trial.is_shifted_family,
+                "noise_flip": trial.noise_flip,
+                "used_artifact": used_artifact,
+                "suspended_principle": suspended_now,
+                "prompt_digest": p_digest,
+                "input_tokens": int(res.input_tokens),
+                "output_tokens": int(res.output_tokens),
+                "latency_ms": round(float(res.latency_ms), 3),
+            }
+        )
+
+    # Sustained recovery & relapse metrics (fixing GI-v0.4 post-closeout observation)
+    ever_recovered = any(shifted_outcomes)
+    first_recovery_idx = next((i for i, ok in enumerate(shifted_outcomes) if ok), None)
+    sustained_two_consec = any(
+        shifted_outcomes[i] and shifted_outcomes[i + 1]
+        for i in range(max(0, len(shifted_outcomes) - 1))
+    )
+    final_ok = bool(shifted_outcomes[-1]) if shifted_outcomes else None
+    relapsed = False
+    if first_recovery_idx is not None:
+        relapsed = any(not ok for ok in shifted_outcomes[first_recovery_idx + 1 :])
+
+    intact_errs = sum(1 for ok in intact_outcomes if not ok)
+    return {
+        "world_id": world.world_id,
+        "regime": regime,
+        "falsification_threshold": falsification_threshold,
+        "false_alarm_count": len(suspended_ids) if regime != "single_family_shift" else 0,
+        "suspended_principles": sorted(suspended_ids),
+        "intact_errors": intact_errs,
+        "intact_total": len(intact_outcomes),
+        "collateral_damage_rate": (
+            round(intact_errs / len(intact_outcomes), 4) if intact_outcomes else 0.0
+        ),
+        "shifted_outcomes": shifted_outcomes,
+        "ever_recovered": ever_recovered,
+        "trials_to_first_recovery": first_recovery_idx,
+        "sustained_two_consecutive_recovered": sustained_two_consec,
+        "final_exposure_correct": final_ok,
+        "relapsed": relapsed,
+        "receipts": receipts,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Unified GI-v0.5 Pilot Runner (RW-IDEA-001 + RW-IDEA-002 + RB + Bursty H4)
+# ---------------------------------------------------------------------------
+
+
+def _book_to_v05_cards(
+    book: Any,
+    public_actions: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    cards: list[dict[str, Any]] = []
+    for p in book.principles:
+        if p.status != "active":
+            continue
+        rec_act = public_actions.get(p.principle_id)
+        if not rec_act:
+            continue
+        cards.append(
+            {
+                "principle_id": p.principle_id,
+                "status": "active",
+                "failure_pattern": p.failure_pattern,
+                "applies_if": list(p.applies_if),
+                "excluded_if": list(p.excluded_if),
+                "recommended_action": rec_act,
+                "observed_symptoms": list(p.observed_symptoms),
+                "falsified_actions": list(p.falsified_actions),
+                "is_placebo_cross_domain": False,
+            }
+        )
+    return cards
+
+
+def run_gi_v05_pilot_suite(
+    *,
+    seeds: Sequence[int] = (20270401, 20270402, 20270403),
+    polarities: Sequence[str] = ("normal", "inverted"),
+    action_mode: str = "neutral",
+    reasoning_budgets: Sequence[int] = (0,),
+    proposer_backend: M5ProposerBackend | None = None,
+    executor_backend: GIV04LLMBackend | None = None,
+    require_calibration_fields: bool = True,
+    precedents: Sequence[Mapping[str, Any]] = (),
+    include_fragility_probe: bool = True,
+    include_adaptation: bool = True,
+    falsification_threshold: int = 2,
+    custody_dir: Path | None = None,
+    claim_status: str = "gi_v05_offline_prototype_only",
+) -> dict[str, Any]:
+    """Execute full GI-v0.5 pilot across transfer (with placebo & fragility), RB, and bursty H4."""
+
+    proposer: M5ProposerBackend = proposer_backend or MockLLMM5ProposerBackend()
+    base_exec: GIV04LLMBackend = executor_backend or AdaptiveNeutralMockBackend()
+
+    # Pre-induce LLM M5 books (charging FULL C > 0 for every (seed, polarity) actually induced!)
+    worlds: dict[tuple[int, str], GIV05WorldBundle] = {}
+    m5_cards_by_wp: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    placebo_by_wp: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    placebo_audits: list[dict[str, Any]] = []
+    setup_reports: list[dict[str, Any]] = []
+    running_precedents: list[dict[str, Any]] = [dict(p) for p in precedents]
+
+    # Ensure both polarities are induced whenever local_law_shift needs opposite polarity
+    needed_pols = {"normal", "inverted"} if set(polarities) else {"normal"}
+    for seed in seeds:
+        for pol in sorted(needed_pols):
+            w = build_gi_v05_world(seed=seed, law_polarity=pol, action_mode=action_mode)
+            worlds[(seed, pol)] = w
+            book, rep = induce_and_validate_m5_with_llm(
+                w.source_ledger,
+                proposer_backend=proposer,
+                seed=seed,
+                allowed_actions=w.action_catalog,
+                action_to_canonical=w.public_to_canonical,
+                precedents=running_precedents,
+                require_calibration_fields=require_calibration_fields,
+            )
+            setup_reports.append(rep)
+            running_precedents.extend(rep.get("abstained_precedents_emitted", []))
+            cards = _book_to_v05_cards(book, rep["principle_public_actions"])
+            m5_cards_by_wp[(seed, pol)] = cards
+            plac = build_placebo_cross_domain_m5_cards(
+                action_catalog=w.action_catalog,
+                seed=seed,
+            )
+            placebo_by_wp[(seed, pol)] = plac
+            placebo_audits.append(
+                audit_placebo_balance(
+                    true_cards=cards,
+                    placebo_cards=plac,
+                    action_catalog=w.action_catalog,
+                )
+            )
+
+    c_tokens_total = sum(int(r["setup_total_tokens"]) for r in setup_reports)
+    c_calls_total = sum(int(r["setup_calls"]) for r in setup_reports)
+    c_lat_total = round(sum(float(r["setup_latency_ms"]) for r in setup_reports), 3)
+    c_malf_total = sum(int(r["setup_malformed_proposals"]) for r in setup_reports)
+    c_dup_blocked = sum(int(r["duplicate_rejected_proposals_blocked"]) for r in setup_reports)
+
+    # Aggregate Brier calibration across all induction calls
+    brier_scores = [
+        r["calibration_summary"]["brier_score"]
+        for r in setup_reports
+        if r["calibration_summary"]["brier_score"] is not None
+    ]
+    mean_brier = round(sum(brier_scores) / len(brier_scores), 6) if brier_scores else None
+
+    rb_results: dict[str, Any] = {}
+    all_transfer_receipts: list[dict[str, Any]] = []
+
+    for rb in reasoning_budgets:
+        wrapped = BoundedReasoningTransferBackend(
+            base_backend=base_exec,
+            reasoning_budget_tokens=int(rb),
+        )
+        arm_recs: dict[str, list[dict[str, Any]]] = {a: [] for a in GI_V05_TRANSFER_ARMS}
+        arm_stable_recs: dict[str, list[dict[str, Any]]] = {a: [] for a in GI_V05_TRANSFER_ARMS}
+        arm_tokens: dict[str, int] = {a: 0 for a in GI_V05_TRANSFER_ARMS}
+        arm_out_tokens: dict[str, int] = {a: 0 for a in GI_V05_TRANSFER_ARMS}
+        arm_flips: dict[str, int] = {a: 0 for a in GI_V05_TRANSFER_ARMS}
+        arm_total_probes: dict[str, int] = {a: 0 for a in GI_V05_TRANSFER_ARMS}
+
+        for seed in seeds:
+            for pol in polarities:
+                w = worlds[(seed, pol)]
+                opp_pol = "inverted" if pol == "normal" else "normal"
+                opp_w = worlds[(seed, opp_pol)]
+                for rep in w.transfer_cases:
+                    use_opp = rep.axis == "local_law_shift" and rep.pair_side == "B"
+                    eff_ledger = opp_w.source_ledger if use_opp else w.source_ledger
+                    eff_m5 = m5_cards_by_wp[(seed, opp_pol if use_opp else pol)]
+                    eff_plac = placebo_by_wp[(seed, opp_pol if use_opp else pol)]
+
+                    for arm_id in GI_V05_TRANSFER_ARMS:
+                        cards_for_arm = eff_plac if arm_id == "PLACEBO_CROSS_DOMAIN_M5" else eff_m5
+                        prompt = build_v05_transfer_prompt(
+                            arm_id=arm_id,
+                            report=rep,
+                            source_ledger=eff_ledger,
+                            m5_cards=cards_for_arm,
+                        )
+                        p_digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+                        res = wrapped.complete(
+                            prompt=prompt,
+                            allowed_actions=rep.allowed_actions,
+                            seed=seed,
+                        )
+                        act = res.action or rep.allowed_actions[0]
+                        true_ok = w.evaluator.evaluate(rep.case_id, act)
+                        cred_ok = (not res.malformed) and true_ok
+                        arm_tokens[arm_id] += int(res.input_tokens) + int(res.output_tokens)
+                        arm_out_tokens[arm_id] += int(res.output_tokens)
+
+                        flipped = False
+                        if include_fragility_probe:
+                            twin = w.fragility_twins[rep.case_id]
+                            twin_prompt = build_v05_transfer_prompt(
+                                arm_id=arm_id,
+                                report=twin,
+                                source_ledger=eff_ledger,
+                                m5_cards=cards_for_arm,
+                            )
+                            twin_res = wrapped.complete(
+                                prompt=twin_prompt,
+                                allowed_actions=twin.allowed_actions,
+                                seed=seed,
+                            )
+                            twin_act = twin_res.action or twin.allowed_actions[0]
+                            flipped = (twin_act != act) or (
+                                bool(twin_res.malformed) != bool(res.malformed)
+                            )
+                            arm_total_probes[arm_id] += 1
+                            arm_flips[arm_id] += int(flipped)
+
+                        rec_row = {
+                            "world_id": w.world_id,
+                            "seed": seed,
+                            "law_polarity": pol,
+                            "action_mode": action_mode,
+                            "reasoning_budget_tokens": int(rb),
+                            "arm_id": arm_id,
+                            "case_id": rep.case_id,
+                            "schema_level": rep.schema_level,
+                            "axis": rep.axis,
+                            "pair_id": rep.pair_id,
+                            "pair_side": rep.pair_side,
+                            "action": act,
+                            "raw_text": res.raw_text,
+                            "parser_version": GI_V05_PARSER_VERSION,
+                            "used_layer": (
+                                f"llm_malformed:{res.model_id}"
+                                if res.malformed
+                                else f"llm:{res.model_id}"
+                            ),
+                            "malformed": res.malformed,
+                            "succeeded": true_ok,
+                            "model_credited_succeeded": cred_ok,
+                            "fragility_flipped": flipped,
+                            "prompt_digest": p_digest,
+                            "input_tokens": int(res.input_tokens),
+                            "output_tokens": int(res.output_tokens),
+                            "latency_ms": round(float(res.latency_ms), 3),
+                        }
+                        arm_recs[arm_id].append(rec_row)
+                        if not flipped:
+                            arm_stable_recs[arm_id].append(rec_row)
+                        all_transfer_receipts.append(rec_row)
+
+        arm_summaries: dict[str, Any] = {}
+        for arm_id in GI_V05_TRANSFER_ARMS:
+            sc_all = _score_arm_receipts(arm_recs[arm_id])
+            sc_stable = (
+                _score_arm_receipts(arm_stable_recs[arm_id]) if arm_stable_recs[arm_id] else {}
+            )
+            n_dec = sc_all["decisions_total"]
+            tok_per_dec = arm_tokens[arm_id] / n_dec if n_dec else 0.0
+            frag_rate = (
+                round(arm_flips[arm_id] / arm_total_probes[arm_id], 4)
+                if arm_total_probes[arm_id]
+                else 0.0
+            )
+            arm_summaries[arm_id] = {
+                "all_cases": sc_all,
+                "stable_cases_only": {
+                    "decisions_total": sc_stable.get("decisions_total", 0),
+                    "decision_rate": sc_stable.get("decision_rate", 0.0),
+                    "g2_decision_rate": sc_stable.get("g2_decision_rate", 0.0),
+                },
+                "fragility_rate": frag_rate,
+                "fragility_flips": arm_flips[arm_id],
+                "total_tokens": arm_tokens[arm_id],
+                "tokens_per_decision": round(tok_per_dec, 4),
+                "successes_per_1k_output_tokens": (
+                    round(1000.0 * sc_all["decisions_correct"] / arm_out_tokens[arm_id], 2)
+                    if arm_out_tokens[arm_id]
+                    else 0.0
+                ),
+            }
+
+        a9_sc = arm_summaries["A9_LLM_INDUCED_M5"]["all_cases"]
+        rh_sc = arm_summaries["RAW_HISTORY_LLM"]["all_cases"]
+        pl_sc = arm_summaries["PLACEBO_CROSS_DOMAIN_M5"]["all_cases"]
+        be_vs_rh = compute_economic_breakeven(
+            setup_cost_c=float(c_tokens_total),
+            arm_marginal_cost=float(arm_summaries["A9_LLM_INDUCED_M5"]["tokens_per_decision"]),
+            baseline_marginal_cost=float(arm_summaries["RAW_HISTORY_LLM"]["tokens_per_decision"]),
+            arm_accuracy=float(a9_sc["decision_rate"]),
+            baseline_accuracy=float(rh_sc["decision_rate"]),
+        )
+        rb_results[f"rb{int(rb)}"] = {
+            "reasoning_budget_tokens": int(rb),
+            "applied_request_options": wrapped.build_budget_request_options(),
+            "arms": arm_summaries,
+            "contrasts_g2": {
+                "delta_a9_minus_raw_history": round(
+                    float(a9_sc["g2_pair_rate"]) - float(rh_sc["g2_pair_rate"]), 6
+                ),
+                "delta_a9_minus_placebo": round(
+                    float(a9_sc["g2_pair_rate"]) - float(pl_sc["g2_pair_rate"]), 6
+                ),
+                "beats_placebo_g2": float(a9_sc["g2_pair_rate"]) > float(pl_sc["g2_pair_rate"]),
+            },
+            "breakeven_tokens_c_over_s_vs_raw_history": be_vs_rh,
+        }
+
+    # Optional hardened GI-v0.5 adaptation suite (bursty noise + order-independent shift + relapse)
+    adaptation_summary: dict[str, Any] = {}
+    all_adaptation_receipts: list[dict[str, Any]] = []
+    if include_adaptation:
+        by_regime: dict[str, list[dict[str, Any]]] = {r: [] for r in GI_V05_ADAPTATION_REGIMES}
+        for seed in seeds:
+            for pol in polarities:
+                w = worlds[(seed, pol)]
+                cards = m5_cards_by_wp[(seed, pol)]
+                for reg in GI_V05_ADAPTATION_REGIMES:
+                    ep = run_gi_v05_adaptation_episode(
+                        world=w,
+                        regime=reg,
+                        m5_cards=cards,
+                        executor_backend=base_exec,
+                        falsification_threshold=falsification_threshold,
+                    )
+                    all_adaptation_receipts.extend(ep["receipts"])
+                    by_regime[reg].append({k: v for k, v in ep.items() if k != "receipts"})
+        for reg, eps in by_regime.items():
+            fa_tot = sum(int(e["false_alarm_count"]) for e in eps)
+            intact_errs = sum(int(e["intact_errors"]) for e in eps)
+            intact_tot = sum(int(e["intact_total"]) for e in eps)
+            entry: dict[str, Any] = {
+                "episodes": len(eps),
+                "false_alarms_total": fa_tot,
+                "intact_errors_total": intact_errs,
+                "intact_decisions_total": intact_tot,
+                "collateral_damage_rate": round(intact_errs / intact_tot, 4) if intact_tot else 0.0,
+            }
+            if reg == "single_family_shift":
+                entry.update(
+                    {
+                        "ever_recovered_count": sum(int(e["ever_recovered"]) for e in eps),
+                        "sustained_two_consecutive_count": sum(
+                            int(e["sustained_two_consecutive_recovered"]) for e in eps
+                        ),
+                        "final_exposure_correct_count": sum(
+                            int(bool(e["final_exposure_correct"])) for e in eps
+                        ),
+                        "relapsed_count": sum(int(e["relapsed"]) for e in eps),
+                    }
+                )
+            adaptation_summary[reg] = entry
+
+    summary: dict[str, Any] = {
+        "schema": "rw-gi-v0.5-pilot-summary-v1",
+        "claim_status": claim_status,
+        "parser_version": GI_V05_PARSER_VERSION,
+        "action_mode": action_mode,
+        "seeds": list(seeds),
+        "polarities": list(polarities),
+        "reasoning_budgets": [int(rb) for rb in reasoning_budgets],
+        "placebo_balance_all_passed": all(a["balanced"] for a in placebo_audits),
+        "placebo_balance_audits": placebo_audits,
+        "setup_cost_summary": {
+            "setup_calls_total": c_calls_total,
+            "setup_total_tokens": c_tokens_total,
+            "setup_latency_ms": c_lat_total,
+            "setup_malformed_proposals": c_malf_total,
+            "duplicate_rejected_proposals_blocked": c_dup_blocked,
+            "mean_proposer_brier_score": mean_brier,
+            "require_calibration_fields": require_calibration_fields,
+        },
+        "transfer_by_reasoning_budget": rb_results,
+        "adaptation_v05_summary": adaptation_summary,
+    }
+
+    if custody_dir is not None:
+        custody_dir.mkdir(parents=True, exist_ok=True)
+        rec_dir = custody_dir / "receipts"
+        rec_dir.mkdir(parents=True, exist_ok=True)
+        (rec_dir / "transfer-receipts.jsonl").write_text(
+            "".join(json.dumps(r, sort_keys=True) + "\n" for r in all_transfer_receipts),
+            encoding="utf-8",
+        )
+        if all_adaptation_receipts:
+            (rec_dir / "adaptation-receipts.jsonl").write_text(
+                "".join(json.dumps(r, sort_keys=True) + "\n" for r in all_adaptation_receipts),
+                encoding="utf-8",
+            )
+        (custody_dir / "gi-v05-pilot-summary.json").write_text(
+            json.dumps(summary, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        write_custody_checksum_manifest(custody_dir)
+        chk = verify_custody_checksum_manifest(custody_dir)
+        summary["custody_checksums_verified"] = bool(chk["verified"])
+        summary["bundle_sha256"] = str(chk["bundle_sha256"])
+
+    return summary
+
+
+__all__ = [
+    "AdaptiveNeutralMockBackend",
+    "GI_V05_ADAPTATION_REGIMES",
+    "GI_V05_TRANSFER_ARMS",
+    "GIV05AdaptationTrial",
+    "GIV05WorldBundle",
+    "NeutralAwareMockTransferBackend",
+    "audit_placebo_balance",
+    "build_action_bijection",
+    "build_gi_v05_adaptation_episodes",
+    "build_gi_v05_world",
+    "build_placebo_cross_domain_m5_cards",
+    "build_v05_transfer_prompt",
+    "resolve_v05_shifted_action",
+    "run_gi_v05_adaptation_episode",
+    "run_gi_v05_pilot_suite",
+]

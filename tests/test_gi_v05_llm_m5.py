@@ -17,8 +17,12 @@ from resonance_world.experimental_runtime.gi_v04_transfer import (
     OpenAICompatTransferBackend,
 )
 from resonance_world.experimental_runtime.gi_v05_llm_m5 import (
+    GI_V05_NEUTRAL_ACTIONS,
     BoundedReasoningTransferBackend,
     MockLLMM5ProposerBackend,
+    PrecedentLedgerEntry,
+    compute_brier_calibration_summary,
+    compute_precedent_digest,
     induce_and_validate_m5_with_llm,
     parse_llm_m5_proposals,
     parse_v05_action,
@@ -289,3 +293,72 @@ def test_bounded_reasoning_backend_strips_closed_think_and_flags_unclosed() -> N
     assert aware.seen_options[0] != aware.seen_options[1]
     assert aware.seen_options[0]["max_tokens"] == 64
     assert aware.seen_options[1]["max_tokens"] == 160
+
+
+def test_rw_idea_001_proposer_calibration_and_precedent_gate() -> None:
+    """RW-IDEA-001: enforces calibration fields, precedent_digest, repeat block & Brier score."""
+
+    world = build_gi_v04_world(seed=20270401, law_polarity="normal")
+    ledger = build_neutral_source_ledger(world)
+    _, _, cache_act, _ = (
+        world.evaluator.audit_optimal_action("src_0"),
+        world.evaluator.audit_optimal_action("src_2"),
+        world.evaluator.audit_optimal_action("src_4"),
+        world.evaluator.audit_optimal_action("src_6"),
+    )
+
+    precedent = PrecedentLedgerEntry(
+        failure_pattern="ttl_expiry=>origin_miss_burst",
+        verified_action=cache_act,
+        status="abstained",
+        reason="prior_gen2_rejection",
+    ).to_dict()
+    expected_dig = compute_precedent_digest([precedent])
+    assert len(expected_dig) == 64
+
+    # 1. Compliant calibrated proposer skips blocked precedent and beats historical Brier baseline
+    book_ok, cost_ok = induce_and_validate_m5_with_llm(
+        ledger,
+        proposer_backend=MockLLMM5ProposerBackend(predicted_pass_prob=0.85),
+        precedents=[precedent],
+        require_calibration_fields=True,
+        historical_baseline_rate=0.5,
+    )
+    assert cost_ok["proposed_count"] == 3
+    assert cost_ok["active_count"] == 3
+    assert cost_ok["setup_malformed_proposals"] == 0
+    assert cost_ok["duplicate_rejected_proposals_blocked"] == 0
+    cal = cost_ok["calibration_summary"]
+    assert cal["n_evaluated"] == 3
+    assert cal["brier_score"] == pytest.approx(0.0225, abs=1e-5)
+    assert cal["beats_historical_baseline"] is True
+    assert len(book_ok.principles) == 3
+
+    # 2. Proposer ignoring precedent block gets duplicate blocked before validation
+    _, cost_dup = induce_and_validate_m5_with_llm(
+        ledger,
+        proposer_backend=MockLLMM5ProposerBackend(ignore_precedents=True, predicted_pass_prob=0.10),
+        precedents=[precedent],
+        require_calibration_fields=True,
+        historical_baseline_rate=0.5,
+    )
+    assert cost_dup["duplicate_rejected_proposals_blocked"] == 1
+    assert cost_dup["proposed_count"] == 3
+    # Poorly calibrated proposer (p=0.10 on passing outcomes) fails Brier baseline!
+    assert cost_dup["calibration_summary"]["beats_historical_baseline"] is False
+
+    # 3. Wrong precedent_digest fails closed (proposals rejected as malformed)
+    book_bad_dig, cost_bad_dig = induce_and_validate_m5_with_llm(
+        ledger,
+        proposer_backend=MockLLMM5ProposerBackend(override_precedent_digest="wrong_digest"),
+        precedents=[precedent],
+        require_calibration_fields=True,
+    )
+    assert cost_bad_dig["proposed_count"] == 0
+    assert cost_bad_dig["setup_malformed_proposals"] >= 3
+    assert book_bad_dig.principles == ()
+
+    # 4. Brier summary helper sanity
+    b_empty = compute_brier_calibration_summary([])
+    assert b_empty["n_evaluated"] == 0 and b_empty["beats_historical_baseline"] is False
+    assert len(GI_V05_NEUTRAL_ACTIONS) == 4

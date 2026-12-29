@@ -1,0 +1,313 @@
+"""Zero-GPU tests for GI-v0.5 Extended Arena, RW-IDEA-002 Placebo/Fragility & Bursty H4."""
+
+from __future__ import annotations
+
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from resonance_world.experimental_runtime.gi_v04_arena import (
+    GI_V04_ACTIONS,
+    verify_custody_checksum_manifest,
+)
+from resonance_world.experimental_runtime.gi_v04_transfer import LLMCallResult
+from resonance_world.experimental_runtime.gi_v05_arena import (
+    AdaptiveNeutralMockBackend,
+    NeutralAwareMockTransferBackend,
+    audit_placebo_balance,
+    build_gi_v05_adaptation_episodes,
+    build_gi_v05_world,
+    build_placebo_cross_domain_m5_cards,
+    build_v05_transfer_prompt,
+    resolve_v05_shifted_action,
+    run_gi_v05_adaptation_episode,
+    run_gi_v05_pilot_suite,
+)
+from resonance_world.experimental_runtime.gi_v05_llm_m5 import (
+    GI_V05_NEUTRAL_ACTIONS,
+    GI_V05_PARSER_VERSION,
+    MockLLMM5ProposerBackend,
+    induce_and_validate_m5_with_llm,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_neutral_action_world_removes_all_semantic_action_tokens_and_adds_g2_cache() -> None:
+    """action_mode='neutral' removes GI-v0.4 semantic action names and covers 3 families in G2."""
+
+    w = build_gi_v05_world(seed=20270401, law_polarity="normal", action_mode="neutral")
+    assert w.action_catalog == GI_V05_NEUTRAL_ACTIONS
+    assert set(w.canonical_to_public.values()) == set(GI_V05_NEUTRAL_ACTIONS)
+
+    # Zero semantic action names in source ledger or transfer prompts
+    for rec in w.source_ledger:
+        assert rec.chosen_action in GI_V05_NEUTRAL_ACTIONS
+        for sem in GI_V04_ACTIONS:
+            assert sem not in rec.chosen_action
+
+    # Expanded G2 includes pair_cache_g2 (all 3 operational families represented in G2)
+    g2_pairs = {c.pair_id for c in w.transfer_cases if c.schema_level == "G2"}
+    assert {"pair_para_g2", "pair_inv_g2", "pair_law_g2", "pair_cache_g2"} == g2_pairs
+
+    book, rep = induce_and_validate_m5_with_llm(
+        w.source_ledger,
+        proposer_backend=MockLLMM5ProposerBackend(),
+        seed=w.seed,
+        allowed_actions=w.action_catalog,
+        action_to_canonical=w.public_to_canonical,
+        require_calibration_fields=True,
+    )
+    assert rep["active_count"] == 4
+    assert rep["setup_malformed_proposals"] == 0
+    for act in rep["principle_public_actions"].values():
+        assert act in GI_V05_NEUTRAL_ACTIONS
+
+    # Prompt contains ZERO GI-v0.4 semantic action names
+    sample_prompt = build_v05_transfer_prompt(
+        arm_id="RAW_HISTORY_LLM",
+        report=w.transfer_cases[0],
+        source_ledger=w.source_ledger,
+        m5_cards=(),
+    )
+    for sem in GI_V04_ACTIONS:
+        assert sem not in sample_prompt
+
+
+def test_rw_idea_002_placebo_balance_superiority_and_dual_fragility_reporting(
+    tmp_path: Path,
+) -> None:
+    """Placebo passes balance audit; A9 beats placebo & RH; fragility reports all + stable."""
+
+    w = build_gi_v05_world(seed=20270401, law_polarity="normal", action_mode="neutral")
+    book, rep = induce_and_validate_m5_with_llm(
+        w.source_ledger,
+        proposer_backend=MockLLMM5ProposerBackend(),
+        seed=w.seed,
+        allowed_actions=w.action_catalog,
+        action_to_canonical=w.public_to_canonical,
+        require_calibration_fields=True,
+    )
+    true_cards = [
+        {
+            "principle_id": p.principle_id,
+            "failure_pattern": p.failure_pattern,
+            "applies_if": list(p.applies_if),
+            "excluded_if": list(p.excluded_if),
+            "recommended_action": rep["principle_public_actions"][p.principle_id],
+            "observed_symptoms": list(p.observed_symptoms),
+            "falsified_actions": list(p.falsified_actions),
+        }
+        for p in book.principles
+    ]
+    placebo_cards = build_placebo_cross_domain_m5_cards(
+        action_catalog=w.action_catalog,
+        seed=w.seed,
+    )
+    bal = audit_placebo_balance(
+        true_cards=true_cards,
+        placebo_cards=placebo_cards,
+        action_catalog=w.action_catalog,
+    )
+    assert bal["balanced"] is True, bal
+
+    # Full pilot with realistic G2 degradation on RAW_HISTORY and fragile mock control
+    exec_clean = NeutralAwareMockTransferBackend(degrade_raw_history_g2=True)
+    summary = run_gi_v05_pilot_suite(
+        seeds=(20270401, 20270402),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0, 64),
+        executor_backend=exec_clean,
+        require_calibration_fields=True,
+        include_fragility_probe=True,
+        include_adaptation=False,
+        custody_dir=tmp_path / "v05_pilot",
+    )
+    assert summary["placebo_balance_all_passed"] is True
+    assert summary["setup_cost_summary"]["setup_calls_total"] == 4  # 2 seeds x 2 polarities
+    assert summary["setup_cost_summary"]["mean_proposer_brier_score"] is not None
+    assert summary["custody_checksums_verified"] is True
+    assert verify_custody_checksum_manifest(tmp_path / "v05_pilot")["verified"] is True
+
+    for rb_key in ("rb0", "rb64"):
+        rb_res = summary["transfer_by_reasoning_budget"][rb_key]
+        assert rb_res["contrasts_g2"]["beats_placebo_g2"] is True
+        assert rb_res["contrasts_g2"]["delta_a9_minus_placebo"] > 0.5
+        assert rb_res["contrasts_g2"]["delta_a9_minus_raw_history"] > 0.5
+        assert rb_res["arms"]["A9_LLM_INDUCED_M5"]["fragility_rate"] == 0.0
+
+    # Verify every JSONL receipt stores verbatim raw_text & parser_version
+    rec_path = tmp_path / "v05_pilot" / "receipts" / "transfer-receipts.jsonl"
+    rows = [
+        json.loads(ln)
+        for ln in rec_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert len(rows) > 0
+    for r in rows:
+        assert r["parser_version"] == GI_V05_PARSER_VERSION
+        assert isinstance(r["raw_text"], str) and r["raw_text"]
+
+    # Fragility negative control: flipping perturbed twin surfaces nonzero fragility_rate
+    exec_fragile = NeutralAwareMockTransferBackend(
+        degrade_raw_history_g2=True,
+        flip_perturbed_case_ids=frozenset({"tr_para_g2_A"}),
+    )
+    frag_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal",),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        executor_backend=exec_fragile,
+        include_fragility_probe=True,
+        include_adaptation=False,
+    )
+    a9_frag = frag_sum["transfer_by_reasoning_budget"]["rb0"]["arms"]["A9_LLM_INDUCED_M5"]
+    assert a9_frag["fragility_rate"] > 0.0
+    assert a9_frag["all_cases"]["decisions_total"] > a9_frag["stable_cases_only"]["decisions_total"]
+
+
+def test_bursty_noise_is_falsifiable_and_shift_is_order_independent_with_relapse() -> None:
+    """Bursty 2-blip trips threshold=2 (not threshold=3); shift breaks first-unused heuristic."""
+
+    # 1. Verify order-independent shifted action across 12 seeds x 2 polarities is NOT
+    #    100% locked to the first unused action in allowed_actions!
+    first_unused_matches = 0
+    total_worlds = 0
+    for s in range(20270601, 20270613):
+        for pol in ("normal", "inverted"):
+            base_a = GI_V05_NEUTRAL_ACTIONS[0]
+            shifted = resolve_v05_shifted_action(
+                seed=s,
+                law_polarity=pol,
+                base_action=base_a,
+                action_catalog=GI_V05_NEUTRAL_ACTIONS,
+            )
+            assert shifted != base_a
+            first_unused = [a for a in GI_V05_NEUTRAL_ACTIONS if a != base_a][0]
+            first_unused_matches += int(shifted == first_unused)
+            total_worlds += 1
+    assert 0 < first_unused_matches < total_worlds
+
+    # 2. Bursty noise genuinely trips falsification_threshold=2 while spaced & single do NOT!
+    w = build_gi_v05_world(seed=20270401, law_polarity="normal", action_mode="neutral")
+    book, rep = induce_and_validate_m5_with_llm(
+        w.source_ledger,
+        proposer_backend=MockLLMM5ProposerBackend(),
+        seed=w.seed,
+        allowed_actions=w.action_catalog,
+        action_to_canonical=w.public_to_canonical,
+    )
+    cards = [
+        {
+            "principle_id": p.principle_id,
+            "status": "active",
+            "failure_pattern": p.failure_pattern,
+            "applies_if": list(p.applies_if),
+            "excluded_if": list(p.excluded_if),
+            "recommended_action": rep["principle_public_actions"][p.principle_id],
+            "observed_symptoms": list(p.observed_symptoms),
+            "falsified_actions": list(p.falsified_actions),
+        }
+        for p in book.principles
+    ]
+    exec_b = AdaptiveNeutralMockBackend()
+
+    ep_single = run_gi_v05_adaptation_episode(
+        world=w, regime="single_blip_noise", m5_cards=cards, executor_backend=exec_b,
+        falsification_threshold=2,
+    )
+    ep_spaced = run_gi_v05_adaptation_episode(
+        world=w, regime="spaced_two_blip_noise", m5_cards=cards, executor_backend=exec_b,
+        falsification_threshold=2,
+    )
+    ep_burst_t2 = run_gi_v05_adaptation_episode(
+        world=w, regime="bursty_two_blip_noise", m5_cards=cards, executor_backend=exec_b,
+        falsification_threshold=2,
+    )
+    ep_burst_t3 = run_gi_v05_adaptation_episode(
+        world=w, regime="bursty_two_blip_noise", m5_cards=cards, executor_backend=exec_b,
+        falsification_threshold=3,
+    )
+    assert ep_single["false_alarm_count"] == 0
+    assert ep_spaced["false_alarm_count"] == 0
+    assert ep_burst_t2["false_alarm_count"] == 1  # Genuinely falsifiable under bursty noise!
+    assert ep_burst_t3["false_alarm_count"] == 0  # Threshold=3 resists 2-blip burst!
+
+    # 3. Single-family shift tracks sustained 2-consecutive recovery and relapse cleanly
+    ep_shift = run_gi_v05_adaptation_episode(
+        world=w, regime="single_family_shift", m5_cards=cards, executor_backend=exec_b,
+        falsification_threshold=2,
+    )
+    assert ep_shift["intact_errors"] == 0
+    assert ep_shift["ever_recovered"] is True
+    assert ep_shift["relapsed"] is False
+    for r in ep_shift["receipts"]:
+        assert r["parser_version"] == GI_V05_PARSER_VERSION
+        assert isinstance(r["raw_text"], str) and r["raw_text"]
+
+    # 4. Relapse negative control: backend that succeeds once then picks wrong action flags relapsed
+    trials, _ = build_gi_v05_adaptation_episodes(w, "single_family_shift")
+    shifted_opt = next(t.optimal_action for t in trials if t.is_shifted_family)
+    wrong_act = next(a for a in w.action_catalog if a != shifted_opt)
+
+    class _RelapsingMock:
+        model_id = "relapsing-mock"
+
+        def __init__(self) -> None:
+            self.shifted_calls = 0
+
+        def complete(
+            self, *, prompt: str, allowed_actions: Sequence[str], seed: int
+        ) -> LLMCallResult:
+            del seed
+            if "ttl " in prompt.split("[TARGET_INCIDENT]", 1)[-1].lower():
+                self.shifted_calls += 1
+                act = shifted_opt if self.shifted_calls == 3 else wrong_act
+            else:
+                act = AdaptiveNeutralMockBackend().complete(
+                    prompt=prompt, allowed_actions=allowed_actions, seed=1
+                ).action or allowed_actions[0]
+            return LLMCallResult(act, act, self.model_id, 50, 2, 1.0, False)
+
+    ep_rel = run_gi_v05_adaptation_episode(
+        world=w, regime="single_family_shift", m5_cards=cards, executor_backend=_RelapsingMock(),
+        falsification_threshold=2,
+    )
+    assert ep_rel["ever_recovered"] is True
+    assert ep_rel["relapsed"] is True
+    assert ep_rel["sustained_two_consecutive_recovered"] is False
+
+
+def test_gi_v05_pilot_cli_offline_mock_roundtrip(tmp_path: Path) -> None:
+    """scripts/run_gi_v05_pilot.py executes offline-mock end-to-end and seals custody."""
+
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import run_gi_v05_pilot as cli  # noqa: E402
+
+    out_dir = tmp_path / "cli_v05"
+    rc = cli.main(
+        [
+            "--mode",
+            "offline-mock",
+            "--action-mode",
+            "neutral",
+            "--seeds",
+            "20270401",
+            "--polarities",
+            "normal",
+            "--reasoning-budgets",
+            "0,64",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "gi-v05-pilot-summary.json").is_file()
+    assert (out_dir / "receipts" / "transfer-receipts.jsonl").is_file()
+    assert (out_dir / "receipts" / "adaptation-receipts.jsonl").is_file()
+    assert verify_custody_checksum_manifest(out_dir)["verified"] is True
