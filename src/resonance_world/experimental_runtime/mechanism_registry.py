@@ -545,6 +545,7 @@ def review_gi_v04_confirmatory_candidate(
     min_n_cfg = stat_cfg.get("minimum_analyzable_n", {})
 
     min_a_seeds = int(min_n_cfg.get("track_a_seeds_per_model", len(track_a_cfg.get("seeds", []))))
+    min_a_g1_pairs = int(min_n_cfg.get("track_a_g1_pairs_per_model", min_a_seeds * 6))
     min_a_g2_pairs = int(min_n_cfg.get("track_a_g2_pairs_per_model", min_a_seeds * 6))
     min_b_seeds = int(min_n_cfg.get("track_b_seeds_per_model", len(track_b_cfg.get("seeds", []))))
     min_b_active_m5 = int(
@@ -730,13 +731,81 @@ def review_gi_v04_confirmatory_candidate(
             )
             h1_g1_ok = False
         else:
+            g1_consistent = True
             if g1_floor_rep is not None and abs(g1_floor_rep - h1_g1_floor) > 1e-12:
                 audit_failures.append(
                     f"H1/{fam}: g1_non_degradation_guardrail.floor_required={g1_floor_rep} "
                     f"!= registered floor {h1_g1_floor}"
                 )
-            h1_g1_ok = delta_g1 >= h1_g1_floor - 1e-12
-            if bool(g1_guard.get("passed")) != h1_g1_ok:
+                g1_consistent = False
+            g1_disc = g1_guard.get("discordance")
+            if not isinstance(g1_disc, Mapping):
+                audit_failures.append(
+                    f"H1/{fam}: missing g1_non_degradation_guardrail.discordance table"
+                )
+                g1_consistent = False
+            else:
+                d_pairs = _as_int(g1_disc.get("paired_units"))
+                d_bw = _as_int(g1_disc.get("both_win"))
+                d_bl = _as_int(g1_disc.get("both_lose"))
+                d_a9 = _as_int(g1_disc.get("a9_only_wins"))
+                d_cp = _as_int(g1_disc.get("comp_only_wins"))
+                d_net = _as_int(g1_disc.get("net_pair_delta"))
+                if (
+                    d_pairs is None
+                    or d_bw is None
+                    or d_bl is None
+                    or d_a9 is None
+                    or d_cp is None
+                    or d_net is None
+                    or min(d_pairs, d_bw, d_bl, d_a9, d_cp) < 0
+                ):
+                    audit_failures.append(
+                        f"H1/{fam}: invalid/incomplete g1_non_degradation_guardrail.discordance"
+                    )
+                    g1_consistent = False
+                elif d_pairs < min_a_g1_pairs:
+                    audit_failures.append(
+                        f"H1/{fam}: g1_non_degradation_guardrail.discordance.paired_units "
+                        f"{d_pairs} < {min_a_g1_pairs}"
+                    )
+                    g1_consistent = False
+                elif d_bw + d_bl + d_a9 + d_cp != d_pairs:
+                    audit_failures.append(
+                        f"H1/{fam}: g1_non_degradation_guardrail.discordance cells sum "
+                        f"{d_bw + d_bl + d_a9 + d_cp} != paired_units {d_pairs}"
+                    )
+                    g1_consistent = False
+                elif d_net != d_a9 - d_cp:
+                    audit_failures.append(
+                        f"H1/{fam}: g1_non_degradation_guardrail.discordance.net_pair_delta "
+                        f"{d_net} != a9_only_wins - comp_only_wins ({d_a9 - d_cp})"
+                    )
+                    g1_consistent = False
+                else:
+                    exp_a9_g1 = (d_bw + d_a9) / d_pairs
+                    exp_rh_g1 = (d_bw + d_cp) / d_pairs
+                    exp_delta_g1 = d_net / d_pairs
+                    if abs(a9_g1_rate - exp_a9_g1) > 1e-4:
+                        audit_failures.append(
+                            f"H1/{fam}: a9_g1_rate={a9_g1_rate} contradicts G1 discordance "
+                            f"rate {exp_a9_g1:.6f}"
+                        )
+                        g1_consistent = False
+                    if abs(rh_g1_rate - exp_rh_g1) > 1e-4:
+                        audit_failures.append(
+                            f"H1/{fam}: raw_history_g1_rate={rh_g1_rate} contradicts G1 "
+                            f"discordance rate {exp_rh_g1:.6f}"
+                        )
+                        g1_consistent = False
+                    if abs(delta_g1 - exp_delta_g1) > 1e-4:
+                        audit_failures.append(
+                            f"H1/{fam}: delta_g1={delta_g1} contradicts G1 discordance "
+                            f"delta {exp_delta_g1:.6f}"
+                        )
+                        g1_consistent = False
+            h1_g1_ok = g1_consistent and (delta_g1 >= h1_g1_floor - 1e-12)
+            if g1_consistent and bool(g1_guard.get("passed")) != h1_g1_ok:
                 audit_failures.append(
                     f"H1/{fam}: g1_non_degradation_guardrail.passed contradicts delta_g1={delta_g1}"
                 )

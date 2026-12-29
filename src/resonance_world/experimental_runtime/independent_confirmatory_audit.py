@@ -23,7 +23,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import re
+import statistics
 import subprocess
 import sys
 import tarfile
@@ -59,6 +62,114 @@ from resonance_world.experimental_runtime.gi_v04_transfer import (
     prepare_arm_memories,
     transfer_prompt_digest,
 )
+
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_MD_ANCHOR_ROW_RE = re.compile(
+    r"^\|\s*`?([a-zA-Z0-9_.-]+)`?\s*\|\s*`?([0-9a-fA-F]{64})`?\s*\|\s*`?([0-9a-fA-F]{64})`?\s*\|"
+)
+
+
+def _shannon_entropy_bits(items: Sequence[str]) -> float:
+    if not items:
+        return 0.0
+    total = len(items)
+    counts: dict[str, int] = defaultdict(int)
+    for item in items:
+        counts[item] += 1
+    return round(
+        -sum((c / total) * math.log2(c / total) for c in counts.values() if c > 0),
+        6,
+    )
+
+
+def expected_plan_bundle_names(plan_config: Mapping[str, Any]) -> list[str]:
+    """Return all expected custody bundle names for a frozen GI-v0.4 plan."""
+
+    models_cfg = list(plan_config.get("models", []))
+    tracks = plan_config.get("tracks", {})
+    pols_a = [str(p) for p in tracks.get("track_a_frozen_transfer", {}).get("polarities", [])]
+    pols_b = [
+        str(p) for p in tracks.get("track_b_adaptation_and_efficiency", {}).get("polarities", [])
+    ]
+    names: list[str] = []
+    for m_cfg in models_cfg:
+        fam = str(m_cfg["family"])
+        names.append(f"s8_characterization_{fam}")
+        for pol in pols_a:
+            names.append(f"track_a_{fam}_{pol}")
+        for pol in pols_b:
+            names.append(f"track_b_{fam}_{pol}")
+    return names
+
+
+def parse_custody_anchors_from_markdown(
+    doc_path: Path,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Parse external ``(bundle_sha256, archive_sha256)`` custody anchors from Markdown table."""
+
+    bundle_shas: dict[str, str] = {}
+    archive_shas: dict[str, str] = {}
+    for line in doc_path.read_text(encoding="utf-8").splitlines():
+        m = _MD_ANCHOR_ROW_RE.match(line.strip())
+        if not m:
+            continue
+        bname, bsha, asha = m.group(1), m.group(2).lower(), m.group(3).lower()
+        arch_name = bname if bname.endswith(".tar.gz") else f"{bname}.tar.gz"
+        if bname in bundle_shas and bundle_shas[bname] != bsha:
+            raise ValueError(f"Conflicting duplicate bundle_sha256 in {doc_path} for {bname}")
+        if arch_name in archive_shas and archive_shas[arch_name] != asha:
+            raise ValueError(f"Conflicting duplicate archive_sha256 in {doc_path} for {arch_name}")
+        bundle_shas[bname] = bsha
+        archive_shas[arch_name] = asha
+    return bundle_shas, archive_shas
+
+
+def load_custody_anchors_from_json(
+    json_path: Path,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Load external ``(bundle_sha256, archive_sha256)`` custody anchors from JSON."""
+
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    if not isinstance(data, Mapping):
+        raise ValueError(f"Anchors JSON must be an object: {json_path}")
+    bundle_shas: dict[str, str] = {}
+    archive_shas: dict[str, str] = {}
+
+    def _record(bname: str, bsha: str | None, asha: str | None) -> None:
+        arch_name = bname if bname.endswith(".tar.gz") else f"{bname}.tar.gz"
+        if bsha is not None:
+            if not _HEX64_RE.match(bsha):
+                raise ValueError(f"Invalid bundle_sha256 for {bname} in {json_path}")
+            bundle_shas[bname] = bsha.lower()
+        if asha is not None:
+            if not _HEX64_RE.match(asha):
+                raise ValueError(f"Invalid archive_sha256 for {arch_name} in {json_path}")
+            archive_shas[arch_name] = asha.lower()
+
+    if isinstance(data.get("custody_anchors"), list):
+        for entry in data["custody_anchors"]:
+            if isinstance(entry, Mapping) and entry.get("bundle_name"):
+                _record(
+                    str(entry["bundle_name"]),
+                    str(entry["bundle_sha256"]) if entry.get("bundle_sha256") else None,
+                    str(entry["archive_sha256"]) if entry.get("archive_sha256") else None,
+                )
+    if isinstance(data.get("bundles"), Mapping):
+        for bname, entry in data["bundles"].items():
+            if isinstance(entry, Mapping):
+                _record(
+                    str(bname),
+                    str(entry["bundle_sha256"]) if entry.get("bundle_sha256") else None,
+                    str(entry["archive_sha256"]) if entry.get("archive_sha256") else None,
+                )
+    if isinstance(data.get("expected_bundle_sha256"), Mapping):
+        for bname, bsha in data["expected_bundle_sha256"].items():
+            _record(str(bname), str(bsha), None)
+    if isinstance(data.get("expected_archive_sha256"), Mapping):
+        for aname, asha in data["expected_archive_sha256"].items():
+            bname = aname[:-7] if str(aname).endswith(".tar.gz") else str(aname)
+            _record(bname, None, str(asha))
+    return bundle_shas, archive_shas
 
 
 def _clean_room_verify_restored_bundle(
@@ -156,6 +267,16 @@ def _audit_s8_bundle_against_world(
     expected_total = n_prompts * n_replicates
     if len(rows) != expected_total:
         raise RuntimeError(f"S8 receipt count mismatch: {len(rows)} != {expected_total}")
+    reported_total = report.get("total_calls")
+    if (
+        not isinstance(reported_total, int)
+        or isinstance(reported_total, bool)
+        or reported_total != len(rows)
+    ):
+        raise RuntimeError(
+            f"S8 report total_calls mismatch for {expected_model_id}: "
+            f"reported={reported_total!r} != receipts={len(rows)}"
+        )
 
     world = build_gi_v04_world(seed=characterization_seed, law_polarity="normal")
     ledger = build_neutral_source_ledger(world)
@@ -170,6 +291,9 @@ def _audit_s8_bundle_against_world(
         expected_digests[pkey] = (hashlib.sha256(prompt.encode()).hexdigest(), rep.allowed_actions)
 
     by_prompt: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_prompt_valid_actions: dict[str, list[str]] = defaultdict(list)
+    replicate_correct_counts: dict[int, int] = defaultdict(int)
+    replicate_totals: dict[int, int] = defaultdict(int)
     valid_n = 0
     correct_n = 0
     for row in rows:
@@ -194,12 +318,73 @@ def _audit_s8_bundle_against_world(
         )
         if bool(row["correct"]) != exp_correct:
             raise RuntimeError(f"S8 ground-truth correctness mismatch for {pkey}")
+        rep_idx = row.get("replicate")
+        if (
+            not isinstance(rep_idx, int)
+            or isinstance(rep_idx, bool)
+            or not (0 <= rep_idx < n_replicates)
+        ):
+            raise RuntimeError(f"Invalid S8 replicate index for {pkey}: {rep_idx!r}")
+        replicate_totals[rep_idx] += 1
+        if exp_correct:
+            replicate_correct_counts[rep_idx] += 1
+        if exp_valid and parsed_act is not None:
+            by_prompt_valid_actions[pkey].append(parsed_act)
         valid_n += int(exp_valid)
         correct_n += int(exp_correct)
         by_prompt[pkey].append(row)
 
     if len(by_prompt) != n_prompts or any(len(v) != n_replicates for v in by_prompt.values()):
         raise RuntimeError(f"S8 replicate grid incomplete for {expected_model_id}")
+    if any(replicate_totals.get(i, 0) != n_prompts for i in range(n_replicates)):
+        raise RuntimeError(f"S8 per-replicate prompt count incomplete for {expected_model_id}")
+
+    # Recompute all five §8 aggregate metrics directly from verified receipts
+    recomp_valid_rate = round(valid_n / len(rows), 6) if rows else 0.0
+    per_prompt_unique_rates: list[float] = []
+    per_prompt_entropies: list[float] = []
+    for pkey in expected_digests:
+        valid_acts = by_prompt_valid_actions.get(pkey, [])
+        if valid_acts:
+            per_prompt_unique_rates.append(len(set(valid_acts)) / len(valid_acts))
+            per_prompt_entropies.append(_shannon_entropy_bits(valid_acts))
+        else:
+            per_prompt_unique_rates.append(0.0)
+            per_prompt_entropies.append(0.0)
+    recomp_unique_rate = round(statistics.mean(per_prompt_unique_rates), 6)
+    recomp_repeat_rate = round(1.0 - recomp_unique_rate, 6)
+    recomp_entropy = round(statistics.mean(per_prompt_entropies), 6)
+    replicate_scores = [
+        replicate_correct_counts[i] / replicate_totals[i] for i in range(n_replicates)
+    ]
+    recomp_var = (
+        round(statistics.variance(replicate_scores), 8) if len(replicate_scores) >= 2 else 0.0
+    )
+    recomputed_s8 = {
+        "valid_contract_rate": recomp_valid_rate,
+        "unique_response_rate": recomp_unique_rate,
+        "repeat_response_rate": recomp_repeat_rate,
+        "action_output_entropy": recomp_entropy,
+        "between_replicate_variance": recomp_var,
+    }
+    reported_s8 = report.get("sampling_metrics_s8")
+    if not isinstance(reported_s8, Mapping):
+        raise RuntimeError(f"S8 report missing sampling_metrics_s8 for {expected_model_id}")
+    for metric_name, expected_val in recomputed_s8.items():
+        raw_rep = reported_s8.get(metric_name)
+        if (
+            isinstance(raw_rep, bool)
+            or not isinstance(raw_rep, (int, float))
+            or not math.isfinite(float(raw_rep))
+        ):
+            raise RuntimeError(
+                f"S8 report missing/non-numeric {metric_name} for {expected_model_id}: {raw_rep!r}"
+            )
+        if abs(float(raw_rep) - expected_val) > 1e-5:
+            raise RuntimeError(
+                f"S8 metric mismatch for {expected_model_id}.{metric_name}: "
+                f"reported={float(raw_rep)} != recomputed={expected_val}"
+            )
 
     chk = verify_custody_checksum_manifest(restored_dir)
     report["bundle_sha256"] = chk["bundle_sha256"]
@@ -208,6 +393,7 @@ def _audit_s8_bundle_against_world(
         "valid_calls": valid_n,
         "correct_calls": correct_n,
         "prompt_digests_verified": len(rows),
+        "recomputed_sampling_metrics_s8": recomputed_s8,
     }
 
 
@@ -459,6 +645,7 @@ def run_independent_confirmatory_archive_audit(
     expected_plan_sha256: str | None = None,
     expected_archive_sha256: Mapping[str, str] | None = None,
     expected_bundle_sha256: Mapping[str, str] | None = None,
+    require_all_expected_pins: bool = False,
     bootstrap_resamples: int = 10000,
     bootstrap_rng_seed: int = BOOTSTRAP_RNG_SEED_DEFAULT,
     claim_status: str = "candidate_confirmatory_pending_independent_review",
@@ -489,8 +676,23 @@ def run_independent_confirmatory_archive_audit(
     s8_n_prompts = int(s8_cfg.get("n_prompts", 12))
     s8_n_reps = int(s8_cfg.get("n_replicates", 5))
 
-    exp_arch_shas = dict(expected_archive_sha256 or {})
-    exp_bund_shas = dict(expected_bundle_sha256 or {})
+    exp_arch_shas = {str(k): str(v).lower() for k, v in (expected_archive_sha256 or {}).items()}
+    exp_bund_shas = {str(k): str(v).lower() for k, v in (expected_bundle_sha256 or {}).items()}
+    if require_all_expected_pins:
+        required_bundles = expected_plan_bundle_names(plan_config)
+        missing_arch = [
+            f"{b}.tar.gz" for b in required_bundles if f"{b}.tar.gz" not in exp_arch_shas
+        ]
+        missing_bund = [
+            b
+            for b in required_bundles
+            if b not in exp_bund_shas and f"{b}.tar.gz" not in exp_bund_shas
+        ]
+        if missing_arch or missing_bund:
+            raise ValueError(
+                "Missing required external custody SHA-256 pins: "
+                f"archives={missing_arch}, bundles={missing_bund}"
+            )
 
     custody_anchors: list[dict[str, Any]] = []
     bundle_sha_map: dict[str, str] = {}

@@ -521,3 +521,87 @@ def test_independent_archive_audit_restores_and_verifies_full_campaign(tmp_path:
         "sensitivity_to_key_information_assumptions"
     ]
     assert h1_sens["one_copy_of_law_g2"]["total_pairs"] == 5
+
+    # 1. Track A/B archive_sha256 mismatch against external pin MUST fail closed
+    good_arch_pins = {
+        a["archive_name"]: a["archive_sha256"]
+        for a in audit["combined_run_summary"]["custody_anchors"]
+    }
+    good_bund_pins = {
+        a["bundle_name"]: a["bundle_sha256"]
+        for a in audit["combined_run_summary"]["custody_anchors"]
+    }
+    bad_arch_pins = dict(good_arch_pins)
+    bad_arch_pins["track_a_local_normal.tar.gz"] = "0" * 64
+    with pytest.raises(RuntimeError, match="Primary archive SHA mismatch"):
+        run_independent_confirmatory_archive_audit(
+            plan_path=plan_path,
+            primary_archive_dir=prim_arch,
+            secondary_archive_dir=sec_arch,
+            expected_plan_sha256=sha256_file(plan_path),
+            expected_archive_sha256=bad_arch_pins,
+            expected_bundle_sha256=good_bund_pins,
+            require_all_expected_pins=True,
+            bootstrap_resamples=50,
+            claim_status="offline_mock_dry_run_only",
+            run_clean_room_subprocess=False,
+        )
+
+    # 2. Track A/B bundle_sha256 mismatch against external pin MUST fail closed
+    bad_bund_pins = dict(good_bund_pins)
+    bad_bund_pins["track_b_local_inverted"] = "f" * 64
+    with pytest.raises(RuntimeError, match="Bundle SHA mismatch"):
+        run_independent_confirmatory_archive_audit(
+            plan_path=plan_path,
+            primary_archive_dir=prim_arch,
+            secondary_archive_dir=sec_arch,
+            expected_plan_sha256=sha256_file(plan_path),
+            expected_archive_sha256=good_arch_pins,
+            expected_bundle_sha256=bad_bund_pins,
+            require_all_expected_pins=True,
+            bootstrap_resamples=50,
+            claim_status="offline_mock_dry_run_only",
+            run_clean_room_subprocess=False,
+        )
+
+    # 3. Tampered S8 aggregate metric in resealed report JSON MUST fail closed
+    import tarfile
+
+    from resonance_world.experimental_runtime.gi_v04_arena import (
+        write_custody_checksum_manifest,
+    )
+
+    tampered_prim = tmp_path / "tampered_prim"
+    tampered_sec = tmp_path / "tampered_sec"
+    tampered_prim.mkdir()
+    tampered_sec.mkdir()
+    for arch in prim_arch.glob("*.tar.gz"):
+        (tampered_prim / arch.name).write_bytes(arch.read_bytes())
+        (tampered_sec / arch.name).write_bytes(arch.read_bytes())
+
+    s8_unpack = tmp_path / "s8_tamper_unpack"
+    s8_unpack.mkdir()
+    with tarfile.open(tampered_prim / "s8_characterization_local.tar.gz", "r:gz") as tf:
+        tf.extractall(s8_unpack, filter="data")
+    s8_dir = s8_unpack / "s8_characterization_local"
+    s8_rep_path = s8_dir / "s8-characterization-report.json"
+    s8_rep = json.loads(s8_rep_path.read_text(encoding="utf-8"))
+    s8_rep["sampling_metrics_s8"]["valid_contract_rate"] = 0.25
+    s8_rep_path.write_text(json.dumps(s8_rep, indent=2, sort_keys=True), encoding="utf-8")
+    write_custody_checksum_manifest(s8_dir)
+
+    tampered_s8_tar = tampered_prim / "s8_characterization_local.tar.gz"
+    with tarfile.open(tampered_s8_tar, "w:gz") as tf:
+        tf.add(s8_dir, arcname="s8_characterization_local")
+    (tampered_sec / "s8_characterization_local.tar.gz").write_bytes(tampered_s8_tar.read_bytes())
+
+    with pytest.raises(RuntimeError, match="S8 metric mismatch"):
+        run_independent_confirmatory_archive_audit(
+            plan_path=plan_path,
+            primary_archive_dir=tampered_prim,
+            secondary_archive_dir=tampered_sec,
+            expected_plan_sha256=sha256_file(plan_path),
+            bootstrap_resamples=50,
+            claim_status="offline_mock_dry_run_only",
+            run_clean_room_subprocess=False,
+        )

@@ -87,11 +87,19 @@ def _make_sample_evaluation(
             "registered_power_assumptions": {"target_power": 0.90},
             "sensitivity_to_key_information_assumptions": {"observed_discordant_pairs": 18},
             "g1_non_degradation_guardrail": {
-                "delta_g1": 0.02,
-                "a9_g1_rate": 0.98,
-                "raw_history_g1_rate": 0.96,
+                "delta_g1": 0.027778,
+                "a9_g1_rate": 0.986111,
+                "raw_history_g1_rate": 0.958333,
                 "floor_required": -0.02,
                 "passed": True,
+                "discordance": {
+                    "paired_units": 72,
+                    "both_win": 69,
+                    "both_lose": 1,
+                    "a9_only_wins": 2,
+                    "comp_only_wins": 0,
+                    "net_pair_delta": 2,
+                },
             },
             "passed": passed,
         }
@@ -685,3 +693,128 @@ def test_s7_hardening_blocks_same_dir_unexecuted_restore_and_inconsistent_g1(
     )
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout)["verified"] is True
+
+    # 6. Simultaneous G1 rate tampering contradicting discordance MUST fail closed
+    ev_simul = _make_sample_evaluation()
+    g1_s = ev_simul["hypotheses"]["H1_transfer_g2_primary"]["qwen3"][
+        "g1_non_degradation_guardrail"
+    ]
+    g1_s["a9_g1_rate"] = 0.50
+    g1_s["raw_history_g1_rate"] = 0.472222
+    g1_s["delta_g1"] = 0.027778
+    res_simul = review_gi_v04_confirmatory_candidate(
+        registry_data=reg,
+        node_id="gi_v04_m5_abstract_principles",
+        plan_config=plan,
+        plan_sha256=plan_sha,
+        evaluation=ev_simul,
+        candidate_result_hash="7" * 64,
+        run_summary=_make_sample_run_summary(plan_sha),
+        acceptor_id="independent_erl_judge",
+        review_commit_or_record="neg-test-g1-discordance-mismatch",
+    )
+    assert res_simul["audit_passed"] is False
+    assert res_simul["verdict"] == "rejected"
+    assert any("contradicts G1 discordance" in f for f in res_simul["audit_failures"])
+
+    # 7. G1 discordance paired_units below minimum denominator MUST fail closed
+    ev_small_g1 = _make_sample_evaluation()
+    g1_sm = ev_small_g1["hypotheses"]["H1_transfer_g2_primary"]["qwen3"][
+        "g1_non_degradation_guardrail"
+    ]
+    g1_sm["a9_g1_rate"] = 1.0
+    g1_sm["raw_history_g1_rate"] = 1.0
+    g1_sm["delta_g1"] = 0.0
+    g1_sm["discordance"] = {
+        "paired_units": 4,
+        "both_win": 4,
+        "both_lose": 0,
+        "a9_only_wins": 0,
+        "comp_only_wins": 0,
+        "net_pair_delta": 0,
+    }
+    res_small_g1 = review_gi_v04_confirmatory_candidate(
+        registry_data=reg,
+        node_id="gi_v04_m5_abstract_principles",
+        plan_config=plan,
+        plan_sha256=plan_sha,
+        evaluation=ev_small_g1,
+        candidate_result_hash="8" * 64,
+        run_summary=_make_sample_run_summary(plan_sha),
+        acceptor_id="independent_erl_judge",
+        review_commit_or_record="neg-test-g1-small-n",
+    )
+    assert res_small_g1["audit_passed"] is False
+    assert res_small_g1["verdict"] == "rejected"
+    assert any("discordance.paired_units" in f for f in res_small_g1["audit_failures"])
+
+
+def test_accept_cli_rejects_apply_without_secondary_or_missing_track_anchors(
+    tmp_path: Path,
+) -> None:
+    """CLI --archives-dir --apply rejects missing secondary dir or missing Track A/B pins."""
+
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import accept_gi_v04_confirmatory as accept_cli  # noqa: E402
+
+    reg_copy = tmp_path / "registry.json"
+    initial_reg = json.dumps(_make_proposed_registry(), indent=2, sort_keys=True)
+    reg_copy.write_text(initial_reg, encoding="utf-8")
+    prim_dir = tmp_path / "primary"
+    sec_dir = tmp_path / "secondary"
+    prim_dir.mkdir()
+    sec_dir.mkdir()
+
+    # 1. --archives-dir --apply without --secondary-archive-dir MUST exit 2 & preserve registry
+    rc_no_sec = accept_cli.main(
+        [
+            "--registry",
+            str(reg_copy),
+            "--archives-dir",
+            str(prim_dir),
+            "--review-record",
+            "neg-no-secondary",
+            "--apply",
+        ]
+    )
+    assert rc_no_sec == 2
+    assert reg_copy.read_text(encoding="utf-8") == initial_reg
+
+    # 2. --archives-dir --secondary-archive-dir --apply with S8-only anchors MUST exit 2
+    s8_only_json = tmp_path / "s8_only_anchors.json"
+    s8_only_json.write_text(
+        json.dumps(
+            {
+                "bundles": {
+                    "s8_characterization_gemma4": {
+                        "bundle_sha256": (
+                            "b07ee64731ce067e3499e18b67b6ab7869b4c53f490fe21b1f36b7e1b759f118"
+                        ),
+                        "archive_sha256": (
+                            "98f58776505b08aa6a2ef683e57ca9aceae371674c1205178314c61932885631"
+                        ),
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_missing_pins = accept_cli.main(
+        [
+            "--registry",
+            str(reg_copy),
+            "--archives-dir",
+            str(prim_dir),
+            "--secondary-archive-dir",
+            str(sec_dir),
+            "--anchors-json",
+            str(s8_only_json),
+            "--review-record",
+            "neg-missing-track-pins",
+            "--apply",
+        ]
+    )
+    assert rc_missing_pins == 2
+    assert reg_copy.read_text(encoding="utf-8") == initial_reg
