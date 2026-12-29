@@ -7,6 +7,8 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+import pytest
+
 from resonance_world.experimental_runtime.gi_v04_arena import (
     GI_V04_ACTIONS,
     verify_custody_checksum_manifest,
@@ -600,3 +602,85 @@ def test_fragility_flip_mock_restricts_flips_to_requested_case_ids() -> None:
         m5_cards=(),
     )
     assert cache_rep.case_id not in prompt
+
+
+def test_gi_v05_induction_failed_pre_transfer_abort_gate(tmp_path: Path) -> None:
+    """Pre-transfer gate aborts before executor calls when >20% worlds fail induction."""
+
+    class _CountingExecutor(AdaptiveNeutralMockBackend):
+        def __init__(self) -> None:
+            super().__init__(degrade_raw_history_g2=True)
+            self.call_count = 0
+
+        def complete(self, **kwargs):  # type: ignore[override]
+            self.call_count += 1
+            return super().complete(**kwargs)
+
+    counting_exec = _CountingExecutor()
+    summary = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=MockLLMM5ProposerBackend(inject_malformed=True),
+        executor_backend=counting_exec,
+        max_induction_failure_rate=0.20,
+        custody_dir=tmp_path / "aborted_bundle",
+    )
+    assert summary["status"] == "INDUCTION_FAILED_ABORTED"
+    assert summary["induction_gate_aborted"] is True
+    assert counting_exec.call_count == 0
+    assert summary["transfer_by_reasoning_budget"] == {}
+    assert summary["adaptation_v05_summary"] == {}
+    sc = summary["setup_cost_summary"]
+    assert sc["worlds_total"] == 2
+    assert sc["worlds_with_zero_active"] == 2
+    assert sc["induction_failure_rate"] == 1.0
+    assert sc["setup_malformed_reasons"] == {"bad_json": 2}
+    assert summary["custody_checksums_verified"] is True
+
+    setup_lines = (
+        (tmp_path / "aborted_bundle" / "receipts" / "proposer-setup-receipts.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    assert len(setup_lines) == 2
+    assert all(json.loads(ln)["induction_status"] == "INDUCTION_FAILED" for ln in setup_lines)
+
+
+def test_gi_v05_induction_failed_partial_world_exclusion() -> None:
+    """When <=20% worlds fail induction, gate passes and excludes failed worlds from contrasts."""
+
+    class _FailOneWorldProposer(MockLLMM5ProposerBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self._calls = 0
+
+        def propose(self, *, prompt: str, seed: int):  # type: ignore[override]
+            self._calls += 1
+            if self._calls == 1:
+                bad = MockLLMM5ProposerBackend(inject_malformed=True)
+                return bad.propose(prompt=prompt, seed=seed)
+            return super().propose(prompt=prompt, seed=seed)
+
+    summary = run_gi_v05_pilot_suite(
+        seeds=(20270401, 20270402, 20270403),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=_FailOneWorldProposer(),
+        executor_backend=AdaptiveNeutralMockBackend(degrade_raw_history_g2=True),
+        include_fragility_probe=False,
+        include_adaptation=False,
+        max_induction_failure_rate=0.20,
+    )
+    assert summary["status"] == "OK"
+    assert summary["induction_gate_aborted"] is False
+    sc = summary["setup_cost_summary"]
+    assert sc["worlds_total"] == 6
+    assert sc["worlds_with_zero_active"] == 1
+    assert sc["induction_failure_rate"] == pytest.approx(1 / 6, abs=1e-5)
+    assert len(sc["induction_failed_world_ids"]) == 1
+    contrasts = summary["transfer_by_reasoning_budget"]["rb0"]["contrasts_g2"]
+    assert contrasts["excluded_induction_failed_worlds"] == sc["induction_failed_world_ids"]
+    assert contrasts["beats_placebo_g2"] is True

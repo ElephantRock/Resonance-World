@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Sequence
 from pathlib import Path
@@ -20,7 +21,9 @@ from resonance_world.experimental_runtime.gi_v05_llm_m5 import (
     GI_V05_NEUTRAL_ACTIONS,
     BoundedReasoningTransferBackend,
     MockLLMM5ProposerBackend,
+    OpenAICompatM5ProposerBackend,
     PrecedentLedgerEntry,
+    build_g1_proposer_prompt,
     compute_brier_calibration_summary,
     compute_precedent_digest,
     induce_and_validate_m5_with_llm,
@@ -362,3 +365,207 @@ def test_rw_idea_001_proposer_calibration_and_precedent_gate() -> None:
     b_empty = compute_brier_calibration_summary([])
     assert b_empty["n_evaluated"] == 0 and b_empty["beats_historical_baseline"] is False
     assert len(GI_V05_NEUTRAL_ACTIONS) == 4
+
+
+def test_proposer_hardening_recorded_gemma_and_qwen3_fixtures() -> None:
+    """Regression suite built from verbatim live Gemma-4-12B and Qwen3-14B receipts."""
+
+    neutral_actions = ("act_alpha", "act_beta", "act_gamma", "act_delta")
+    expected_dig = "GENESIS_NO_PRECEDENTS"
+
+    # 1. Verbatim Gemma receipt: precedent_digest="seq=1" + evidence_seq=[1]
+    # Syntactic [1] is tolerated, but wrong precedent_digest MUST stay rejected.
+    gemma_seq_digest_raw = """```json
+[
+  {
+    "failure_pattern": "concurrency_up=>throughput_up,wait_down",
+    "applies_if": ["queue_depth_jumped_at_constant_QPS", "action_beta"],
+    "excluded_if": ["edge_latency_surged_at_fixed_load"],
+    "verified_action": "act_beta",
+    "source_alias": "src-eba571a5",
+    "evidence_seq": [1],
+    "predicted_effect": "throughput_up,wait_down",
+    "falsifier": "wait_rose_and_throughput_dropped",
+    "hypothesis": "Increasing concurrency resolves queue depth issues.",
+    "expected_effect": "throughput_up,wait_down",
+    "abort_if": "wait_rose_and_throughput_dropped",
+    "predicted_pass_prob": 0.85,
+    "precedent_digest": "seq=1"
+  }
+]
+```"""
+    reasons_g1: dict[str, int] = {}
+    valid_g1, malf_g1 = parse_llm_m5_proposals(
+        gemma_seq_digest_raw,
+        allowed_actions=neutral_actions,
+        require_calibration_fields=True,
+        expected_precedent_digest=expected_dig,
+        malformed_reasons_out=reasons_g1,
+    )
+    assert valid_g1 == []
+    assert malf_g1 == 1
+    assert reasons_g1 == {"bad_precedent_digest": 1}
+
+    # 2. Verbatim Gemma receipt: invented non-canonical pattern (swapped comma order)
+    gemma_bad_pat_raw = json.dumps(
+        [
+            {
+                "failure_pattern": "concurrency_up=>throughput_down,wait_up",
+                "applies_if": ["queue depth jumped at constant QPS"],
+                "excluded_if": ["latency spiked at steady load"],
+                "verified_action": "act_delta",
+                "source_alias": "src-d6c05462",
+                "evidence_seq": 5,
+                "predicted_effect": "throughput_down,wait_up",
+                "falsifier": "throughput_up",
+                "hypothesis": "Saturated downstream leads to wait_up.",
+                "expected_effect": "throughput_down,wait_up",
+                "abort_if": "throughput_up",
+                "predicted_pass_prob": 0.9,
+                "precedent_digest": expected_dig,
+            }
+        ]
+    )
+    reasons_g2: dict[str, int] = {}
+    valid_g2, malf_g2 = parse_llm_m5_proposals(
+        gemma_bad_pat_raw,
+        allowed_actions=neutral_actions,
+        require_calibration_fields=True,
+        expected_precedent_digest=expected_dig,
+        malformed_reasons_out=reasons_g2,
+    )
+    assert valid_g2 == []
+    assert malf_g2 == 1
+    assert reasons_g2 == {"bad_pattern": 1}
+
+    # 3. Verbatim Qwen3[5] receipt: 2 comma-truncated patterns + 2 canonical patterns
+    # with applies_if=[], evidence_seq=[N], falsifier=[], abort_if=[].
+    qwen3_mixed_raw = (
+        '[{"failure_pattern":"concurrency_up=>throughput_up","applies_if":[],'
+        '"excluded_if":[],"verified_action":"act_delta","source_alias":"src-789211ae",'
+        '"evidence_seq":[2],"predicted_effect":"wait_down","falsifier":[],'
+        '"hypothesis":"Raising concurrency increases throughput and decreases wait",'
+        '"expected_effect":"throughput_up,wait_down","abort_if":[],'
+        '"predicted_pass_prob":1.0,"precedent_digest":"GENESIS_NO_PRECEDENTS"},'
+        '{"failure_pattern":"concurrency_up=>wait_up","applies_if":[],'
+        '"excluded_if":[],"verified_action":"act_alpha","source_alias":"src-4fc4dfa5",'
+        '"evidence_seq":[6],"predicted_effect":"throughput_down","falsifier":[],'
+        '"hypothesis":"Raising concurrency increases wait and decreases throughput",'
+        '"expected_effect":"wait_up,throughput_down","abort_if":[],'
+        '"predicted_pass_prob":1.0,"precedent_digest":"GENESIS_NO_PRECEDENTS"},'
+        '{"failure_pattern":"ttl_expiry=>origin_miss_burst","applies_if":[],'
+        '"excluded_if":[],"verified_action":"act_delta","source_alias":"src-765ed05d",'
+        '"evidence_seq":[8],"predicted_effect":"origin_miss_burst","falsifier":[],'
+        '"hypothesis":"TTL expiry causes a burst of origin misses",'
+        '"expected_effect":"origin_miss_burst","abort_if":[],'
+        '"predicted_pass_prob":1.0,"precedent_digest":"GENESIS_NO_PRECEDENTS"},'
+        '{"failure_pattern":"dependency_stall=>caller_backlog","applies_if":[],'
+        '"excluded_if":[],"verified_action":"act_alpha","source_alias":"src-419e3799",'
+        '"evidence_seq":[14],"predicted_effect":"caller_backlog","falsifier":[],'
+        '"hypothesis":"Dependency stall causes a backlog in the caller",'
+        '"expected_effect":"caller_backlog","abort_if":[],'
+        '"predicted_pass_prob":1.0,"precedent_digest":"GENESIS_NO_PRECEDENTS"}]'
+    )
+    reasons_q3: dict[str, int] = {}
+    valid_q3, malf_q3 = parse_llm_m5_proposals(
+        qwen3_mixed_raw,
+        allowed_actions=neutral_actions,
+        require_calibration_fields=True,
+        expected_precedent_digest=expected_dig,
+        malformed_reasons_out=reasons_q3,
+    )
+    assert malf_q3 == 2
+    assert reasons_q3 == {"bad_pattern": 2}
+    assert len(valid_q3) == 2
+    assert valid_q3[0]["failure_pattern"] == "ttl_expiry=>origin_miss_burst"
+    assert valid_q3[0]["evidence_seq"] == 8
+    assert valid_q3[0]["applies_if"] == ["ttl_expiry=>origin_miss_burst"]
+    assert valid_q3[0]["falsifier"] == (
+        "outcome_failed_when_act_delta_applied_to_ttl_expiry=>origin_miss_burst"
+    )
+    assert valid_q3[0]["abort_if"] == "gen2_outcome_failed_on_ttl_expiry=>origin_miss_burst"
+    assert valid_q3[0]["filled_by_harness"] == ["applies_if", "falsifier", "abort_if"]
+    assert valid_q3[1]["evidence_seq"] == 14
+    assert valid_q3[1]["filled_by_harness"] == ["applies_if", "falsifier", "abort_if"]
+
+    # 4. Verbatim Qwen3[4] receipt: truncated JSON at 1024-token limit
+    qwen3_truncated_raw = (
+        '[{"failure_pattern":"concurrency_up=>throughput_down","applies_if":[],'
+        '"excluded_if":[],"verified_action":"act_beta","source_alias":"src-d6c05462",'
+        '"evidence_seq":[4],"predicted_effect":"throughput drops'
+    )
+    reasons_q4: dict[str, int] = {}
+    valid_q4, malf_q4 = parse_llm_m5_proposals(
+        qwen3_truncated_raw,
+        allowed_actions=neutral_actions,
+        require_calibration_fields=True,
+        expected_precedent_digest=expected_dig,
+        malformed_reasons_out=reasons_q4,
+    )
+    assert valid_q4 == []
+    assert malf_q4 == 1
+    assert reasons_q4 == {"bad_json": 1}
+
+    # 5. Deduplication within the same response + prompt formatting & max_tokens=1536
+    dup_raw = json.dumps(
+        [
+            {
+                "failure_pattern": "ttl_expiry=>origin_miss_burst",
+                "applies_if": [],
+                "excluded_if": [],
+                "verified_action": "act_delta",
+                "source_alias": "src-765ed05d",
+                "evidence_seq": [8],
+                "predicted_effect": "origin_miss_burst",
+                "falsifier": [],
+                "hypothesis": "h1",
+                "expected_effect": "e1",
+                "abort_if": [],
+                "predicted_pass_prob": 0.9,
+                "precedent_digest": expected_dig,
+            },
+            {
+                "failure_pattern": "ttl_expiry=>origin_miss_burst",
+                "applies_if": [],
+                "excluded_if": [],
+                "verified_action": "act_delta",
+                "source_alias": "src-765ed05d",
+                "evidence_seq": [10],
+                "predicted_effect": "origin_miss_burst",
+                "falsifier": [],
+                "hypothesis": "h2",
+                "expected_effect": "e2",
+                "abort_if": [],
+                "predicted_pass_prob": 0.8,
+                "precedent_digest": expected_dig,
+            },
+        ]
+    )
+    valid_dup, malf_dup = parse_llm_m5_proposals(
+        dup_raw,
+        allowed_actions=neutral_actions,
+        require_calibration_fields=True,
+        expected_precedent_digest=expected_dig,
+    )
+    assert malf_dup == 0
+    assert len(valid_dup) == 1
+    assert valid_dup[0]["evidence_seq"] == 8
+
+    world = build_gi_v04_world(seed=20270401, law_polarity="normal")
+    ledger = build_neutral_source_ledger(world)
+    g1_only = [r for r in ledger if r.generation == 1]
+    prompt = build_g1_proposer_prompt(
+        g1_only,
+        allowed_actions=neutral_actions,
+        require_calibration_fields=True,
+    )
+    assert '- "concurrency_up=>throughput_up,wait_down"' in prompt
+    assert '- "concurrency_up=>wait_up,throughput_down"' in prompt
+    assert "[OUTPUT_JSON_SCHEMA_EXAMPLE]" in prompt
+    assert 'verbatim to "GENESIS_NO_PRECEDENTS"' in prompt
+
+    oai_prop = OpenAICompatM5ProposerBackend(
+        endpoint="local-proposer-test",
+        model_id="qwen3-14b",
+    )
+    assert oai_prop.max_tokens == 1536

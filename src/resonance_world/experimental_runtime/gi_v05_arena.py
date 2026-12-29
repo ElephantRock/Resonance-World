@@ -1159,6 +1159,7 @@ def run_gi_v05_pilot_suite(
     include_fragility_probe: bool = True,
     include_adaptation: bool = True,
     falsification_threshold: int = 2,
+    max_induction_failure_rate: float = 0.20,
     custody_dir: Path | None = None,
     claim_status: str = "gi_v05_offline_prototype_only",
 ) -> dict[str, Any]:
@@ -1236,6 +1237,24 @@ def run_gi_v05_pilot_suite(
     c_lat_total = round(sum(float(r["setup_latency_ms"]) for r in setup_reports), 3)
     c_malf_total = sum(int(r["setup_malformed_proposals"]) for r in setup_reports)
     c_dup_blocked = sum(int(r["duplicate_rejected_proposals_blocked"]) for r in setup_reports)
+    malformed_reasons_total: dict[str, int] = {}
+    for rep in setup_reports:
+        for reason, cnt in rep.get("setup_malformed_reasons", {}).items():
+            malformed_reasons_total[reason] = malformed_reasons_total.get(reason, 0) + int(cnt)
+
+    worlds_total = len(proposer_setup_receipts)
+    induction_failed_world_ids = [
+        str(r["world_id"]) for r in proposer_setup_receipts if int(r["active_count"]) == 0
+    ]
+    failed_wp_keys = {
+        (int(r["seed"]), str(r["law_polarity"]))
+        for r in proposer_setup_receipts
+        if int(r["active_count"]) == 0
+    }
+    worlds_with_zero_active = len(induction_failed_world_ids)
+    induction_failure_rate = (
+        round(worlds_with_zero_active / worlds_total, 6) if worlds_total else 0.0
+    )
 
     # Aggregate Brier calibration across all induction calls
     brier_scores = [
@@ -1244,6 +1263,95 @@ def run_gi_v05_pilot_suite(
         if r["calibration_summary"]["brier_score"] is not None
     ]
     mean_brier = round(sum(brier_scores) / len(brier_scores), 6) if brier_scores else None
+
+    setup_cost_summary: dict[str, Any] = {
+        "setup_calls_total": c_calls_total,
+        "setup_total_tokens": c_tokens_total,
+        "setup_latency_ms": c_lat_total,
+        "setup_malformed_proposals": c_malf_total,
+        "setup_malformed_reasons": dict(sorted(malformed_reasons_total.items())),
+        "duplicate_rejected_proposals_blocked": c_dup_blocked,
+        "mean_proposer_brier_score": mean_brier,
+        "require_calibration_fields": require_calibration_fields,
+        "worlds_total": worlds_total,
+        "worlds_with_zero_active": worlds_with_zero_active,
+        "induction_failed_world_ids": induction_failed_world_ids,
+        "induction_failure_rate": induction_failure_rate,
+        "max_induction_failure_rate": float(max_induction_failure_rate),
+    }
+
+    def _seal_custody(
+        summary_obj: dict[str, Any],
+        transfer_rows: list[dict[str, Any]],
+        fragility_rows: list[dict[str, Any]],
+        adaptation_rows: list[dict[str, Any]],
+    ) -> None:
+        if custody_dir is None:
+            return
+        custody_dir.mkdir(parents=True, exist_ok=True)
+        rec_dir = custody_dir / "receipts"
+        rec_dir.mkdir(parents=True, exist_ok=True)
+        receipt_files: list[str] = []
+
+        (rec_dir / "proposer-setup-receipts.jsonl").write_text(
+            "".join(json.dumps(r, sort_keys=True) + "\n" for r in proposer_setup_receipts),
+            encoding="utf-8",
+        )
+        receipt_files.append("receipts/proposer-setup-receipts.jsonl")
+
+        if transfer_rows:
+            (rec_dir / "transfer-receipts.jsonl").write_text(
+                "".join(json.dumps(r, sort_keys=True) + "\n" for r in transfer_rows),
+                encoding="utf-8",
+            )
+            receipt_files.append("receipts/transfer-receipts.jsonl")
+
+        if fragility_rows:
+            (rec_dir / "fragility-twin-receipts.jsonl").write_text(
+                "".join(json.dumps(r, sort_keys=True) + "\n" for r in fragility_rows),
+                encoding="utf-8",
+            )
+            receipt_files.append("receipts/fragility-twin-receipts.jsonl")
+
+        if adaptation_rows:
+            (rec_dir / "adaptation-receipts.jsonl").write_text(
+                "".join(json.dumps(r, sort_keys=True) + "\n" for r in adaptation_rows),
+                encoding="utf-8",
+            )
+            receipt_files.append("receipts/adaptation-receipts.jsonl")
+
+        summary_obj["custody_receipt_files"] = receipt_files
+        (custody_dir / "gi-v05-pilot-summary.json").write_text(
+            json.dumps(summary_obj, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        write_custody_checksum_manifest(custody_dir)
+        chk = verify_custody_checksum_manifest(custody_dir)
+        summary_obj["custody_checksums_verified"] = bool(chk["verified"])
+        summary_obj["bundle_sha256"] = str(chk["bundle_sha256"])
+
+    # Pre-transfer induction gate: abort before spending transfer/adaptation calls
+    # if too many worlds produced zero active principles.
+    if induction_failure_rate > float(max_induction_failure_rate):
+        aborted_summary: dict[str, Any] = {
+            "schema": "rw-gi-v0.5-pilot-summary-v1",
+            "status": "INDUCTION_FAILED_ABORTED",
+            "induction_gate_aborted": True,
+            "excluded_induction_failed_worlds": induction_failed_world_ids,
+            "claim_status": claim_status,
+            "parser_version": GI_V05_PARSER_VERSION,
+            "action_mode": action_mode,
+            "seeds": list(seeds),
+            "polarities": list(polarities),
+            "reasoning_budgets": [int(rb) for rb in reasoning_budgets],
+            "placebo_balance_all_passed": all(a["balanced"] for a in placebo_audits),
+            "placebo_balance_audits": placebo_audits,
+            "setup_cost_summary": setup_cost_summary,
+            "transfer_by_reasoning_budget": {},
+            "adaptation_v05_summary": {},
+        }
+        _seal_custody(aborted_summary, [], [], [])
+        return aborted_summary
 
     rb_results: dict[str, Any] = {}
     all_transfer_receipts: list[dict[str, Any]] = []
@@ -1255,6 +1363,7 @@ def run_gi_v05_pilot_suite(
             reasoning_budget_tokens=int(rb),
         )
         arm_recs: dict[str, list[dict[str, Any]]] = {a: [] for a in GI_V05_TRANSFER_ARMS}
+        arm_clean_recs: dict[str, list[dict[str, Any]]] = {a: [] for a in GI_V05_TRANSFER_ARMS}
         arm_stable_recs: dict[str, list[dict[str, Any]]] = {a: [] for a in GI_V05_TRANSFER_ARMS}
         arm_tokens: dict[str, int] = {a: 0 for a in GI_V05_TRANSFER_ARMS}
         arm_out_tokens: dict[str, int] = {a: 0 for a in GI_V05_TRANSFER_ARMS}
@@ -1268,9 +1377,11 @@ def run_gi_v05_pilot_suite(
                 opp_w = worlds[(seed, opp_pol)]
                 for rep in w.transfer_cases:
                     use_opp = rep.axis == "local_law_shift" and rep.pair_side == "B"
+                    eff_pol = opp_pol if use_opp else pol
                     eff_ledger = opp_w.source_ledger if use_opp else w.source_ledger
-                    eff_m5 = m5_cards_by_wp[(seed, opp_pol if use_opp else pol)]
-                    eff_plac = placebo_by_wp[(seed, opp_pol if use_opp else pol)]
+                    eff_m5 = m5_cards_by_wp[(seed, eff_pol)]
+                    eff_plac = placebo_by_wp[(seed, eff_pol)]
+                    is_failed_world = (seed, eff_pol) in failed_wp_keys
 
                     for arm_id in GI_V05_TRANSFER_ARMS:
                         cards_for_arm = eff_plac if arm_id == "PLACEBO_CROSS_DOMAIN_M5" else eff_m5
@@ -1378,6 +1489,7 @@ def run_gi_v05_pilot_suite(
                             "malformed": res.malformed,
                             "succeeded": true_ok,
                             "model_credited_succeeded": cred_ok,
+                            "induction_failed_world": is_failed_world,
                             "fragility_flipped": flipped,
                             "prompt_digest": p_digest,
                             "input_tokens": int(res.input_tokens),
@@ -1385,13 +1497,20 @@ def run_gi_v05_pilot_suite(
                             "latency_ms": round(float(res.latency_ms), 3),
                         }
                         arm_recs[arm_id].append(rec_row)
+                        if not is_failed_world:
+                            arm_clean_recs[arm_id].append(rec_row)
                         if not flipped:
                             arm_stable_recs[arm_id].append(rec_row)
                         all_transfer_receipts.append(rec_row)
 
         arm_summaries: dict[str, Any] = {}
+        clean_arm_scores: dict[str, dict[str, Any]] = {}
         for arm_id in GI_V05_TRANSFER_ARMS:
             sc_all = _score_arm_receipts(arm_recs[arm_id])
+            sc_clean = (
+                _score_arm_receipts(arm_clean_recs[arm_id]) if arm_clean_recs[arm_id] else sc_all
+            )
+            clean_arm_scores[arm_id] = sc_clean
             sc_stable = (
                 _score_arm_receipts(arm_stable_recs[arm_id]) if arm_stable_recs[arm_id] else {}
             )
@@ -1420,9 +1539,9 @@ def run_gi_v05_pilot_suite(
                 ),
             }
 
-        a9_sc = arm_summaries["A9_LLM_INDUCED_M5"]["all_cases"]
-        rh_sc = arm_summaries["RAW_HISTORY_LLM"]["all_cases"]
-        pl_sc = arm_summaries["PLACEBO_CROSS_DOMAIN_M5"]["all_cases"]
+        a9_sc = clean_arm_scores["A9_LLM_INDUCED_M5"]
+        rh_sc = clean_arm_scores["RAW_HISTORY_LLM"]
+        pl_sc = clean_arm_scores["PLACEBO_CROSS_DOMAIN_M5"]
         be_vs_rh = compute_economic_breakeven(
             setup_cost_c=float(c_tokens_total),
             arm_marginal_cost=float(arm_summaries["A9_LLM_INDUCED_M5"]["tokens_per_decision"]),
@@ -1442,6 +1561,7 @@ def run_gi_v05_pilot_suite(
                     float(a9_sc["g2_pair_rate"]) - float(pl_sc["g2_pair_rate"]), 6
                 ),
                 "beats_placebo_g2": float(a9_sc["g2_pair_rate"]) > float(pl_sc["g2_pair_rate"]),
+                "excluded_induction_failed_worlds": induction_failed_world_ids,
             },
             "breakeven_tokens_c_over_s_vs_raw_history": be_vs_rh,
         }
@@ -1493,6 +1613,9 @@ def run_gi_v05_pilot_suite(
 
     summary: dict[str, Any] = {
         "schema": "rw-gi-v0.5-pilot-summary-v1",
+        "status": "OK",
+        "induction_gate_aborted": False,
+        "excluded_induction_failed_worlds": induction_failed_world_ids,
         "claim_status": claim_status,
         "parser_version": GI_V05_PARSER_VERSION,
         "action_mode": action_mode,
@@ -1501,62 +1624,17 @@ def run_gi_v05_pilot_suite(
         "reasoning_budgets": [int(rb) for rb in reasoning_budgets],
         "placebo_balance_all_passed": all(a["balanced"] for a in placebo_audits),
         "placebo_balance_audits": placebo_audits,
-        "setup_cost_summary": {
-            "setup_calls_total": c_calls_total,
-            "setup_total_tokens": c_tokens_total,
-            "setup_latency_ms": c_lat_total,
-            "setup_malformed_proposals": c_malf_total,
-            "duplicate_rejected_proposals_blocked": c_dup_blocked,
-            "mean_proposer_brier_score": mean_brier,
-            "require_calibration_fields": require_calibration_fields,
-        },
+        "setup_cost_summary": setup_cost_summary,
         "transfer_by_reasoning_budget": rb_results,
         "adaptation_v05_summary": adaptation_summary,
     }
 
-    if custody_dir is not None:
-        custody_dir.mkdir(parents=True, exist_ok=True)
-        rec_dir = custody_dir / "receipts"
-        rec_dir.mkdir(parents=True, exist_ok=True)
-        receipt_files: list[str] = []
-
-        (rec_dir / "proposer-setup-receipts.jsonl").write_text(
-            "".join(json.dumps(r, sort_keys=True) + "\n" for r in proposer_setup_receipts),
-            encoding="utf-8",
-        )
-        receipt_files.append("receipts/proposer-setup-receipts.jsonl")
-
-        (rec_dir / "transfer-receipts.jsonl").write_text(
-            "".join(json.dumps(r, sort_keys=True) + "\n" for r in all_transfer_receipts),
-            encoding="utf-8",
-        )
-        receipt_files.append("receipts/transfer-receipts.jsonl")
-
-        if all_fragility_twin_receipts:
-            (rec_dir / "fragility-twin-receipts.jsonl").write_text(
-                "".join(
-                    json.dumps(r, sort_keys=True) + "\n" for r in all_fragility_twin_receipts
-                ),
-                encoding="utf-8",
-            )
-            receipt_files.append("receipts/fragility-twin-receipts.jsonl")
-
-        if all_adaptation_receipts:
-            (rec_dir / "adaptation-receipts.jsonl").write_text(
-                "".join(json.dumps(r, sort_keys=True) + "\n" for r in all_adaptation_receipts),
-                encoding="utf-8",
-            )
-            receipt_files.append("receipts/adaptation-receipts.jsonl")
-
-        summary["custody_receipt_files"] = receipt_files
-        (custody_dir / "gi-v05-pilot-summary.json").write_text(
-            json.dumps(summary, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        write_custody_checksum_manifest(custody_dir)
-        chk = verify_custody_checksum_manifest(custody_dir)
-        summary["custody_checksums_verified"] = bool(chk["verified"])
-        summary["bundle_sha256"] = str(chk["bundle_sha256"])
+    _seal_custody(
+        summary,
+        all_transfer_receipts,
+        all_fragility_twin_receipts,
+        all_adaptation_receipts,
+    )
 
     return summary
 
