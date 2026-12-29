@@ -724,6 +724,11 @@ def run_self_amortizing_mesh_simulation(
     return {
         "schema": "rw-immune-mesh-three-curve-sim-v0.1",
         "claim_status": "offline_prototype_only",
+        "simulation_assumptions": {
+            "cloud_tier_uses_idealized_oracle_action": True,
+            "all_local_static_restricted_to_g1_schema": True,
+            "intended_use": "architectural_mechanism_demonstration_only_not_production_pricing",
+        },
         "seed": seed,
         "n_waves": n_waves,
         "shift_wave": shift_wave,

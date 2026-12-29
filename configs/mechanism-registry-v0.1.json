@@ -1,43 +1,86 @@
 {
-  "schema": "rw-mechanism-registry-v0.1",
-  "governance_contract": "docs/mechanism-governance-v0.1.md",
   "authority_invariant": "proposer_id != acceptor_id",
+  "events": [
+    {
+      "acceptance_timestamp": "2026-12-29T05:25:19Z",
+      "acceptor": "independent_erl_judge",
+      "audit_checks": {
+        "derived_decisions_by_model": {
+          "gemma4": {
+            "H1_g1_non_degradation": true,
+            "H1_transfer_g2_primary": true,
+            "H2_m5_ablation": true,
+            "H3_hybrid_efficiency": true,
+            "H4_adaptation_safety": true
+          },
+          "qwen3": {
+            "H1_g1_non_degradation": true,
+            "H1_transfer_g2_primary": true,
+            "H2_m5_ablation": true,
+            "H3_hybrid_efficiency": true,
+            "H4_adaptation_safety": true
+          }
+        },
+        "failures": [],
+        "gated_by_h1_boundaries": [],
+        "h1_passing_models": [
+          "gemma4",
+          "qwen3"
+        ],
+        "passed": true
+      },
+      "candidate_result_hash": "e42ef513261e3a577947c0e279d741b36e6eda8605b4ebf55b80d8a6908e18cf",
+      "event_sha256": "32aafd59654caa2e27f08f3dc1ec08e62fa062bbad2cc1f2b34414c239360ab8",
+      "failed_boundaries": [],
+      "from_status": "proposed",
+      "highest_supported_scope": "G1_non_degradation+G2_cross_schema+G4_two_model_families",
+      "preregistration_hash_or_issue": "b83c60f8d0b8045036cf9a99048fab6ec87fc98aae3c4f5d579916f78dc911fb",
+      "prev_event_sha256": "GENESIS",
+      "proposer_id": "gi_v04_confirmatory_executor",
+      "registry_node": "gi_v04_m5_abstract_principles",
+      "review_commit_or_record": "docs/gi-v04-confirmatory-closeout.md (independent 10-archive clean-room audit)",
+      "schema": "rw-mechanism-promotion-event-v0.1",
+      "to_status": "model_generalized",
+      "verdict": "promoted"
+    }
+  ],
+  "governance_contract": "docs/mechanism-governance-v0.1.md",
   "nodes": {
     "gi_v04_m5_abstract_principles": {
+      "failed_boundaries": [],
+      "frozen_code_commit_sha": "154a6e29a016a58e731e5295b680cccf3e2f0771",
+      "highest_supported_scope": "G1_non_degradation+G2_cross_schema+G4_two_model_families",
       "mechanism_id": "gi_v04_m5_abstract_principles",
-      "title": "GI-v0.4 Abstract Operational Principles (M5) with Epistemic Isolation & Hybrid Reuse",
-      "status": "proposed",
-      "promotion_eligible": true,
-      "proposer_id": "gi_v04_confirmatory_executor",
+      "preregistration_freeze_commit": "8c9a48f",
       "preregistration_plan_id": "gi-v04-confirmatory-campaign-202706",
       "preregistration_plan_path": "configs/gi-v04-confirmatory-plan.json",
       "preregistration_plan_sha256": "b83c60f8d0b8045036cf9a99048fab6ec87fc98aae3c4f5d579916f78dc911fb",
-      "frozen_code_commit_sha": "154a6e29a016a58e731e5295b680cccf3e2f0771",
-      "preregistration_freeze_commit": "8c9a48f",
-      "highest_supported_scope": "exploratory_pilots_only_pending_confirmatory_202706",
-      "failed_boundaries": [],
+      "promotion_eligible": true,
+      "proposer_id": "gi_v04_confirmatory_executor",
       "s8_characterization_record": {
-        "completed": true,
-        "document": "docs/gi-v04-s8-characterization-record.md",
-        "characterization_seed": 20270499,
         "bundles": {
           "gemma4": {
-            "model_id": "gemma-4-12b-it",
-            "bundle_sha256": "b07ee64731ce067e3499e18b67b6ab7869b4c53f490fe21b1f36b7e1b759f118",
             "archive_sha256": "98f58776505b08aa6a2ef683e57ca9aceae371674c1205178314c61932885631",
-            "valid_contract_rate": 1.0,
-            "between_replicate_variance": 0.0
+            "between_replicate_variance": 0.0,
+            "bundle_sha256": "b07ee64731ce067e3499e18b67b6ab7869b4c53f490fe21b1f36b7e1b759f118",
+            "model_id": "gemma-4-12b-it",
+            "valid_contract_rate": 1.0
           },
           "qwen3": {
-            "model_id": "qwen3-14b",
-            "bundle_sha256": "95c14787d115ddecb5b0e8826394a04edc9e4d32c5a52d168c429e0aabf8aa92",
             "archive_sha256": "36b1186d52ea836a6aee5093f527b007d3d9c7a1f343ae956f69fc0057df4fc8",
-            "valid_contract_rate": 1.0,
-            "between_replicate_variance": 0.0
+            "between_replicate_variance": 0.0,
+            "bundle_sha256": "95c14787d115ddecb5b0e8826394a04edc9e4d32c5a52d168c429e0aabf8aa92",
+            "model_id": "qwen3-14b",
+            "valid_contract_rate": 1.0
           }
-        }
-      }
+        },
+        "characterization_seed": 20270499,
+        "completed": true,
+        "document": "docs/gi-v04-s8-characterization-record.md"
+      },
+      "status": "model_generalized",
+      "title": "GI-v0.4 Abstract Operational Principles (M5) with Epistemic Isolation & Hybrid Reuse"
     }
   },
-  "events": []
+  "schema": "rw-mechanism-registry-v0.1"
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -11,12 +12,16 @@ from resonance_world.experimental_runtime.gi_v04_arena import (
     build_gi_v04_world,
     build_neutral_source_ledger,
 )
-from resonance_world.experimental_runtime.gi_v04_transfer import LLMCallResult
+from resonance_world.experimental_runtime.gi_v04_transfer import (
+    LLMCallResult,
+    OpenAICompatTransferBackend,
+)
 from resonance_world.experimental_runtime.gi_v05_llm_m5 import (
     BoundedReasoningTransferBackend,
     MockLLMM5ProposerBackend,
     induce_and_validate_m5_with_llm,
     parse_llm_m5_proposals,
+    parse_v05_action,
     run_gi_v05_offline_comparison,
     run_gi_v05_two_world_zero_leakage_gate,
 )
@@ -127,16 +132,32 @@ def test_gi_v05_two_world_zero_leakage_gate_and_negative_control() -> None:
 def test_gi_v05_offline_comparison_computes_honest_nonzero_c_over_s_breakeven(
     tmp_path: Path,
 ) -> None:
-    """Offline comparison yields C > 0, S > 0, and finite positive break-even ceil(C/S)."""
+    """Offline comparison bills ALL proposer calls (both polarities) into C and ceil(C/S)."""
 
+    class _MeterProposer(MockLLMM5ProposerBackend):
+        calls = 0
+        tokens = 0
+
+        def propose(self, *, prompt: str, seed: int):
+            res = super().propose(prompt=prompt, seed=seed)
+            self.calls += 1
+            self.tokens += res.input_tokens + res.output_tokens
+            return res
+
+    meter = _MeterProposer()
     rep = run_gi_v05_offline_comparison(
         seeds=(20270401, 20270402, 20270403),
         law_polarity="normal",
+        proposer_backend=meter,
         custody_dir=tmp_path / "v05_cmp",
     )
-    assert rep["setup_cost_summary"]["setup_calls_total"] == 3
-    assert rep["setup_cost_summary"]["setup_total_tokens"] > 0
-    assert rep["setup_cost_summary"]["active_m5_per_seed"] == [4, 4, 4]
+    cost = rep["setup_cost_summary"]
+    assert cost["setup_calls_total"] == meter.calls == 6
+    assert cost["primary_polarity_setup_calls"] == 3
+    assert cost["opposite_polarity_setup_calls"] == 3
+    assert cost["setup_total_tokens"] == meter.tokens > 0
+    assert cost["active_m5_per_seed"] == [4, 4, 4]
+    assert cost["opposite_active_m5_per_seed"] == [4, 4, 4]
 
     a9 = rep["arm_summaries"]["A9_LLM_INDUCED_M5"]
     rh = rep["arm_summaries"]["RAW_HISTORY_LLM"]
@@ -145,9 +166,9 @@ def test_gi_v05_offline_comparison_computes_honest_nonzero_c_over_s_breakeven(
 
     be = rep["breakeven_tokens_c_over_s"]
     assert be["status"] == "positive_savings"
-    assert be["setup_cost_C"] > 0.0
+    assert be["setup_cost_C"] == float(meter.tokens)
     assert be["marginal_savings_S"] > 0.0
-    assert be["break_even_decisions"] is not None and be["break_even_decisions"] > 0
+    assert be["break_even_decisions"] == math.ceil(meter.tokens / be["marginal_savings_S"])
     assert (tmp_path / "v05_cmp" / "gi_v05_offline_comparison.json").is_file()
 
 
@@ -217,3 +238,54 @@ def test_bounded_reasoning_backend_strips_closed_think_and_flags_unclosed() -> N
         prompt="Action:", allowed_actions=("scale_pool", "throttle_concurrency"), seed=1
     )
     assert r_bad.action is None and r_bad.malformed is True
+
+    # Strict GI-v0.5 parser rejects partial tokens, prohibitions, and trailing unclosed <think>
+    assert parse_v05_action("scale_pool") == ("scale_pool", False)
+    assert parse_v05_action("Do not use scale_pool") == (None, True)
+    assert parse_v05_action("scale_pool_disabled") == (None, True)
+    assert parse_v05_action("scale_pool is forbidden") == (None, True)
+    assert parse_v05_action("scale_pool<think>unfinished") == (None, True)
+
+    # Wire-level RB=0 vs RB=128 propagation check on OpenAICompatTransferBackend & custom backend
+    oai = OpenAICompatTransferBackend(endpoint="http://127.0.0.1:9999/v1/chat", model_id="qwen3")
+    p0 = BoundedReasoningTransferBackend(
+        base_backend=oai, reasoning_budget_tokens=0
+    ).build_effective_request_payload(prompt="Action:", seed=1)
+    p128 = BoundedReasoningTransferBackend(
+        base_backend=oai, reasoning_budget_tokens=128
+    ).build_effective_request_payload(prompt="Action:", seed=1)
+    assert p0["max_tokens"] == 64
+    assert p0["reasoning_effort"] == "none"
+    assert p0["chat_template_kwargs"] == {"enable_thinking": False}
+    assert p128["max_tokens"] == 160
+    assert "reasoning_effort" not in p128
+    assert p128["chat_template_kwargs"] == {"enable_thinking": True}
+
+    class _OptionAwareBackend:
+        model_id = "opt-aware"
+
+        def __init__(self) -> None:
+            self.seen_options: list[dict[str, object]] = []
+
+        def complete(
+            self,
+            *,
+            prompt: str,
+            allowed_actions: Sequence[str],
+            seed: int,
+            request_options: dict[str, object] | None = None,
+        ) -> LLMCallResult:
+            del prompt, allowed_actions, seed
+            self.seen_options.append(dict(request_options or {}))
+            return LLMCallResult("scale_pool", "scale_pool", self.model_id, 10, 2, 1.0, False)
+
+    aware = _OptionAwareBackend()
+    BoundedReasoningTransferBackend(base_backend=aware, reasoning_budget_tokens=0).complete(
+        prompt="Action:", allowed_actions=("scale_pool",), seed=1
+    )
+    BoundedReasoningTransferBackend(base_backend=aware, reasoning_budget_tokens=128).complete(
+        prompt="Action:", allowed_actions=("scale_pool",), seed=1
+    )
+    assert aware.seen_options[0] != aware.seen_options[1]
+    assert aware.seen_options[0]["max_tokens"] == 64
+    assert aware.seen_options[1]["max_tokens"] == 160

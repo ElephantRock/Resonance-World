@@ -7,7 +7,10 @@ import math
 from collections.abc import Sequence
 from pathlib import Path
 
+import pytest
+
 from resonance_world.experimental_runtime.gi_v04_adaptation_efficiency import AdaptiveMockLLMBackend
+from resonance_world.experimental_runtime.gi_v04_arena import write_custody_checksum_manifest
 from resonance_world.experimental_runtime.gi_v04_confirmatory import (
     exact_binomial_power_onesided,
     exact_mcnemar_onesided,
@@ -25,6 +28,9 @@ from resonance_world.experimental_runtime.gi_v04_transfer import (
     GI_V04_CONFIRMATORY_ARMS,
     LLMCallResult,
     MockTransferLLMBackend,
+)
+from resonance_world.experimental_runtime.independent_confirmatory_audit import (
+    run_independent_confirmatory_archive_audit,
 )
 
 
@@ -326,6 +332,7 @@ def test_confirmatory_cli_offline_mock_and_plan_sha_fail_closed(tmp_path: Path) 
     ev = json.loads(
         (tmp_path / "cli_ok" / "gi-v04-confirmatory-evaluation.json").read_text(encoding="utf-8")
     )
+    assert ev["claim_status"] == "offline_mock_dry_run_only"
     for fam in ("gemma4", "qwen3"):
         assert ev["decisions_by_model"][fam]["H1_transfer_g2_primary"] is False
         assert ev["decisions_by_model"][fam]["H2_m5_ablation"] is False  # gated on H1
@@ -403,3 +410,198 @@ def test_offline_mock_factory_produces_matching_model_ids() -> None:
     factory = make_offline_mock_backend_factory()
     assert factory("gemma4", "gemma-4-12b-it", "s8").model_id == "gemma-4-12b-it"
     assert factory("qwen3", "qwen3-14b", "track_b").model_id == "qwen3-14b"
+
+
+def test_evaluator_blocks_tampered_receipt_fields_even_if_resealed(tmp_path: Path) -> None:
+    """Adversarial tamper test: altering schema_level or suspended_principle MUST fail closed."""
+
+    plan_path = tmp_path / "tamper_plan.json"
+    _write_mini_plan(
+        plan_path,
+        seeds_a=[20270401],
+        seeds_b=[20270401],
+        arms_a=("A9_ABSTRACT_PRINCIPLES", "RAW_HISTORY_LLM", "A9_MINUS_M5", "A9_NO_EXEMPLARS"),
+        arms_b=("A9_ABSTRACT_PRINCIPLES", "RAW_HISTORY_LLM"),
+        models=({"model_id": "mock-local", "family": "local"},),
+    )
+    out = tmp_path / "out"
+    kwargs = {
+        "plan_path": plan_path,
+        "output_root": out,
+        "backend_factory": make_offline_mock_backend_factory(),
+        "s8_n_prompts": 4,
+        "s8_n_replicates": 2,
+        "bootstrap_resamples": 100,
+        "run_clean_room_restore": False,
+        "claim_status": "offline_mock_dry_run_only",
+    }
+    res = run_confirmatory_campaign(**kwargs)
+    assert res["evaluation"]["claim_status"] == "offline_mock_dry_run_only"
+
+    # 1. Tamper Track A schema_level (G2 -> G1) and Track B suspended_principle without resealing
+    a_dir = out / "track_a_local_normal"
+    b_dir = out / "track_b_local_normal"
+    f_a = next(a_dir.rglob("A9_ABSTRACT_PRINCIPLES-transfer-receipts.jsonl"))
+    f_b = next(b_dir.rglob("A9_ABSTRACT_PRINCIPLES-adaptation_noisy_stable-receipts.jsonl"))
+
+    rows_a = [json.loads(ln) for ln in f_a.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    for r in rows_a:
+        if r["pair_id"] == "pair_inv_g2":
+            r["schema_level"] = "G1"
+    f_a.write_text(
+        "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows_a),
+        encoding="utf-8",
+    )
+
+    rows_b = [json.loads(ln) for ln in f_b.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    rows_b[0]["suspended_principle"] = "synthetic_test_field"
+    f_b.write_text(
+        "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows_b),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError, match="Custody checksum verification FAILED"):
+        run_confirmatory_campaign(stages=("evaluate",), **kwargs)
+
+    # 2. Even if an attacker reseals CUSTODY_SHA256SUMS.json, SQLite parity STILL blocks it!
+    write_custody_checksum_manifest(a_dir)
+    write_custody_checksum_manifest(b_dir)
+    with pytest.raises(RuntimeError, match="SQLite-to-receipt parity check FAILED"):
+        run_confirmatory_campaign(stages=("evaluate",), **kwargs)
+
+
+def test_independent_archive_audit_restores_and_verifies_full_campaign(tmp_path: Path) -> None:
+    """Independent archive audit restores dual-archived .tar.gz and cross-checks world."""
+
+    plan_path = tmp_path / "indep_plan.json"
+    _write_mini_plan(
+        plan_path,
+        seeds_a=[20270401],
+        seeds_b=[20270401],
+        arms_a=("A9_ABSTRACT_PRINCIPLES", "RAW_HISTORY_LLM", "A9_MINUS_M5", "A9_NO_EXEMPLARS"),
+        arms_b=("A9_ABSTRACT_PRINCIPLES", "RAW_HISTORY_LLM"),
+        models=({"model_id": "mock-local", "family": "local"},),
+    )
+    # Match §8 defaults cleanly
+    p_data = json.loads(plan_path.read_text(encoding="utf-8"))
+    p_data["model_sampling_characterization_s8"]["n_prompts"] = 4
+    p_data["model_sampling_characterization_s8"]["n_replicates"] = 2
+    plan_path.write_text(json.dumps(p_data, indent=2, sort_keys=True), encoding="utf-8")
+
+    prim_arch = tmp_path / "primary_archives"
+    sec_arch = tmp_path / "secondary_archives"
+    run_confirmatory_campaign(
+        plan_path=plan_path,
+        output_root=tmp_path / "out",
+        archive_dir=prim_arch,
+        secondary_archive_dir=sec_arch,
+        backend_factory=make_offline_mock_backend_factory(),
+        s8_n_prompts=4,
+        s8_n_replicates=2,
+        bootstrap_resamples=100,
+        run_clean_room_restore=False,
+        claim_status="offline_mock_dry_run_only",
+    )
+
+    audit = run_independent_confirmatory_archive_audit(
+        plan_path=plan_path,
+        primary_archive_dir=prim_arch,
+        secondary_archive_dir=sec_arch,
+        expected_plan_sha256=sha256_file(plan_path),
+        bootstrap_resamples=100,
+        claim_status="offline_mock_dry_run_only",
+        run_clean_room_subprocess=True,
+    )
+    assert audit["archives_verified_count"] == 5
+    assert audit["secondary_archive_checked"] is True
+    assert audit["world_generator_audits"]["local"]["s8"]["total_calls"] == 8
+    assert audit["world_generator_audits"]["local"]["track_a"]["checked_decisions"] == 96
+    assert audit["world_generator_audits"]["local"]["track_b"]["checked_decisions"] == 96
+    h1_sens = audit["evaluation"]["hypotheses"]["H1_transfer_g2_primary"]["local"][
+        "sensitivity_to_key_information_assumptions"
+    ]
+    assert h1_sens["one_copy_of_law_g2"]["total_pairs"] == 5
+
+    # 1. Track A/B archive_sha256 mismatch against external pin MUST fail closed
+    good_arch_pins = {
+        a["archive_name"]: a["archive_sha256"]
+        for a in audit["combined_run_summary"]["custody_anchors"]
+    }
+    good_bund_pins = {
+        a["bundle_name"]: a["bundle_sha256"]
+        for a in audit["combined_run_summary"]["custody_anchors"]
+    }
+    bad_arch_pins = dict(good_arch_pins)
+    bad_arch_pins["track_a_local_normal.tar.gz"] = "0" * 64
+    with pytest.raises(RuntimeError, match="Primary archive SHA mismatch"):
+        run_independent_confirmatory_archive_audit(
+            plan_path=plan_path,
+            primary_archive_dir=prim_arch,
+            secondary_archive_dir=sec_arch,
+            expected_plan_sha256=sha256_file(plan_path),
+            expected_archive_sha256=bad_arch_pins,
+            expected_bundle_sha256=good_bund_pins,
+            require_all_expected_pins=True,
+            bootstrap_resamples=50,
+            claim_status="offline_mock_dry_run_only",
+            run_clean_room_subprocess=False,
+        )
+
+    # 2. Track A/B bundle_sha256 mismatch against external pin MUST fail closed
+    bad_bund_pins = dict(good_bund_pins)
+    bad_bund_pins["track_b_local_inverted"] = "f" * 64
+    with pytest.raises(RuntimeError, match="Bundle SHA mismatch"):
+        run_independent_confirmatory_archive_audit(
+            plan_path=plan_path,
+            primary_archive_dir=prim_arch,
+            secondary_archive_dir=sec_arch,
+            expected_plan_sha256=sha256_file(plan_path),
+            expected_archive_sha256=good_arch_pins,
+            expected_bundle_sha256=bad_bund_pins,
+            require_all_expected_pins=True,
+            bootstrap_resamples=50,
+            claim_status="offline_mock_dry_run_only",
+            run_clean_room_subprocess=False,
+        )
+
+    # 3. Tampered S8 aggregate metric in resealed report JSON MUST fail closed
+    import tarfile
+
+    from resonance_world.experimental_runtime.gi_v04_arena import (
+        write_custody_checksum_manifest,
+    )
+
+    tampered_prim = tmp_path / "tampered_prim"
+    tampered_sec = tmp_path / "tampered_sec"
+    tampered_prim.mkdir()
+    tampered_sec.mkdir()
+    for arch in prim_arch.glob("*.tar.gz"):
+        (tampered_prim / arch.name).write_bytes(arch.read_bytes())
+        (tampered_sec / arch.name).write_bytes(arch.read_bytes())
+
+    s8_unpack = tmp_path / "s8_tamper_unpack"
+    s8_unpack.mkdir()
+    with tarfile.open(tampered_prim / "s8_characterization_local.tar.gz", "r:gz") as tf:
+        tf.extractall(s8_unpack, filter="data")
+    s8_dir = s8_unpack / "s8_characterization_local"
+    s8_rep_path = s8_dir / "s8-characterization-report.json"
+    s8_rep = json.loads(s8_rep_path.read_text(encoding="utf-8"))
+    s8_rep["sampling_metrics_s8"]["valid_contract_rate"] = 0.25
+    s8_rep_path.write_text(json.dumps(s8_rep, indent=2, sort_keys=True), encoding="utf-8")
+    write_custody_checksum_manifest(s8_dir)
+
+    tampered_s8_tar = tampered_prim / "s8_characterization_local.tar.gz"
+    with tarfile.open(tampered_s8_tar, "w:gz") as tf:
+        tf.add(s8_dir, arcname="s8_characterization_local")
+    (tampered_sec / "s8_characterization_local.tar.gz").write_bytes(tampered_s8_tar.read_bytes())
+
+    with pytest.raises(RuntimeError, match="S8 metric mismatch"):
+        run_independent_confirmatory_archive_audit(
+            plan_path=plan_path,
+            primary_archive_dir=tampered_prim,
+            secondary_archive_dir=tampered_sec,
+            expected_plan_sha256=sha256_file(plan_path),
+            bootstrap_resamples=50,
+            claim_status="offline_mock_dry_run_only",
+            run_clean_room_subprocess=False,
+        )

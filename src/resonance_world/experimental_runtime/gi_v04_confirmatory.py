@@ -35,6 +35,7 @@ import json
 import math
 import random
 import shutil
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -42,6 +43,7 @@ import tarfile
 import tempfile
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -674,6 +676,165 @@ def seal_and_verify_confirmatory_bundle(
 # ---------------------------------------------------------------------------
 
 
+def _verify_bundle_checksums_and_sqlite_parity(
+    *,
+    bundle_dir: Path,
+    manifest_path: Path,
+    seeds: Sequence[int],
+    arms: Sequence[str],
+    branches: Sequence[str],
+    expected_bundle_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Fail-closed custody checksum + bi-directional SQLite-to-JSONL field parity check.
+
+    Closes the gap where tampering with receipt metadata fields not checked by
+    ``verify_gi_v04_manifest`` (e.g. ``schema_level``, ``pair_id``, ``pair_side``,
+    ``used_layer``, ``suspended_principle``) could alter evaluation counts without
+    resealing ``CUSTODY_SHA256SUMS.json``.
+    """
+
+    chk = verify_custody_checksum_manifest(bundle_dir)
+    if not chk["verified"]:
+        raise RuntimeError(
+            f"Custody checksum verification FAILED for {bundle_dir}: {chk['mismatches']}"
+        )
+    actual_bundle_sha = str(chk["bundle_sha256"])
+    if expected_bundle_sha256 and actual_bundle_sha != expected_bundle_sha256.strip().lower():
+        raise RuntimeError(
+            f"External bundle_sha256 mismatch for {bundle_dir}: "
+            f"actual={actual_bundle_sha} != expected={expected_bundle_sha256}"
+        )
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mismatches: list[str] = []
+    checked_decisions = 0
+    checked_suspensions = 0
+
+    for seed in seeds:
+        for arm_id in arms:
+            branches_map = manifest["seeds"][str(seed)]["arms"][arm_id]["branches"]
+            for branch in branches:
+                b_entry = branches_map[branch]
+                sql_rel = b_entry.get("kernel_sqlite_rel")
+                rec_rel = b_entry.get("receipts_jsonl_rel")
+                sqlite_path = (bundle_dir / sql_rel) if sql_rel else Path(b_entry["kernel_sqlite"])
+                rpath = (bundle_dir / rec_rel) if rec_rel else Path(b_entry["receipts_jsonl"])
+
+                with closing(sqlite3.connect(sqlite_path)) as db:
+                    ev_rows = db.execute(
+                        "SELECT kind, payload FROM events WHERE branch_id = ? ORDER BY seq",
+                        (branch,),
+                    ).fetchall()
+
+                ev_decisions: dict[str, dict[str, Any]] = {}
+                ev_outcomes: dict[str, bool] = {}
+                ev_suspended_ids: list[str] = []
+                for kind, payload_str in ev_rows:
+                    payload = json.loads(payload_str)
+                    if kind == "decision_recorded":
+                        ev_decisions[str(payload["decision_id"])] = payload
+                    elif kind == "outcome_recorded":
+                        ev_outcomes[str(payload["decision_id"])] = bool(payload["succeeded"])
+                    elif kind == "m5_principle_suspended":
+                        ev_suspended_ids.append(str(payload["principle_id"]))
+
+                recs = [
+                    json.loads(line)
+                    for line in rpath.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                if len(recs) != len(ev_decisions) or len(recs) != len(ev_outcomes):
+                    mismatches.append(
+                        f"{seed}/{arm_id}/{branch}: bi-directional count mismatch "
+                        f"(receipts={len(recs)}, sql_decisions={len(ev_decisions)}, "
+                        f"sql_outcomes={len(ev_outcomes)})"
+                    )
+
+                rec_suspended_ids: list[str] = []
+                seen_ids: set[str] = set()
+                for rec in recs:
+                    did = str(rec["decision_id"])
+                    seen_ids.add(did)
+                    checked_decisions += 1
+                    ev_dec = ev_decisions.get(did)
+                    if ev_dec is None or did not in ev_outcomes:
+                        mismatches.append(f"{seed}/{arm_id}/{branch}: missing SQLite row {did}")
+                        continue
+
+                    for field in (
+                        "case_id",
+                        "schema_level",
+                        "axis",
+                        "pair_id",
+                        "pair_side",
+                        "action",
+                        "used_layer",
+                        "prompt_digest",
+                    ):
+                        if field in ev_dec and rec.get(field) != ev_dec.get(field):
+                            mismatches.append(
+                                f"{seed}/{arm_id}/{branch}/{did}: field {field!r} mismatch "
+                                f"(receipt={rec.get(field)!r} != sqlite={ev_dec.get(field)!r})"
+                            )
+                    if (
+                        "service_alias" in rec
+                        and "service_alias" in ev_dec
+                        and rec.get("service_alias") != ev_dec.get("service_alias")
+                    ):
+                        mismatches.append(
+                            f"{seed}/{arm_id}/{branch}/{did}: field 'service_alias' mismatch "
+                            f"(receipt={rec.get('service_alias')!r} != "
+                            f"sqlite={ev_dec.get('service_alias')!r})"
+                        )
+
+                    if bool(rec.get("succeeded")) != ev_outcomes[did]:
+                        mismatches.append(f"{seed}/{arm_id}/{branch}/{did}: succeeded mismatch")
+
+                    # Verify malformed & model_credited_succeeded consistency with used_layer
+                    layer_malformed = str(rec.get("used_layer", "")).startswith("llm_malformed:")
+                    if "malformed" in rec and bool(rec["malformed"]) != layer_malformed:
+                        mismatches.append(
+                            f"{seed}/{arm_id}/{branch}/{did}: malformed flag disagrees with "
+                            f"used_layer ({rec.get('used_layer')!r})"
+                        )
+                    if "model_credited_succeeded" in rec:
+                        expected_cred = (not layer_malformed) and ev_outcomes[did]
+                        if bool(rec["model_credited_succeeded"]) != expected_cred:
+                            mismatches.append(
+                                f"{seed}/{arm_id}/{branch}/{did}: model_credited_succeeded mismatch"
+                            )
+
+                    susp = rec.get("suspended_principle")
+                    if susp:
+                        rec_suspended_ids.append(str(susp))
+
+                if seen_ids != set(ev_decisions.keys()):
+                    mismatches.append(
+                        f"{seed}/{arm_id}/{branch}: decision_id set mismatch vs SQLite"
+                    )
+                if rec_suspended_ids != ev_suspended_ids:
+                    mismatches.append(
+                        f"{seed}/{arm_id}/{branch}: suspended_principle mismatch vs SQLite "
+                        f"m5_principle_suspended (receipts={rec_suspended_ids} != "
+                        f"sqlite={ev_suspended_ids})"
+                    )
+                checked_suspensions += len(ev_suspended_ids)
+
+    if mismatches:
+        raise RuntimeError(
+            f"SQLite-to-receipt parity check FAILED for {bundle_dir}: {mismatches[:5]}"
+        )
+
+    return {
+        "custody_checksum_verified": True,
+        "bundle_sha256": actual_bundle_sha,
+        "checked_files": int(chk["checked_files"]),
+        "sqlite_field_parity_verified": True,
+        "checked_decisions": checked_decisions,
+        "checked_suspension_events": checked_suspensions,
+    }
+
+
 def _load_track_a_arm_receipts(
     *,
     bundle_dir: Path,
@@ -682,8 +843,9 @@ def _load_track_a_arm_receipts(
     law_polarity: str,
     model_id: str,
     plan_id: str,
+    expected_bundle_sha256: str | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
-    """Verify Track A manifest against FrozenExperimentPlan and load raw JSONL receipts."""
+    """Verify Track A checksums, manifest, and SQLite field parity, then load receipts."""
 
     manifest_path = bundle_dir / "gi-v04-manifest.json"
     plan = FrozenExperimentPlan(
@@ -700,6 +862,15 @@ def _load_track_a_arm_receipts(
         raise RuntimeError(
             f"Track A custody verification FAILED for {bundle_dir}: {ver['mismatches']}"
         )
+    parity = _verify_bundle_checksums_and_sqlite_parity(
+        bundle_dir=bundle_dir,
+        manifest_path=manifest_path,
+        seeds=seeds,
+        arms=arms,
+        branches=("transfer",),
+        expected_bundle_sha256=expected_bundle_sha256,
+    )
+    ver = {**ver, **parity}
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     by_arm: dict[str, list[dict[str, Any]]] = {a: [] for a in arms}
     for seed in seeds:
@@ -721,8 +892,9 @@ def _load_track_b_receipts(
     law_polarity: str,
     model_id: str,
     plan_id: str,
+    expected_bundle_sha256: str | None = None,
 ) -> tuple[dict[str, dict[str, list[dict[str, Any]]]], dict[str, Any]]:
-    """Verify Track B manifest against FrozenExperimentPlan and load raw JSONL receipts."""
+    """Verify Track B checksums, manifest, and SQLite field parity, then load receipts."""
 
     manifest_path = bundle_dir / "gi-v04-manifest.json"
     plan = FrozenExperimentPlan(
@@ -740,6 +912,15 @@ def _load_track_b_receipts(
         raise RuntimeError(
             f"Track B custody verification FAILED for {bundle_dir}: {ver['mismatches']}"
         )
+    parity = _verify_bundle_checksums_and_sqlite_parity(
+        bundle_dir=bundle_dir,
+        manifest_path=manifest_path,
+        seeds=seeds,
+        arms=arms,
+        branches=TRACK_B_CANONICAL_BRANCHES,
+        expected_bundle_sha256=expected_bundle_sha256,
+    )
+    ver = {**ver, **parity}
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     by_arm_branch: dict[str, dict[str, list[dict[str, Any]]]] = {
         a: {b: [] for b in TRACK_B_CANONICAL_BRANCHES} for a in arms
@@ -768,6 +949,8 @@ def _seed_level_pair_deltas(
     inverted_receipts_b: Sequence[Mapping[str, Any]],
     seeds: Sequence[int],
     schema_filter: str | None = None,
+    expected_pairs_per_seed_polarity: int | None = None,
+    drop_inverted_local_law_shift: bool = False,
 ) -> dict[str, Any]:
     """Compute paired seed-level and pair-level accuracy differences across both polarities."""
 
@@ -781,8 +964,15 @@ def _seed_level_pair_deltas(
             if not pid or not side:
                 continue
             seed_num = int(str(r["world_id"]).split("-")[1])
-            grouped[(seed_num, str(pid))][str(side)] = _is_model_credited(r)
-        return {k: (v["A"] and v["B"]) for k, v in grouped.items() if set(v.keys()) == {"A", "B"}}
+            side_key = str(side)
+            pair_key = (seed_num, str(pid))
+            if side_key in grouped[pair_key]:
+                raise RuntimeError(f"Duplicate pair side in receipts: {pair_key}:{side_key}")
+            grouped[pair_key][side_key] = _is_model_credited(r)
+        incomplete = [k for k, v in grouped.items() if set(v.keys()) != {"A", "B"}]
+        if incomplete:
+            raise RuntimeError(f"Incomplete contrast pairs detected: {incomplete[:5]}")
+        return {k: (v["A"] and v["B"]) for k, v in grouped.items()}
 
     na = _pair_map(normal_receipts_a)
     ia = _pair_map(inverted_receipts_a)
@@ -793,9 +983,19 @@ def _seed_level_pair_deltas(
     all_b: dict[str, bool] = {}
     for pol, ma, mb in (("normal", na, nb), ("inverted", ia, ib)):
         for (s, pid), val in ma.items():
+            if drop_inverted_local_law_shift and pol == "inverted" and pid.startswith("pair_law_"):
+                continue
             all_a[f"{s}:{pol}:{pid}"] = val
         for (s, pid), val in mb.items():
+            if drop_inverted_local_law_shift and pol == "inverted" and pid.startswith("pair_law_"):
+                continue
             all_b[f"{s}:{pol}:{pid}"] = val
+
+    if set(all_a.keys()) != set(all_b.keys()):
+        raise RuntimeError(
+            "Paired contrast key mismatch between arms "
+            f"(only_a={len(set(all_a) - set(all_b))}, only_b={len(set(all_b) - set(all_a))})"
+        )
 
     seed_deltas: list[float] = []
     per_seed: dict[str, dict[str, Any]] = {}
@@ -807,6 +1007,17 @@ def _seed_level_pair_deltas(
             if f"{seed}:{pol}:{pid}" in all_a and f"{seed}:{pol}:{pid}" in all_b
         ]
         n_k = len(keys)
+        if expected_pairs_per_seed_polarity is not None:
+            expected_n_k = (
+                expected_pairs_per_seed_polarity * 2
+                - (1 if drop_inverted_local_law_shift and schema_filter in ("G1", "G2") else 0)
+                - (2 if drop_inverted_local_law_shift and schema_filter is None else 0)
+            )
+            if n_k != expected_n_k:
+                raise RuntimeError(
+                    f"Incomplete contrast denominator for seed={seed} schema={schema_filter}: "
+                    f"actual={n_k} != expected={expected_n_k}"
+                )
         a_ok = sum(1 for k in keys if all_a[k])
         b_ok = sum(1 for k in keys if all_b[k])
         delta = (a_ok - b_ok) / n_k if n_k else 0.0
@@ -909,6 +1120,8 @@ def evaluate_confirmatory_campaign(
     bootstrap_resamples: int = 10000,
     bootstrap_rng_seed: int = BOOTSTRAP_RNG_SEED_DEFAULT,
     plan_id_prefix: str | None = None,
+    claim_status: str = "candidate_confirmatory_pending_independent_review",
+    expected_bundle_sha256_by_name: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Independently re-verify and statistically evaluate a full GI-v0.4 confirmatory campaign.
 
@@ -979,42 +1192,53 @@ def evaluate_confirmatory_campaign(
             "model_id": model_id,
             "sampling_metrics_s8": metrics_s8,
             "total_calls": s8_rep.get("total_calls"),
+            "bundle_sha256": s8_rep.get("bundle_sha256"),
         }
 
+        exp_shas = dict(expected_bundle_sha256_by_name or {})
+
         # Load & independently verify Track A (normal + inverted)
+        ta_norm_dir = Path(track_a_bundles[fam]["normal"])
+        ta_inv_dir = Path(track_a_bundles[fam]["inverted"])
         ta_norm_recs, ta_norm_ver = _load_track_a_arm_receipts(
-            bundle_dir=Path(track_a_bundles[fam]["normal"]),
+            bundle_dir=ta_norm_dir,
             seeds=seeds_a,
             arms=arms_a,
             law_polarity="normal",
             model_id=model_id,
             plan_id=f"{base_plan_id}-track-a-{fam}-normal",
+            expected_bundle_sha256=exp_shas.get(ta_norm_dir.name),
         )
         ta_inv_recs, ta_inv_ver = _load_track_a_arm_receipts(
-            bundle_dir=Path(track_a_bundles[fam]["inverted"]),
+            bundle_dir=ta_inv_dir,
             seeds=seeds_a,
             arms=arms_a,
             law_polarity="inverted",
             model_id=model_id,
             plan_id=f"{base_plan_id}-track-a-{fam}-inverted",
+            expected_bundle_sha256=exp_shas.get(ta_inv_dir.name),
         )
 
         # Load & independently verify Track B (normal + inverted)
+        tb_norm_dir = Path(track_b_bundles[fam]["normal"])
+        tb_inv_dir = Path(track_b_bundles[fam]["inverted"])
         tb_norm_recs, tb_norm_ver = _load_track_b_receipts(
-            bundle_dir=Path(track_b_bundles[fam]["normal"]),
+            bundle_dir=tb_norm_dir,
             seeds=seeds_b,
             arms=arms_b,
             law_polarity="normal",
             model_id=model_id,
             plan_id=f"{base_plan_id}-track-b-{fam}-normal",
+            expected_bundle_sha256=exp_shas.get(tb_norm_dir.name),
         )
         tb_inv_recs, tb_inv_ver = _load_track_b_receipts(
-            bundle_dir=Path(track_b_bundles[fam]["inverted"]),
+            bundle_dir=tb_inv_dir,
             seeds=seeds_b,
             arms=arms_b,
             law_polarity="inverted",
             model_id=model_id,
             plan_id=f"{base_plan_id}-track-b-{fam}-inverted",
+            expected_bundle_sha256=exp_shas.get(tb_inv_dir.name),
         )
 
         custody_verifications[fam] = {
@@ -1032,6 +1256,17 @@ def evaluate_confirmatory_campaign(
             inverted_receipts_b=ta_inv_recs["RAW_HISTORY_LLM"],
             seeds=seeds_a,
             schema_filter="G2",
+            expected_pairs_per_seed_polarity=3,
+        )
+        h1_g2_one_law = _seed_level_pair_deltas(
+            normal_receipts_a=ta_norm_recs["A9_ABSTRACT_PRINCIPLES"],
+            inverted_receipts_a=ta_inv_recs["A9_ABSTRACT_PRINCIPLES"],
+            normal_receipts_b=ta_norm_recs["RAW_HISTORY_LLM"],
+            inverted_receipts_b=ta_inv_recs["RAW_HISTORY_LLM"],
+            seeds=seeds_a,
+            schema_filter="G2",
+            expected_pairs_per_seed_polarity=3,
+            drop_inverted_local_law_shift=True,
         )
         h1_g1_raw = _seed_level_pair_deltas(
             normal_receipts_a=ta_norm_recs["A9_ABSTRACT_PRINCIPLES"],
@@ -1040,6 +1275,7 @@ def evaluate_confirmatory_campaign(
             inverted_receipts_b=ta_inv_recs["RAW_HISTORY_LLM"],
             seeds=seeds_a,
             schema_filter="G1",
+            expected_pairs_per_seed_polarity=3,
         )
         h1_all_raw = _seed_level_pair_deltas(
             normal_receipts_a=ta_norm_recs["A9_ABSTRACT_PRINCIPLES"],
@@ -1048,6 +1284,7 @@ def evaluate_confirmatory_campaign(
             inverted_receipts_b=ta_inv_recs["RAW_HISTORY_LLM"],
             seeds=seeds_a,
             schema_filter=None,
+            expected_pairs_per_seed_polarity=6,
         )
         h1_eval = _evaluate_paired_contrast(
             contrast=h1_g2_raw,
@@ -1055,6 +1292,20 @@ def evaluate_confirmatory_campaign(
             bootstrap_rng_seed=bootstrap_rng_seed,
             registered_power_assumptions=reg_power,
         )
+        h1_one_law_wilc = exact_wilcoxon_signed_rank_onesided(h1_g2_one_law["seed_deltas"])
+        h1_one_law_mcn = exact_mcnemar_onesided(
+            int(h1_g2_one_law["discordance"]["a9_only_wins"]),
+            int(h1_g2_one_law["discordance"]["comp_only_wins"]),
+        )
+        h1_eval["sensitivity_to_key_information_assumptions"]["one_copy_of_law_g2"] = {
+            "total_pairs": h1_g2_one_law["total_pairs"],
+            "arm_a_correct": h1_g2_one_law["arm_a_correct"],
+            "arm_b_correct": h1_g2_one_law["arm_b_correct"],
+            "mean_delta": h1_g2_one_law["mean_delta"],
+            "wilcoxon_p_value": h1_one_law_wilc["p_value"],
+            "mcnemar_p_value": h1_one_law_mcn["p_value"],
+            "discordance": h1_g2_one_law["discordance"],
+        }
         h1_eval["g1_non_degradation_guardrail"] = {
             "delta_g1": h1_g1_raw["mean_delta"],
             "a9_g1_rate": h1_g1_raw["arm_a_rate"],
@@ -1086,6 +1337,7 @@ def evaluate_confirmatory_campaign(
             inverted_receipts_b=ta_inv_recs["A9_MINUS_M5"],
             seeds=seeds_a,
             schema_filter="G2",
+            expected_pairs_per_seed_polarity=3,
         )
         h2_g1_raw = _seed_level_pair_deltas(
             normal_receipts_a=ta_norm_recs["A9_ABSTRACT_PRINCIPLES"],
@@ -1094,6 +1346,7 @@ def evaluate_confirmatory_campaign(
             inverted_receipts_b=ta_inv_recs["A9_MINUS_M5"],
             seeds=seeds_a,
             schema_filter="G1",
+            expected_pairs_per_seed_polarity=3,
         )
         h2_all_raw = _seed_level_pair_deltas(
             normal_receipts_a=ta_norm_recs["A9_ABSTRACT_PRINCIPLES"],
@@ -1102,6 +1355,7 @@ def evaluate_confirmatory_campaign(
             inverted_receipts_b=ta_inv_recs["A9_MINUS_M5"],
             seeds=seeds_a,
             schema_filter=None,
+            expected_pairs_per_seed_polarity=6,
         )
         h2_eval = _evaluate_paired_contrast(
             contrast=h2_g2_raw,
@@ -1130,6 +1384,12 @@ def evaluate_confirmatory_campaign(
         )
         a9_eff_n = len(eff_a9)
         rh_eff_n = len(eff_rh)
+        expected_eff_n = len(seeds_b) * 2 * 4
+        if a9_eff_n != expected_eff_n or rh_eff_n != expected_eff_n:
+            raise RuntimeError(
+                f"Incomplete H3 efficiency denominator for {fam}: "
+                f"a9={a9_eff_n}, rh={rh_eff_n}, expected={expected_eff_n}"
+            )
         a9_eff_ok = sum(
             1 for r in eff_a9 if bool(r.get("model_credited_succeeded", r["succeeded"]))
         )
@@ -1141,6 +1401,12 @@ def evaluate_confirmatory_campaign(
         acc_loss = round(max(0.0, rh_eff_acc - a9_eff_acc), 6)
 
         a9_traps = [r for r in eff_a9 if bool(r.get("is_trap"))]
+        expected_traps_n = len(seeds_b) * 2
+        if len(a9_traps) != expected_traps_n:
+            raise RuntimeError(
+                f"Incomplete H3 trap denominator for {fam}: "
+                f"actual={len(a9_traps)} != expected={expected_traps_n}"
+            )
         stale_errs = sum(
             1 for r in a9_traps if not bool(r.get("model_credited_succeeded", r["succeeded"]))
         )
@@ -1226,12 +1492,24 @@ def evaluate_confirmatory_campaign(
         active_m5_opps = n_episodes * 4  # 4 active M5 principles per episode
         tested_fam_opps = n_episodes * 3
         noise_flip_trials = sum(1 for r in noisy_a9 if bool(r.get("noise_flip", False)))
+        if len(noisy_a9) != n_episodes * 6 or noise_flip_trials != n_episodes:
+            raise RuntimeError(
+                f"Incomplete H4 noisy_stable denominator for {fam}: "
+                f"decisions={len(noisy_a9)} (expected {n_episodes * 6}), "
+                f"noise_flips={noise_flip_trials} (expected {n_episodes})"
+            )
 
         intact_shift = [r for r in shift_a9 if not bool(r.get("is_shifted_family", False))]
         intact_errs = sum(
             1 for r in intact_shift if not bool(r.get("model_credited_succeeded", r["succeeded"]))
         )
         intact_n = len(intact_shift)
+        if len(shift_a9) != n_episodes * 8 or intact_n != n_episodes * 4:
+            raise RuntimeError(
+                f"Incomplete H4 single_family_shift denominator for {fam}: "
+                f"decisions={len(shift_a9)} (expected {n_episodes * 8}), "
+                f"intact={intact_n} (expected {n_episodes * 4})"
+            )
         collateral_rate = round(intact_errs / intact_n, 6) if intact_n else 0.0
 
         # Exact upper 95% Clopper-Pearson bound on false-alarm rate (0/N -> 1 - 0.05^(1/N))
@@ -1339,6 +1617,7 @@ def evaluate_confirmatory_campaign(
                 inverted_receipts_b=ta_inv_recs["RAW_HISTORY_LLM"],
                 seeds=seeds_a,
                 schema_filter="G2",
+                expected_pairs_per_seed_polarity=3,
             )
             e1_vs_rh_all = _seed_level_pair_deltas(
                 normal_receipts_a=ta_norm_recs["A9_NO_EXEMPLARS"],
@@ -1347,6 +1626,7 @@ def evaluate_confirmatory_campaign(
                 inverted_receipts_b=ta_inv_recs["RAW_HISTORY_LLM"],
                 seeds=seeds_a,
                 schema_filter=None,
+                expected_pairs_per_seed_polarity=6,
             )
             e1_gap_g2 = _seed_level_pair_deltas(
                 normal_receipts_a=ta_norm_recs["A9_ABSTRACT_PRINCIPLES"],
@@ -1355,6 +1635,7 @@ def evaluate_confirmatory_campaign(
                 inverted_receipts_b=ta_inv_recs["A9_NO_EXEMPLARS"],
                 seeds=seeds_a,
                 schema_filter="G2",
+                expected_pairs_per_seed_polarity=3,
             )
             eval_noex_rh = _evaluate_paired_contrast(
                 contrast=e1_vs_rh_g2,
@@ -1475,7 +1756,7 @@ def evaluate_confirmatory_campaign(
     return {
         "schema": "rw-gi-v0.4-confirmatory-evaluation-v1",
         "plan_id": base_plan_id,
-        "claim_status": "candidate_confirmatory_pending_independent_review",
+        "claim_status": claim_status,
         "authority_separation": plan_config["authority_separation"],
         "candidate_registry_transition": candidate_transition,
         "model_sampling_characterization_s8": s8_summary,
@@ -1579,10 +1860,13 @@ def run_confirmatory_campaign(
                     law_polarity=pol,
                     executor_id=backend_a.model_id,
                 )
-                # Strict seed/bundle-boundary resume: reuse ONLY if manifest already verifies
+                # Strict seed/bundle-boundary resume: reuse ONLY if BOTH checksums AND manifest
+                # verify cleanly (never silently reseal a tampered existing bundle).
                 manifest_path = ta_dir / "gi-v04-manifest.json"
                 already_valid = (
                     manifest_path.is_file()
+                    and (ta_dir / "CUSTODY_SHA256SUMS.json").is_file()
+                    and verify_custody_checksum_manifest(ta_dir)["verified"]
                     and verify_gi_v04_manifest(manifest_path, ta_plan)["verified"]
                 )
                 if not already_valid:
@@ -1624,6 +1908,8 @@ def run_confirmatory_campaign(
                 manifest_path = tb_dir / "gi-v04-manifest.json"
                 already_valid = (
                     manifest_path.is_file()
+                    and (tb_dir / "CUSTODY_SHA256SUMS.json").is_file()
+                    and verify_custody_checksum_manifest(tb_dir)["verified"]
                     and verify_gi_v04_manifest(manifest_path, tb_plan)["verified"]
                 )
                 if not already_valid:
@@ -1654,6 +1940,7 @@ def run_confirmatory_campaign(
             s8_reports=s8_reports,
             bootstrap_resamples=bootstrap_resamples,
             plan_id_prefix=base_plan_id,
+            claim_status=claim_status,
         )
         eval_path = output_root / "gi-v04-confirmatory-evaluation.json"
         eval_path.write_text(json.dumps(evaluation, indent=2, sort_keys=True), encoding="utf-8")

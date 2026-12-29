@@ -477,74 +477,90 @@ class LocalFirstEscalationRouter:
 
 
 def build_verified_resonance_router_profiles() -> tuple[ModelRouteProfile, ...]:
-    """Construct verified AgentPassport routing profiles anchored to repository baselines."""
+    """Construct AgentPassport routing profiles with exact document SHA-256 provenance.
+
+    Notes on metric provenance:
+    - Local ``g1_same_schema`` & ``g2_cross_schema`` come from exploratory GI-v0.4.5
+      (36 pairs per schema across 6 seeds x 2 polarities; 72 pairs / 144 decisions total).
+    - Local ``multi_hop_shift`` & ``successes_per_1k_output_tokens`` come from Living Ops
+      M4 (54 tasks, RB=0).
+    - Local ``malformed_rate`` reflects the exact GI-v0.4.5 A9 transfer sample
+      (Gemma 4: ``0/144 = 0.0``; Qwen3: ``2/144 = 0.0139``), while ``s8_malformed_rate``
+      records the separate §8 characterization sample (``0/60 = 0.0`` for both).
+    - Cloud ``glm-5.4-cloud-frontier`` uses the empirically measured Living Ops M4
+      ``multi_hop_shift = 0.6481`` (54 tasks) alongside illustrative modeled
+      ``g1_same_schema`` / ``g2_cross_schema`` / efficiency priors for routing demos.
+    """
 
     ts = datetime(2026, 12, 28, 0, 0, tzinfo=UTC)
-    ev_gemma = EvidenceRef(
-        uri="docs/gi-v04-4-to-v04-5-and-v04-3-closeout.md#gemma4",
-        sha256="92a2985556ab1fc2aa5c0faf147066d8c6819c71fda238a756c62c42306c946a",
-        kind="pilot_bundle",
+    ev_v045_doc = EvidenceRef(
+        uri="docs/gi-v04-4-to-v04-5-and-v04-3-closeout.md",
+        sha256="0ff099cd7a7e2de183e83e6957e56f7e7580dd8465a38081676be98a7f12f9c9",
+        kind="exploratory_closeout_doc",
     )
-    ev_qwen = EvidenceRef(
-        uri="docs/gi-v04-4-to-v04-5-and-v04-3-closeout.md#qwen3",
-        sha256="35eb5932a985f779cff4a395b898aaaf8b892b1c0594e64800675da7b9e4c3e8",
-        kind="pilot_bundle",
+    ev_s8_doc = EvidenceRef(
+        uri="docs/gi-v04-s8-characterization-record.md",
+        sha256="a284ef762fa4471d816d7b65ac3aa4f82b414a46a90baa59608d3a8b978e2722",
+        kind="s8_characterization_doc",
     )
     ev_cloud = EvidenceRef(
-        uri="docs/practical-applications.md#cloud-frontier-baseline",
-        sha256="458fcfa6eb930a0848a22c68d65205298ce887ba458fcfa6eb930a0848a22c68",
-        kind="governance_baseline",
+        uri="docs/practical-applications.md#use-case-4",
+        sha256="2ebfdc41fdc154cfe4799c815530a0b6a3758942c8768a55d472774507fca7c7",
+        kind="illustrative_cloud_baseline_doc",
     )
 
     p_gemma = AgentPassport(
         agent_id="gemma-4-12b-it-local-rb0",
         source_field_id="resonance-local-rtx3080ti",
         passport_version="0.1",
-        checkpoint_id="gi-v0.4.5-closeout",
+        checkpoint_id="gi-v0.4.5-exploratory-and-m4",
         observed_cycles=8,
         completed_tasks=72,
         success_rate=0.9306,
         portable_capability_score=0.8611,
         capability_vector=(
-            CapabilityScore("g1_same_schema", 1.0, 36, (ev_gemma,)),
-            CapabilityScore("g2_cross_schema", 0.8611, 36, (ev_gemma,)),
-            CapabilityScore("multi_hop_shift", 0.4259, 54, (ev_gemma,)),
+            CapabilityScore("g1_same_schema", 1.0, 36, (ev_v045_doc,)),
+            CapabilityScore("g2_cross_schema", 0.8611, 36, (ev_v045_doc,)),
+            CapabilityScore("multi_hop_shift", 0.4259, 54, (ev_cloud,)),
         ),
         calibration_metrics=(
-            Metric("successes_per_1k_output_tokens", 64.43, (ev_gemma,)),
-            Metric("median_latency_ms", 846.5, (ev_gemma,)),
-            Metric("malformed_rate", 0.0, (ev_gemma,)),
+            Metric("successes_per_1k_output_tokens", 64.43, (ev_cloud,)),
+            Metric("median_latency_ms", 846.5, (ev_s8_doc,)),
+            Metric("malformed_rate", 0.0, (ev_v045_doc,)),
+            Metric("s8_malformed_rate", 0.0, (ev_s8_doc,)),
         ),
-        evidence_refs=(ev_gemma,),
+        evidence_refs=(ev_v045_doc, ev_s8_doc),
         issued_at=ts,
     )
     p_qwen = AgentPassport(
         agent_id="qwen3-14b-local-rb0",
         source_field_id="resonance-local-rtx3080ti",
         passport_version="0.1",
-        checkpoint_id="gi-v0.4.5-closeout",
+        checkpoint_id="gi-v0.4.5-exploratory-and-m4",
         observed_cycles=8,
         completed_tasks=72,
         success_rate=0.6944,
         portable_capability_score=0.50,
         capability_vector=(
-            CapabilityScore("g1_same_schema", 0.8889, 36, (ev_qwen,)),
-            CapabilityScore("g2_cross_schema", 0.50, 36, (ev_qwen,)),
-            CapabilityScore("multi_hop_shift", 0.3704, 54, (ev_qwen,)),
+            CapabilityScore("g1_same_schema", 0.8889, 36, (ev_v045_doc,)),
+            CapabilityScore("g2_cross_schema", 0.50, 36, (ev_v045_doc,)),
+            CapabilityScore("multi_hop_shift", 0.3704, 54, (ev_cloud,)),
         ),
         calibration_metrics=(
-            Metric("successes_per_1k_output_tokens", 77.92, (ev_qwen,)),
-            Metric("median_latency_ms", 2890.8, (ev_qwen,)),
-            Metric("malformed_rate", 0.0, (ev_qwen,)),
+            Metric("successes_per_1k_output_tokens", 77.92, (ev_cloud,)),
+            Metric("median_latency_ms", 2890.8, (ev_s8_doc,)),
+            # 2/144 malformed A9 responses in GI-v0.4.5 pilot; 0/60 in S8 characterization
+            Metric("malformed_rate", 0.0139, (ev_v045_doc,)),
+            Metric("s8_malformed_rate", 0.0, (ev_s8_doc,)),
         ),
-        evidence_refs=(ev_qwen,),
+        evidence_refs=(ev_v045_doc, ev_s8_doc),
         issued_at=ts,
     )
     p_cloud = AgentPassport(
         agent_id="glm-5.4-cloud-frontier",
         source_field_id="resonance-cloud-frontier",
         passport_version="0.1",
-        checkpoint_id="living-ops-m4-baseline",
+        checkpoint_id="living-ops-m4-measured-plus-illustrative-g1g2-prior",
         observed_cycles=6,
         completed_tasks=54,
         success_rate=0.95,

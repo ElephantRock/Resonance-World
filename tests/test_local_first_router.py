@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -180,3 +182,22 @@ def test_router_enforces_hard_spend_cap_and_passport_provenance_and_malformed_gu
     assert r_lo.selected_tier == "local_llm"
     assert r_lo.degraded_spend_cap_fallback is False
     assert r_lo.reason.startswith("local_fallback_no_cloud_profile:")
+
+
+def test_verified_router_profiles_document_hashes_and_qwen_malformed_provenance() -> None:
+    """Every EvidenceRef SHA-256 matches its checked-in repo document and exact pilot sample."""
+
+    repo_root = Path(__file__).resolve().parents[1]
+    profiles = {p.passport.agent_id: p for p in build_verified_resonance_router_profiles()}
+    for profile in profiles.values():
+        for ref in profile.passport.evidence_refs:
+            doc_rel = ref.uri.split("#", 1)[0]
+            doc_path = repo_root / doc_rel
+            assert doc_path.is_file(), f"Missing referenced doc: {doc_rel}"
+            assert hashlib.sha256(doc_path.read_bytes()).hexdigest() == ref.sha256
+
+    qwen_metrics = {
+        m.name: m.value for m in profiles["qwen3-14b-local-rb0"].passport.calibration_metrics
+    }
+    assert qwen_metrics["malformed_rate"] == pytest.approx(0.0139, abs=1e-4)
+    assert qwen_metrics["s8_malformed_rate"] == 0.0
