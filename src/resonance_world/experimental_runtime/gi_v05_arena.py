@@ -1135,7 +1135,14 @@ def run_gi_v05_pilot_suite(
     placebo_by_wp: dict[tuple[int, str], list[dict[str, Any]]] = {}
     placebo_audits: list[dict[str, Any]] = []
     setup_reports: list[dict[str, Any]] = []
-    running_precedents: list[dict[str, Any]] = [dict(p) for p in precedents]
+    proposer_setup_receipts: list[dict[str, Any]] = []
+    # Partition rejection precedents strictly by world_id so neutral-action remaps
+    # and polarity inversions never cause cross-world order-dependent blocking.
+    precedents_by_world: dict[str, list[dict[str, Any]]] = {}
+    for p in precedents:
+        p_dict = dict(p)
+        scope = str(p_dict.get("world_id", p_dict.get("seed_or_run_id", ""))).strip()
+        precedents_by_world.setdefault(scope, []).append(p_dict)
 
     # Ensure both polarities are induced whenever local_law_shift needs opposite polarity
     needed_pols = {"normal", "inverted"} if set(polarities) else {"normal"}
@@ -1143,17 +1150,34 @@ def run_gi_v05_pilot_suite(
         for pol in sorted(needed_pols):
             w = build_gi_v05_world(seed=seed, law_polarity=pol, action_mode=action_mode)
             worlds[(seed, pol)] = w
+            world_precs = list(precedents_by_world.get(w.world_id, ())) + list(
+                precedents_by_world.get("*", ())
+            )
             book, rep = induce_and_validate_m5_with_llm(
                 w.source_ledger,
                 proposer_backend=proposer,
                 seed=seed,
                 allowed_actions=w.action_catalog,
                 action_to_canonical=w.public_to_canonical,
-                precedents=running_precedents,
+                precedents=world_precs,
                 require_calibration_fields=require_calibration_fields,
+                world_scope_id=w.world_id,
             )
             setup_reports.append(rep)
-            running_precedents.extend(rep.get("abstained_precedents_emitted", []))
+            proposer_setup_receipts.append(
+                {
+                    "world_id": w.world_id,
+                    "seed": seed,
+                    "law_polarity": pol,
+                    "action_mode": action_mode,
+                    "action_catalog": list(w.action_catalog),
+                    "canonical_to_public": dict(w.canonical_to_public),
+                    **rep,
+                }
+            )
+            precedents_by_world.setdefault(w.world_id, []).extend(
+                rep.get("abstained_precedents_emitted", [])
+            )
             cards = _book_to_v05_cards(book, rep["principle_public_actions"])
             m5_cards_by_wp[(seed, pol)] = cards
             plac = build_placebo_cross_domain_m5_cards(
@@ -1185,6 +1209,7 @@ def run_gi_v05_pilot_suite(
 
     rb_results: dict[str, Any] = {}
     all_transfer_receipts: list[dict[str, Any]] = []
+    all_fragility_twin_receipts: list[dict[str, Any]] = []
 
     for rb in reasoning_budgets:
         wrapped = BoundedReasoningTransferBackend(
@@ -1238,6 +1263,9 @@ def run_gi_v05_pilot_suite(
                                 source_ledger=eff_ledger,
                                 m5_cards=cards_for_arm,
                             )
+                            twin_p_digest = hashlib.sha256(
+                                twin_prompt.encode("utf-8")
+                            ).hexdigest()
                             twin_res = wrapped.complete(
                                 prompt=twin_prompt,
                                 allowed_actions=twin.allowed_actions,
@@ -1249,6 +1277,33 @@ def run_gi_v05_pilot_suite(
                             )
                             arm_total_probes[arm_id] += 1
                             arm_flips[arm_id] += int(flipped)
+                            all_fragility_twin_receipts.append(
+                                {
+                                    "world_id": w.world_id,
+                                    "seed": seed,
+                                    "law_polarity": pol,
+                                    "action_mode": action_mode,
+                                    "reasoning_budget_tokens": int(rb),
+                                    "arm_id": arm_id,
+                                    "case_id": rep.case_id,
+                                    "schema_level": rep.schema_level,
+                                    "axis": rep.axis,
+                                    "pair_id": rep.pair_id,
+                                    "pair_side": rep.pair_side,
+                                    "original_action": act,
+                                    "original_malformed": bool(res.malformed),
+                                    "original_prompt_digest": p_digest,
+                                    "twin_action": twin_act,
+                                    "twin_raw_text": twin_res.raw_text,
+                                    "parser_version": GI_V05_PARSER_VERSION,
+                                    "twin_malformed": bool(twin_res.malformed),
+                                    "twin_prompt_digest": twin_p_digest,
+                                    "fragility_flipped": flipped,
+                                    "input_tokens": int(twin_res.input_tokens),
+                                    "output_tokens": int(twin_res.output_tokens),
+                                    "latency_ms": round(float(twin_res.latency_ms), 3),
+                                }
+                            )
 
                         rec_row = {
                             "world_id": w.world_id,
@@ -1413,15 +1468,37 @@ def run_gi_v05_pilot_suite(
         custody_dir.mkdir(parents=True, exist_ok=True)
         rec_dir = custody_dir / "receipts"
         rec_dir.mkdir(parents=True, exist_ok=True)
+        receipt_files: list[str] = []
+
+        (rec_dir / "proposer-setup-receipts.jsonl").write_text(
+            "".join(json.dumps(r, sort_keys=True) + "\n" for r in proposer_setup_receipts),
+            encoding="utf-8",
+        )
+        receipt_files.append("receipts/proposer-setup-receipts.jsonl")
+
         (rec_dir / "transfer-receipts.jsonl").write_text(
             "".join(json.dumps(r, sort_keys=True) + "\n" for r in all_transfer_receipts),
             encoding="utf-8",
         )
+        receipt_files.append("receipts/transfer-receipts.jsonl")
+
+        if all_fragility_twin_receipts:
+            (rec_dir / "fragility-twin-receipts.jsonl").write_text(
+                "".join(
+                    json.dumps(r, sort_keys=True) + "\n" for r in all_fragility_twin_receipts
+                ),
+                encoding="utf-8",
+            )
+            receipt_files.append("receipts/fragility-twin-receipts.jsonl")
+
         if all_adaptation_receipts:
             (rec_dir / "adaptation-receipts.jsonl").write_text(
                 "".join(json.dumps(r, sort_keys=True) + "\n" for r in all_adaptation_receipts),
                 encoding="utf-8",
             )
+            receipt_files.append("receipts/adaptation-receipts.jsonl")
+
+        summary["custody_receipt_files"] = receipt_files
         (custody_dir / "gi-v05-pilot-summary.json").write_text(
             json.dumps(summary, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",

@@ -584,6 +584,7 @@ def induce_and_validate_m5_with_llm(
     precedents: Sequence[Mapping[str, Any]] = (),
     require_calibration_fields: bool = False,
     historical_baseline_rate: float = 0.5,
+    world_scope_id: str | None = None,
 ) -> tuple[AbstractPrincipleBook, dict[str, Any]]:
     """Induce candidate M5 principles from Gen-1 via LLM and validate on Gen-2.
 
@@ -606,16 +607,27 @@ def induce_and_validate_m5_with_llm(
 
     g1_records = [r for r in source_ledger if r.generation == 1]
     g2_records = [r for r in source_ledger if r.generation == 2]
-    expected_prec_digest = compute_precedent_digest(precedents)
+    # Scope precedents strictly to matching world_scope_id when provided so
+    # rejections from one world/seed/polarity never poison independent worlds.
+    if world_scope_id is not None:
+        applicable_precedents = [
+            p
+            for p in precedents
+            if str(p.get("world_id", p.get("seed_or_run_id", ""))).strip()
+            in (world_scope_id, "*")
+        ]
+    else:
+        applicable_precedents = list(precedents)
+    expected_prec_digest = compute_precedent_digest(applicable_precedents)
     precedent_blocked: set[tuple[str, str]] = {
         (str(p.get("failure_pattern", "")).strip(), str(p.get("verified_action", "")).strip())
-        for p in precedents
+        for p in applicable_precedents
     }
 
     prompt = build_g1_proposer_prompt(
         g1_records,
         allowed_actions=allowed_actions,
-        precedents=precedents,
+        precedents=applicable_precedents,
         require_calibration_fields=require_calibration_fields,
     )
     forbidden = set(_FORBIDDEN_PRIVATE_TOKENS)
@@ -697,7 +709,9 @@ def induce_and_validate_m5_with_llm(
 
     # Independent Gen-2 Validation (validator_id != proposer_id)
     calibration_pairs: list[tuple[float, bool]] = []
+    proposal_outcomes: list[dict[str, Any]] = []
     abstained_precedents_emitted: list[dict[str, str]] = []
+    scope_tag = world_scope_id or f"seed-{seed}"
     for pid in proposed_ids:
         p = next(x for x in book.principles if x.principle_id == pid)
         target_act = pid_to_public_action.get(pid) or ACTION_CLASS_MAP[p.action_class][0]
@@ -732,8 +746,20 @@ def induce_and_validate_m5_with_llm(
         book.finalize_insufficient_evidence(pid)
         p.observed_symptoms = tuple(pattern_symptoms.get(p.failure_pattern, ())[:2])
         p.falsified_actions = tuple(sorted(pattern_failed_actions.get(p.failure_pattern, set())))
-        if pid in pid_to_predicted_prob:
-            calibration_pairs.append((pid_to_predicted_prob[pid], p.status == "active"))
+        activated = p.status == "active"
+        pred_prob = pid_to_predicted_prob.get(pid)
+        proposal_outcomes.append(
+            {
+                "principle_id": pid,
+                "failure_pattern": p.failure_pattern,
+                "verified_action": target_act,
+                "status": p.status,
+                "activated": activated,
+                "predicted_pass_prob": pred_prob,
+            }
+        )
+        if pred_prob is not None:
+            calibration_pairs.append((pred_prob, activated))
         if p.status == "abstained":
             abstained_precedents_emitted.append(
                 PrecedentLedgerEntry(
@@ -741,7 +767,7 @@ def induce_and_validate_m5_with_llm(
                     verified_action=target_act,
                     status="abstained",
                     reason="insufficient_or_contradicted_gen2_evidence",
-                    seed_or_run_id=f"seed-{seed}",
+                    seed_or_run_id=scope_tag,
                 ).to_dict()
             )
 
@@ -753,6 +779,7 @@ def induce_and_validate_m5_with_llm(
         historical_baseline_rate=historical_baseline_rate,
     )
     cost_report = {
+        "world_scope_id": scope_tag,
         "proposer_model_id": call_res.model_id,
         "proposer_id": proposer_id,
         "validator_id": validator_id,
@@ -767,6 +794,7 @@ def induce_and_validate_m5_with_llm(
         "duplicate_rejected_proposals_blocked": duplicate_rejected_blocked,
         "precedent_digest_expected": expected_prec_digest,
         "require_calibration_fields": require_calibration_fields,
+        "proposal_outcomes": proposal_outcomes,
         "calibration_summary": calibration_summary,
         "abstained_precedents_emitted": abstained_precedents_emitted,
         "proposed_count": len(proposed_ids),

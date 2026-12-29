@@ -28,7 +28,10 @@ from resonance_world.experimental_runtime.gi_v05_llm_m5 import (
     GI_V05_NEUTRAL_ACTIONS,
     GI_V05_PARSER_VERSION,
     MockLLMM5ProposerBackend,
+    PrecedentLedgerEntry,
+    compute_brier_calibration_summary,
     induce_and_validate_m5_with_llm,
+    parse_v05_action,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -308,6 +311,145 @@ def test_gi_v05_pilot_cli_offline_mock_roundtrip(tmp_path: Path) -> None:
     )
     assert rc == 0
     assert (out_dir / "gi-v05-pilot-summary.json").is_file()
+    assert (out_dir / "receipts" / "proposer-setup-receipts.jsonl").is_file()
     assert (out_dir / "receipts" / "transfer-receipts.jsonl").is_file()
+    assert (out_dir / "receipts" / "fragility-twin-receipts.jsonl").is_file()
     assert (out_dir / "receipts" / "adaptation-receipts.jsonl").is_file()
     assert verify_custody_checksum_manifest(out_dir)["verified"] is True
+
+
+def test_precedents_are_scoped_per_world_and_custody_persists_full_evidence(
+    tmp_path: Path,
+) -> None:
+    """P1: abstentions in one world never block another world; P2: full setup/twin custody."""
+
+    # Build two distinct worlds for seed 20270401 (normal vs inverted) where the
+    # cache_stampede optimal action differs between polarities.
+    w_norm = build_gi_v05_world(seed=20270401, law_polarity="normal", action_mode="neutral")
+    w_inv = build_gi_v05_world(seed=20270401, law_polarity="inverted", action_mode="neutral")
+    norm_cache_act = w_norm.evaluator.audit_optimal_action("src_4")
+    inv_cache_act = w_inv.evaluator.audit_optimal_action("src_4")
+    assert norm_cache_act != inv_cache_act
+
+    # Actually emit real abstained precedents from w_norm (Gen-1-only -> all 4 abstain,
+    # stamped with seed_or_run_id == w_norm.world_id) plus an extra precedent targeting
+    # inv_cache_act scoped to w_norm: neither may ever block w_inv!
+    g1_only_norm = [r for r in w_norm.source_ledger if r.generation == 1]
+    _, abst_rep = induce_and_validate_m5_with_llm(
+        g1_only_norm,
+        proposer_backend=MockLLMM5ProposerBackend(predicted_pass_prob=0.80),
+        seed=w_norm.seed,
+        allowed_actions=w_norm.action_catalog,
+        action_to_canonical=w_norm.public_to_canonical,
+        require_calibration_fields=True,
+        world_scope_id=w_norm.world_id,
+    )
+    assert abst_rep["abstained_count"] == 4
+    emitted_norm_precs = abst_rep["abstained_precedents_emitted"]
+    assert all(p["seed_or_run_id"] == w_norm.world_id for p in emitted_norm_precs)
+
+    norm_only_prec = PrecedentLedgerEntry(
+        failure_pattern="ttl_expiry=>origin_miss_burst",
+        verified_action=inv_cache_act,
+        status="abstained",
+        reason="abstained_in_normal_world_only",
+        seed_or_run_id=w_norm.world_id,
+    ).to_dict()
+
+    out_dir = tmp_path / "p1_p2_custody"
+    summary = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=MockLLMM5ProposerBackend(predicted_pass_prob=0.80),
+        executor_backend=NeutralAwareMockTransferBackend(
+            degrade_raw_history_g2=True,
+            flip_perturbed_case_ids=frozenset({"tr_para_g2_A"}),
+        ),
+        precedents=[norm_only_prec],
+        require_calibration_fields=True,
+        include_fragility_probe=True,
+        include_adaptation=False,
+        custody_dir=out_dir,
+    )
+    assert verify_custody_checksum_manifest(out_dir)["verified"] is True
+
+    # 1. Verify P1: w_inv was NOT blocked by w_norm's precedent (all 4 active in BOTH worlds!)
+    setup_rows = [
+        json.loads(ln)
+        for ln in (out_dir / "receipts" / "proposer-setup-receipts.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if ln.strip()
+    ]
+    assert len(setup_rows) == 2
+    by_wid = {r["world_id"]: r for r in setup_rows}
+    assert by_wid[w_norm.world_id]["active_count"] == 4
+    assert by_wid[w_inv.world_id]["active_count"] == 4
+    assert by_wid[w_inv.world_id]["duplicate_rejected_proposals_blocked"] == 0
+    assert by_wid[w_inv.world_id]["precedent_digest_expected"] == "GENESIS_NO_PRECEDENTS"
+    assert by_wid[w_norm.world_id]["precedent_digest_expected"] != "GENESIS_NO_PRECEDENTS"
+
+    # Conversely, passing a precedent scoped to w_inv itself DOES block re-proposing it in w_inv
+    inv_self_prec = PrecedentLedgerEntry(
+        failure_pattern="ttl_expiry=>origin_miss_burst",
+        verified_action=inv_cache_act,
+        status="abstained",
+        reason="abstained_in_inverted_world",
+        seed_or_run_id=w_inv.world_id,
+    ).to_dict()
+    _, rep_blocked = induce_and_validate_m5_with_llm(
+        w_inv.source_ledger,
+        proposer_backend=MockLLMM5ProposerBackend(ignore_precedents=True),
+        seed=w_inv.seed,
+        allowed_actions=w_inv.action_catalog,
+        action_to_canonical=w_inv.public_to_canonical,
+        precedents=[inv_self_prec],
+        require_calibration_fields=True,
+        world_scope_id=w_inv.world_id,
+    )
+    assert rep_blocked["duplicate_rejected_proposals_blocked"] == 1
+    assert rep_blocked["active_count"] == 3
+
+    # 2. Verify P2: Independently recompute setup cost, Brier score & fragility_rate from receipts!
+    recomp_tokens = sum(int(r["setup_total_tokens"]) for r in setup_rows)
+    assert recomp_tokens == summary["setup_cost_summary"]["setup_total_tokens"]
+    recomp_briers = []
+    for r in setup_rows:
+        assert isinstance(r["proposer_raw_text"], str) and r["proposer_raw_text"]
+        pairs = [
+            (float(o["predicted_pass_prob"]), bool(o["activated"]))
+            for o in r["proposal_outcomes"]
+            if o["predicted_pass_prob"] is not None
+        ]
+        recomp_briers.append(compute_brier_calibration_summary(pairs)["brier_score"])
+    assert round(sum(recomp_briers) / len(recomp_briers), 6) == (
+        summary["setup_cost_summary"]["mean_proposer_brier_score"]
+    )
+
+    twin_rows = [
+        json.loads(ln)
+        for ln in (out_dir / "receipts" / "fragility-twin-receipts.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if ln.strip()
+    ]
+    assert len(twin_rows) > 0
+    for tr in twin_rows:
+        assert tr["parser_version"] == GI_V05_PARSER_VERSION
+        parsed_act, parsed_malf = parse_v05_action(tr["twin_raw_text"], GI_V05_NEUTRAL_ACTIONS)
+        assert parsed_act == tr["twin_action"]
+        assert parsed_malf == tr["twin_malformed"]
+        assert tr["fragility_flipped"] == (
+            (tr["twin_action"] != tr["original_action"])
+            or (tr["twin_malformed"] != tr["original_malformed"])
+        )
+
+    for arm_id, arm_sum in summary["transfer_by_reasoning_budget"]["rb0"]["arms"].items():
+        arm_twins = [tr for tr in twin_rows if tr["arm_id"] == arm_id]
+        recomp_flips = sum(int(tr["fragility_flipped"]) for tr in arm_twins)
+        recomp_rate = round(recomp_flips / len(arm_twins), 4)
+        assert recomp_flips == arm_sum["fragility_flips"]
+        assert recomp_rate == arm_sum["fragility_rate"]
+        assert recomp_rate > 0.0
