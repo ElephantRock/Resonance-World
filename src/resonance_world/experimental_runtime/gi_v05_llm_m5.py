@@ -21,6 +21,7 @@ Builds strictly on top of frozen GI-v0.4 public contracts without mutating any
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
 import time
@@ -55,9 +56,9 @@ from resonance_world.experimental_runtime.gi_v04_transfer import (
     GIV04LLMBackend,
     LLMCallResult,
     MockTransferLLMBackend,
+    OpenAICompatTransferBackend,
     _score_arm_receipts,
     build_transfer_prompt,
-    parse_v04_action,
     strip_v04_thinking_tags,
 )
 
@@ -503,16 +504,79 @@ def induce_and_validate_m5_with_llm(
 
 
 # ---------------------------------------------------------------------------
-# 3. Bounded Reasoning Budget (RB > 0) Transfer Wrapper
+# 3. Strict GI-v0.5 Action Parser & Bounded Reasoning Budget (RB > 0) Wrapper
 # ---------------------------------------------------------------------------
+
+_V05_THINK_CLOSED_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_V05_NEGATION_TOKENS: tuple[str, ...] = (
+    "do not",
+    "don't",
+    "never",
+    "avoid",
+    "not ",
+    "without ",
+    "reject ",
+    "skip ",
+    "exclude ",
+    "instead of ",
+    "no ",
+    "forbidden",
+    "disabled",
+    "prohibited",
+    "blocked",
+    "disallow",
+    "cannot",
+    "can't",
+    "must not",
+    "should not",
+    "shouldn't",
+)
+
+
+def parse_v05_action(
+    raw_text: str,
+    allowed_actions: Sequence[str] = GI_V04_ACTIONS,
+) -> tuple[str | None, bool]:
+    """Strict GI-v0.5 action parser with boundary matching and unclosed-think rejection.
+
+    - Any unclosed ``<think>`` tag anywhere in ``raw_text`` is flagged ``malformed=True``
+      even if an action token preceded it (e.g. ``scale_pool<think>unfinished``).
+    - Uses identifier boundaries so compound tokens like ``scale_pool_disabled`` are
+      rejected instead of substring-matched.
+    - Rejects explicit negations and prohibitions (e.g. ``scale_pool is forbidden``).
+    """
+
+    without_closed = _V05_THINK_CLOSED_RE.sub("", raw_text)
+    if "<think>" in without_closed.lower():
+        return None, True
+    cleaned = without_closed.strip().lower()
+    if not cleaned:
+        return None, True
+    for act in allowed_actions:
+        if cleaned == act:
+            return act, False
+    if any(neg in cleaned for neg in _V05_NEGATION_TOKENS):
+        return None, True
+    hits = [
+        act
+        for act in allowed_actions
+        if re.search(rf"(?<![a-z0-9_]){re.escape(act)}(?![a-z0-9_])", cleaned)
+    ]
+    if len(hits) == 1:
+        return hits[0], False
+    return None, True
 
 
 class BoundedReasoningTransferBackend:
     """Executor wrapper supporting explicit reasoning budgets (RB = 0 vs RB > 0).
 
-    - Strips closed ``<think>...</think>`` blocks before ``parse_v04_action``.
-    - Flags unclosed ``<think>`` truncation as ``malformed=True`` (never credited).
-    - Tracks ``reasoning_budget_tokens`` cleanly for efficiency comparisons.
+    - Actually propagates ``build_budget_request_options()`` (``max_tokens``,
+      ``reasoning_effort``, ``chat_template_kwargs``) to ``OpenAICompatTransferBackend``
+      and to any custom backend accepting ``complete_with_budget_options`` or a
+      ``request_options`` parameter.
+    - Parses responses via strict ``parse_v05_action`` (rejecting unclosed ``<think>``
+      blocks, prohibitions, and partial identifier matches).
+    - Tracks ``reasoning_budget_tokens`` and ``last_request_options`` cleanly.
     """
 
     def __init__(
@@ -528,6 +592,7 @@ class BoundedReasoningTransferBackend:
         self.reasoning_budget_tokens = reasoning_budget_tokens
         self._simulate_reasoning_tokens = simulate_reasoning_tokens
         self.model_id = f"{base_backend.model_id}:rb{reasoning_budget_tokens}"
+        self.last_request_options: dict[str, Any] = self.build_budget_request_options()
 
     def build_budget_request_options(self) -> dict[str, Any]:
         """Return OpenAI-compatible payload knobs for this reasoning budget."""
@@ -543,6 +608,23 @@ class BoundedReasoningTransferBackend:
             "chat_template_kwargs": {"enable_thinking": True},
         }
 
+    def build_effective_request_payload(self, *, prompt: str, seed: int) -> dict[str, Any]:
+        """Build the exact OpenAI-compatible JSON payload that will be dispatched."""
+
+        opts = self.build_budget_request_options()
+        if isinstance(self._base, OpenAICompatTransferBackend):
+            payload = dict(self._base.build_request_payload(prompt=prompt, seed=seed))
+        else:
+            payload = {
+                "model": self._base.model_id,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.0,
+                "seed": seed,
+            }
+        payload.pop("reasoning_effort", None)
+        payload.update(opts)
+        return payload
+
     def complete(
         self,
         *,
@@ -550,8 +632,59 @@ class BoundedReasoningTransferBackend:
         allowed_actions: Sequence[str],
         seed: int,
     ) -> LLMCallResult:
-        res = self._base.complete(prompt=prompt, allowed_actions=allowed_actions, seed=seed)
-        action, malformed = parse_v04_action(res.raw_text, allowed_actions)
+        opts = self.build_budget_request_options()
+        self.last_request_options = dict(opts)
+
+        if isinstance(self._base, OpenAICompatTransferBackend):
+            payload = self.build_effective_request_payload(prompt=prompt, seed=seed)
+            req = urllib.request.Request(
+                self._base.endpoint,
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            t0 = time.perf_counter()
+            with urllib.request.urlopen(req, timeout=self._base.timeout_sec) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            msg = body["choices"][0]["message"]
+            raw_text = str(msg.get("content") or "")
+            usage = body.get("usage", {})
+            action, malformed = parse_v05_action(raw_text, allowed_actions)
+            return LLMCallResult(
+                action=action,
+                raw_text=raw_text,
+                model_id=self.model_id,
+                input_tokens=int(usage.get("prompt_tokens", 0)),
+                output_tokens=int(usage.get("completion_tokens", 0)),
+                latency_ms=latency_ms,
+                malformed=malformed,
+            )
+
+        if hasattr(self._base, "complete_with_budget_options"):
+            res = self._base.complete_with_budget_options(
+                prompt=prompt,
+                allowed_actions=allowed_actions,
+                seed=seed,
+                request_options=opts,
+            )
+        else:
+            params = inspect.signature(self._base.complete).parameters
+            if "request_options" in params:
+                res = self._base.complete(  # type: ignore[call-arg]
+                    prompt=prompt,
+                    allowed_actions=allowed_actions,
+                    seed=seed,
+                    request_options=opts,
+                )
+            else:
+                res = self._base.complete(
+                    prompt=prompt,
+                    allowed_actions=allowed_actions,
+                    seed=seed,
+                )
+
+        action, malformed = parse_v05_action(res.raw_text, allowed_actions)
         extra_think_toks = (
             min(self.reasoning_budget_tokens, 24)
             if (
@@ -599,6 +732,8 @@ def run_gi_v05_offline_comparison(
     arm_out_tokens: dict[str, int] = {"RAW_HISTORY_LLM": 0, "A9_LLM_INDUCED_M5": 0}
     arm_latency: dict[str, float] = {"RAW_HISTORY_LLM": 0.0, "A9_LLM_INDUCED_M5": 0.0}
     setup_reports: list[dict[str, Any]] = []
+    primary_setup_reports: list[dict[str, Any]] = []
+    opposite_setup_reports: list[dict[str, Any]] = []
 
     for seed in seeds:
         world = build_gi_v04_world(seed=seed, law_polarity=law_polarity)
@@ -609,10 +744,12 @@ def run_gi_v05_offline_comparison(
         book, setup_rep = induce_and_validate_m5_with_llm(
             ledger, proposer_backend=proposer, seed=seed
         )
-        opp_book, _ = induce_and_validate_m5_with_llm(
+        opp_book, opp_setup_rep = induce_and_validate_m5_with_llm(
             opp_ledger, proposer_backend=proposer, seed=seed
         )
-        setup_reports.append(setup_rep)
+        primary_setup_reports.append(setup_rep)
+        opposite_setup_reports.append(opp_setup_rep)
+        setup_reports.extend((setup_rep, opp_setup_rep))
 
         mem_rh = derive_arm_memory_from_ledger("RAW_HISTORY_LLM", ledger)
         mem_rh.local_rules = {}
@@ -693,12 +830,25 @@ def run_gi_v05_offline_comparison(
         "law_polarity": law_polarity,
         "setup_cost_summary": {
             "setup_calls_total": sum(int(r["setup_calls"]) for r in setup_reports),
+            "primary_polarity_setup_calls": sum(
+                int(r["setup_calls"]) for r in primary_setup_reports
+            ),
+            "opposite_polarity_setup_calls": sum(
+                int(r["setup_calls"]) for r in opposite_setup_reports
+            ),
             "setup_total_tokens": c_tokens_total,
             "setup_latency_ms": c_latency_total,
             "setup_malformed_proposals": sum(
                 int(r["setup_malformed_proposals"]) for r in setup_reports
             ),
-            "active_m5_per_seed": [int(r["active_count"]) for r in setup_reports],
+            "active_m5_per_seed": [int(r["active_count"]) for r in primary_setup_reports],
+            "opposite_active_m5_per_seed": [
+                int(r["active_count"]) for r in opposite_setup_reports
+            ],
+            "accounting_policy": (
+                "Full setup cost C includes both primary and opposite-polarity M5 "
+                "inductions executed for local_law_shift evaluation (no unbilled calls)."
+            ),
         },
         "arm_summaries": {
             "RAW_HISTORY_LLM": {
@@ -805,6 +955,7 @@ __all__ = [
     "build_g1_proposer_prompt",
     "induce_and_validate_m5_with_llm",
     "parse_llm_m5_proposals",
+    "parse_v05_action",
     "run_gi_v05_offline_comparison",
     "run_gi_v05_two_world_zero_leakage_gate",
 ]
