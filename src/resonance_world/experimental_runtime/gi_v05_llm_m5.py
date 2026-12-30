@@ -819,6 +819,17 @@ class DeterministicCeilingM5ProposerBackend:
                         blocked_pairs.add((pm.group(1), am.group(1)))
 
         emit_calibration = '"predicted_pass_prob"' in prompt
+        canonical_set = set(CANONICAL_PUBLIC_PATTERNS)
+        displayed_order: list[str] = []
+        for line in prompt.splitlines():
+            m_pat = re.match(r'^-\s+"([^"]+)"\s*$', line.strip())
+            if m_pat:
+                cand_pat = m_pat.group(1)
+                if cand_pat in canonical_set and cand_pat not in displayed_order:
+                    displayed_order.append(cand_pat)
+        pattern_order = displayed_order if displayed_order else list(CANONICAL_PUBLIC_PATTERNS)
+        pattern_rank = {p: idx for idx, p in enumerate(pattern_order)}
+
         proposals: list[dict[str, Any]] = []
         seen_patterns: set[str] = set()
         if "[GEN_1_PUBLIC_LEDGER]" in prompt:
@@ -850,7 +861,7 @@ class DeterministicCeilingM5ProposerBackend:
                     "failure_pattern": pat,
                     "applies_if": [pat],
                     "excluded_if": (
-                        list(_OPPOSITE_CUES.get(pat, ())) if self.normalize_excluded_if else []
+                        [] if self.normalize_excluded_if else list(_OPPOSITE_CUES.get(pat, ()))
                     ),
                     "verified_action": act,
                     "source_alias": alias_m.group(1),
@@ -874,6 +885,9 @@ class DeterministicCeilingM5ProposerBackend:
                     )
                 proposals.append(prop)
 
+        proposals.sort(
+            key=lambda item: pattern_rank.get(str(item["failure_pattern"]), len(pattern_rank))
+        )
         raw = json.dumps(proposals, sort_keys=True)
         return LLMProposalCallResult(
             raw_text=raw,
