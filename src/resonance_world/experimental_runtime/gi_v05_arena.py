@@ -75,6 +75,7 @@ from resonance_world.experimental_runtime.gi_v05_llm_m5 import (
     GI_V05_NEUTRAL_ACTIONS,
     GI_V05_PARSER_VERSION,
     BoundedReasoningTransferBackend,
+    DeterministicCeilingM5ProposerBackend,
     M5ProposerBackend,
     MockLLMM5ProposerBackend,
     compute_source_ledger_sha256,
@@ -1217,7 +1218,11 @@ def run_gi_v05_pilot_suite(
 
     loaded_books_map: dict[str, Any] | None = None
     loaded_books_sha256: str | None = None
-    m5_book_source = "induced_this_run"
+    m5_book_source = (
+        "deterministic_ceiling"
+        if isinstance(proposer, DeterministicCeilingM5ProposerBackend)
+        else "induced_this_run"
+    )
     setup_cost_inherited_from_book: int | None = None
     if frozen_m5_books_path is not None:
         book_path = Path(frozen_m5_books_path)
@@ -1456,6 +1461,7 @@ def run_gi_v05_pilot_suite(
         "card_template_version": GI_V05_CARD_TEMPLATE_VERSION,
         "action_mode": action_mode,
         "blind_order_and_refs": bool(blind_order_and_refs),
+        "m5_book_source": m5_book_source,
         "books": frozen_books_entries,
     }
 

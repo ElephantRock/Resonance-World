@@ -916,9 +916,12 @@ def test_deterministic_ceiling_arm_c_and_frozen_m5_books_fail_closed_swap(
     )
     assert arm_c_sum["status"] == "OK"
     assert arm_c_sum["setup_cost_summary"]["setup_total_tokens"] == 0
-    assert arm_c_sum["m5_book_source"] == "induced_this_run"
+    assert arm_c_sum["m5_book_source"] == "deterministic_ceiling"
     frozen_path = arm_c_dir / "frozen-m5-books.json"
     assert frozen_path.exists()
+    assert json.loads(frozen_path.read_text(encoding="utf-8"))["m5_book_source"] == (
+        "deterministic_ceiling"
+    )
     assert verify_custody_checksum_manifest(arm_c_dir)["verified"] is True
 
     # Round-trip load into a separate run (zero proposer calls, inherited setup cost)
@@ -1021,3 +1024,145 @@ def test_deterministic_ceiling_arm_c_and_frozen_m5_books_fail_closed_swap(
     assert unblind_swap_sum["blind_order_and_refs"] is False
     reexported = json.loads((unblind_swap_dir / "frozen-m5-books.json").read_text(encoding="utf-8"))
     assert reexported["blind_order_and_refs"] is False
+
+
+def test_arm_c_template_parity_with_live_llm_cards_and_book_source_tag(tmp_path: Path) -> None:
+    """Arm C default cards match live A/B excluded_if=[] template with 100% prompt_digest parity."""
+
+    import hashlib
+
+    from resonance_world.experimental_runtime.gi_v05_llm_m5 import (
+        DeterministicCeilingM5ProposerBackend,
+        LLMProposalCallResult,
+        induce_and_validate_m5_with_llm,
+    )
+
+    arm_c_dir = tmp_path / "arm_c_all6"
+    arm_c_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401, 20270402, 20270403),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=DeterministicCeilingM5ProposerBackend(),
+        include_fragility_probe=False,
+        include_adaptation=False,
+        custody_dir=arm_c_dir,
+    )
+    assert arm_c_sum["status"] == "OK"
+    assert arm_c_sum["m5_book_source"] == "deterministic_ceiling"
+    frozen_c = json.loads((arm_c_dir / "frozen-m5-books.json").read_text(encoding="utf-8"))
+    assert frozen_c["m5_book_source"] == "deterministic_ceiling"
+
+    total_cards = 0
+    for wp_key, book_entry in frozen_c["books"].items():
+        cards = book_entry["cards"]
+        assert len(cards) == 4, f"Expected 4 cards for {wp_key}"
+        total_cards += len(cards)
+        for card in cards:
+            assert card["excluded_if"] == []
+    assert total_cards == 24
+
+    # 100% A9 prompt_digest parity against a live-style LLM proposer emitting excluded_if=[]
+    # in the same displayed pattern order
+    class _LiveTemplateParityProposer(DeterministicCeilingM5ProposerBackend):
+        def __init__(self) -> None:
+            super().__init__(model_id="live-template-parity-mock", normalize_excluded_if=True)
+
+        def propose(self, *, prompt: str, seed: int) -> LLMProposalCallResult:
+            base = super().propose(prompt=prompt, seed=seed)
+            return LLMProposalCallResult(
+                raw_text=base.raw_text,
+                model_id=self.model_id,
+                input_tokens=150,
+                output_tokens=120,
+                latency_ms=10.0,
+            )
+
+    w = build_gi_v05_world(seed=20270401, law_polarity="normal", action_mode="neutral")
+    book_c, rep_c = induce_and_validate_m5_with_llm(
+        w.source_ledger,
+        proposer_backend=DeterministicCeilingM5ProposerBackend(),
+        seed=20270401,
+        allowed_actions=w.action_catalog,
+        action_to_canonical=w.public_to_canonical,
+        world_scope_id=w.world_id,
+        blind_order_and_refs=True,
+    )
+    book_live, rep_live = induce_and_validate_m5_with_llm(
+        w.source_ledger,
+        proposer_backend=_LiveTemplateParityProposer(),
+        seed=20270401,
+        allowed_actions=w.action_catalog,
+        action_to_canonical=w.public_to_canonical,
+        world_scope_id=w.world_id,
+        blind_order_and_refs=True,
+    )
+    # Verify deterministic proposal ordering matches displayed_pattern_order
+    assert [p.failure_pattern for p in book_c.principles] == rep_c["displayed_pattern_order"]
+    cards_c = [
+        {
+            "principle_id": p.principle_id,
+            "status": p.status,
+            "failure_pattern": p.failure_pattern,
+            "applies_if": list(p.applies_if),
+            "excluded_if": list(p.excluded_if),
+            "recommended_action": rep_c["principle_public_actions"][p.principle_id],
+            "observed_symptoms": list(p.observed_symptoms),
+            "falsified_actions": list(p.falsified_actions),
+        }
+        for p in book_c.principles
+    ]
+    cards_live = [
+        {
+            "principle_id": p.principle_id,
+            "status": p.status,
+            "failure_pattern": p.failure_pattern,
+            "applies_if": list(p.applies_if),
+            "excluded_if": list(p.excluded_if),
+            "recommended_action": rep_live["principle_public_actions"][p.principle_id],
+            "observed_symptoms": list(p.observed_symptoms),
+            "falsified_actions": list(p.falsified_actions),
+        }
+        for p in book_live.principles
+    ]
+    for case in w.transfer_cases:
+        p_c = build_v05_transfer_prompt(
+            arm_id="A9_LLM_INDUCED_M5",
+            report=case,
+            source_ledger=w.source_ledger,
+            m5_cards=cards_c,
+        )
+        p_live = build_v05_transfer_prompt(
+            arm_id="A9_LLM_INDUCED_M5",
+            report=case,
+            source_ledger=w.source_ledger,
+            m5_cards=cards_live,
+        )
+        assert (
+            hashlib.sha256(p_c.encode("utf-8")).hexdigest()
+            == hashlib.sha256(p_live.encode("utf-8")).hexdigest()
+        )
+
+    # Diagnostic mode normalize_excluded_if=False still injects _OPPOSITE_CUES
+    book_diag, _ = induce_and_validate_m5_with_llm(
+        w.source_ledger,
+        proposer_backend=DeterministicCeilingM5ProposerBackend(normalize_excluded_if=False),
+        seed=20270401,
+        allowed_actions=w.action_catalog,
+        action_to_canonical=w.public_to_canonical,
+        world_scope_id=w.world_id,
+        blind_order_and_refs=True,
+    )
+    assert any(len(p.excluded_if) > 0 for p in book_diag.principles)
+
+    # MockLLMM5ProposerBackend keeps m5_book_source == "induced_this_run"
+    mock_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal",),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=MockLLMM5ProposerBackend(),
+        include_fragility_probe=False,
+        include_adaptation=False,
+    )
+    assert mock_sum["m5_book_source"] == "induced_this_run"
