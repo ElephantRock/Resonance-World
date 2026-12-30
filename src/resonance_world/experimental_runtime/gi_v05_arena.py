@@ -71,11 +71,13 @@ from resonance_world.experimental_runtime.gi_v04_transfer import (
 )
 from resonance_world.experimental_runtime.gi_v05_llm_m5 import (
     CANONICAL_PUBLIC_PATTERNS,
+    GI_V05_CARD_TEMPLATE_VERSION,
     GI_V05_NEUTRAL_ACTIONS,
     GI_V05_PARSER_VERSION,
     BoundedReasoningTransferBackend,
     M5ProposerBackend,
     MockLLMM5ProposerBackend,
+    compute_source_ledger_sha256,
     has_unclosed_thinking_tag,
     induce_and_validate_m5_with_llm,
     parse_v05_action,
@@ -372,7 +374,7 @@ def build_placebo_cross_domain_m5_cards(
         failed_others = sorted(a for a in action_catalog if a != act)
         cards.append(
             {
-                "principle_id": f"p-placebo-{idx:04d}",
+                "principle_id": f"p-v05-{idx:04d}",
                 "status": "active",
                 "failure_pattern": pat,
                 "applies_if": list(applies),
@@ -1181,6 +1183,8 @@ def run_gi_v05_pilot_suite(
     proposer_backend: M5ProposerBackend | None = None,
     executor_backend: GIV04LLMBackend | None = None,
     require_calibration_fields: bool = True,
+    blind_order_and_refs: bool = True,
+    frozen_m5_books_path: Path | None = None,
     precedents: Sequence[Mapping[str, Any]] = (),
     include_fragility_probe: bool = True,
     include_adaptation: bool = True,
@@ -1195,13 +1199,14 @@ def run_gi_v05_pilot_suite(
     proposer: M5ProposerBackend = proposer_backend or MockLLMM5ProposerBackend()
     base_exec: GIV04LLMBackend = executor_backend or AdaptiveNeutralMockBackend()
 
-    # Pre-induce LLM M5 books (charging FULL C > 0 for every (seed, polarity) actually induced!)
+    # Pre-induce LLM M5 books (or load fail-closed frozen books for cross-book swap)
     worlds: dict[tuple[int, str], GIV05WorldBundle] = {}
     m5_cards_by_wp: dict[tuple[int, str], list[dict[str, Any]]] = {}
     placebo_by_wp: dict[tuple[int, str], list[dict[str, Any]]] = {}
     placebo_audits: list[dict[str, Any]] = []
     setup_reports: list[dict[str, Any]] = []
     proposer_setup_receipts: list[dict[str, Any]] = []
+    frozen_books_entries: dict[str, dict[str, Any]] = {}
     # Partition rejection precedents strictly by world_id so neutral-action remaps
     # and polarity inversions never cause cross-world order-dependent blocking.
     precedents_by_world: dict[str, list[dict[str, Any]]] = {}
@@ -1210,41 +1215,162 @@ def run_gi_v05_pilot_suite(
         scope = str(p_dict.get("world_id", p_dict.get("seed_or_run_id", ""))).strip()
         precedents_by_world.setdefault(scope, []).append(p_dict)
 
-    # Ensure both polarities are induced whenever local_law_shift needs opposite polarity
+    loaded_books_map: dict[str, Any] | None = None
+    loaded_books_sha256: str | None = None
+    m5_book_source = "induced_this_run"
+    setup_cost_inherited_from_book: int | None = None
+    if frozen_m5_books_path is not None:
+        book_path = Path(frozen_m5_books_path)
+        raw_bytes = book_path.read_bytes()
+        loaded_books_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        loaded_doc = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(loaded_doc, dict) or not isinstance(loaded_doc.get("books"), dict):
+            raise ValueError(
+                f"Invalid frozen M5 books payload in {book_path}: missing 'books' mapping"
+            )
+        loaded_books_map = loaded_doc["books"]
+        m5_book_source = "loaded_frozen_books"
+        setup_cost_inherited_from_book = 0
+
+    # Ensure both polarities are induced/loaded whenever local_law_shift needs opposite polarity
     needed_pols = {"normal", "inverted"} if set(polarities) else {"normal"}
     for seed in seeds:
         for pol in sorted(needed_pols):
             w = build_gi_v05_world(seed=seed, law_polarity=pol, action_mode=action_mode)
             worlds[(seed, pol)] = w
-            world_precs = list(precedents_by_world.get(w.world_id, ())) + list(
-                precedents_by_world.get("*", ())
-            )
-            book, rep = induce_and_validate_m5_with_llm(
-                w.source_ledger,
-                proposer_backend=proposer,
-                seed=seed,
-                allowed_actions=w.action_catalog,
-                action_to_canonical=w.public_to_canonical,
-                precedents=world_precs,
-                require_calibration_fields=require_calibration_fields,
-                world_scope_id=w.world_id,
-            )
-            setup_reports.append(rep)
-            proposer_setup_receipts.append(
-                {
-                    "world_id": w.world_id,
-                    "seed": seed,
-                    "law_polarity": pol,
-                    "action_mode": action_mode,
-                    "action_catalog": list(w.action_catalog),
-                    "canonical_to_public": dict(w.canonical_to_public),
-                    **rep,
+            ledger_sha = compute_source_ledger_sha256(w.source_ledger)
+            wp_key = f"{seed}:{pol}"
+
+            if loaded_books_map is not None:
+                entry = loaded_books_map.get(wp_key)
+                if not isinstance(entry, dict):
+                    raise ValueError(
+                        f"Frozen M5 books missing required entry for world {wp_key!r}"
+                    )
+                if str(entry.get("world_id", "")) != w.world_id:
+                    raise ValueError(
+                        f"Frozen M5 book world_id mismatch for {wp_key}: "
+                        f"{entry.get('world_id')!r} != {w.world_id!r}"
+                    )
+                if int(entry.get("seed", -1)) != int(seed):
+                    raise ValueError(
+                        f"Frozen M5 book seed mismatch for {wp_key}: "
+                        f"{entry.get('seed')!r} != {seed!r}"
+                    )
+                if str(entry.get("law_polarity", "")) != pol:
+                    raise ValueError(
+                        f"Frozen M5 book law_polarity mismatch for {wp_key}: "
+                        f"{entry.get('law_polarity')!r} != {pol!r}"
+                    )
+                if str(entry.get("action_mode", "")) != action_mode:
+                    raise ValueError(
+                        f"Frozen M5 book action_mode mismatch for {wp_key}: "
+                        f"{entry.get('action_mode')!r} != {action_mode!r}"
+                    )
+                if str(entry.get("source_ledger_sha256", "")) != ledger_sha:
+                    raise ValueError(
+                        f"Frozen M5 book source_ledger_sha256 mismatch for {wp_key}"
+                    )
+                if dict(entry.get("canonical_to_public") or {}) != dict(w.canonical_to_public):
+                    raise ValueError(
+                        f"Frozen M5 book canonical_to_public mismatch for {wp_key}"
+                    )
+                if str(entry.get("card_template_version", "")) != GI_V05_CARD_TEMPLATE_VERSION:
+                    raise ValueError(
+                        f"Frozen M5 book card_template_version mismatch for {wp_key}: "
+                        f"{entry.get('card_template_version')!r} != "
+                        f"{GI_V05_CARD_TEMPLATE_VERSION!r}"
+                    )
+                raw_cards = entry.get("cards")
+                if not isinstance(raw_cards, list):
+                    raise ValueError(f"Frozen M5 book cards must be a list for {wp_key}")
+                cards = [dict(c) for c in raw_cards]
+                inherited_tokens = int(entry.get("setup_total_tokens", 0))
+                assert setup_cost_inherited_from_book is not None
+                setup_cost_inherited_from_book += inherited_tokens
+                active_n = len(cards)
+                req_roles = len(CANONICAL_PUBLIC_PATTERNS)
+                rep: dict[str, Any] = {
+                    "world_scope_id": w.world_id,
+                    "induction_status": "OK" if active_n > 0 else "INDUCTION_FAILED",
+                    "proposer_model_id": str(entry.get("proposer_model_id", "loaded-frozen-book")),
+                    "m5_book_source": "loaded_frozen_books",
+                    "loaded_books_sha256": loaded_books_sha256,
+                    "source_ledger_sha256": ledger_sha,
+                    "card_template_version": GI_V05_CARD_TEMPLATE_VERSION,
+                    "setup_calls": 0,
+                    "setup_input_tokens": 0,
+                    "setup_output_tokens": 0,
+                    "setup_total_tokens": inherited_tokens,
+                    "setup_latency_ms": 0.0,
+                    "setup_malformed_proposals": 0,
+                    "setup_malformed_reasons": {},
+                    "duplicate_rejected_proposals_blocked": 0,
+                    "calibration_summary": {"brier_score": None},
+                    "proposed_count": active_n,
+                    "active_count": active_n,
+                    "abstained_count": 0,
+                    "required_roles_total": req_roles,
+                    "role_activation_rate": round(active_n / req_roles, 6) if req_roles else 0.0,
                 }
-            )
-            precedents_by_world.setdefault(w.world_id, []).extend(
-                rep.get("abstained_precedents_emitted", [])
-            )
-            cards = _book_to_v05_cards(book, rep["principle_public_actions"])
+                setup_reports.append(rep)
+                proposer_setup_receipts.append(
+                    {
+                        "world_id": w.world_id,
+                        "seed": seed,
+                        "law_polarity": pol,
+                        "action_mode": action_mode,
+                        "action_catalog": list(w.action_catalog),
+                        "canonical_to_public": dict(w.canonical_to_public),
+                        **rep,
+                    }
+                )
+            else:
+                world_precs = list(precedents_by_world.get(w.world_id, ())) + list(
+                    precedents_by_world.get("*", ())
+                )
+                book, rep = induce_and_validate_m5_with_llm(
+                    w.source_ledger,
+                    proposer_backend=proposer,
+                    seed=seed,
+                    allowed_actions=w.action_catalog,
+                    action_to_canonical=w.public_to_canonical,
+                    precedents=world_precs,
+                    require_calibration_fields=require_calibration_fields,
+                    world_scope_id=w.world_id,
+                    blind_order_and_refs=blind_order_and_refs,
+                )
+                setup_reports.append(rep)
+                proposer_setup_receipts.append(
+                    {
+                        "world_id": w.world_id,
+                        "seed": seed,
+                        "law_polarity": pol,
+                        "action_mode": action_mode,
+                        "action_catalog": list(w.action_catalog),
+                        "canonical_to_public": dict(w.canonical_to_public),
+                        "source_ledger_sha256": ledger_sha,
+                        "card_template_version": GI_V05_CARD_TEMPLATE_VERSION,
+                        **rep,
+                    }
+                )
+                precedents_by_world.setdefault(w.world_id, []).extend(
+                    rep.get("abstained_precedents_emitted", [])
+                )
+                cards = _book_to_v05_cards(book, rep["principle_public_actions"])
+
+            frozen_books_entries[wp_key] = {
+                "world_id": w.world_id,
+                "seed": int(seed),
+                "law_polarity": pol,
+                "action_mode": action_mode,
+                "source_ledger_sha256": ledger_sha,
+                "canonical_to_public": dict(w.canonical_to_public),
+                "card_template_version": GI_V05_CARD_TEMPLATE_VERSION,
+                "proposer_model_id": str(rep.get("proposer_model_id", proposer.model_id)),
+                "setup_total_tokens": int(rep.get("setup_total_tokens", 0)),
+                "cards": cards,
+            }
             m5_cards_by_wp[(seed, pol)] = cards
             plac = build_placebo_cross_domain_m5_cards(
                 action_catalog=w.action_catalog,
@@ -1303,11 +1429,23 @@ def run_gi_v05_pilot_suite(
         "duplicate_rejected_proposals_blocked": c_dup_blocked,
         "mean_proposer_brier_score": mean_brier,
         "require_calibration_fields": require_calibration_fields,
+        "blind_order_and_refs": bool(blind_order_and_refs),
+        "m5_book_source": m5_book_source,
+        "loaded_books_sha256": loaded_books_sha256,
+        "setup_cost_inherited_from_book": setup_cost_inherited_from_book,
         "worlds_total": worlds_total,
         "worlds_with_zero_active": worlds_with_zero_active,
         "induction_failed_world_ids": induction_failed_world_ids,
         "induction_failure_rate": induction_failure_rate,
         "max_induction_failure_rate": float(max_induction_failure_rate),
+    }
+
+    frozen_books_doc: dict[str, Any] = {
+        "schema": "rw-gi-v0.5-frozen-m5-books-v1",
+        "card_template_version": GI_V05_CARD_TEMPLATE_VERSION,
+        "action_mode": action_mode,
+        "blind_order_and_refs": bool(blind_order_and_refs),
+        "books": frozen_books_entries,
     }
 
     def _seal_custody(
@@ -1356,6 +1494,16 @@ def run_gi_v05_pilot_suite(
         else:
             (rec_dir / "adaptation-receipts.jsonl").unlink(missing_ok=True)
 
+        frozen_path = custody_dir / "frozen-m5-books.json"
+        if not summary_obj.get("induction_gate_aborted", False):
+            frozen_path.write_text(
+                json.dumps(frozen_books_doc, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            summary_obj["frozen_m5_books_file"] = "frozen-m5-books.json"
+        else:
+            frozen_path.unlink(missing_ok=True)
+
         summary_obj["custody_receipt_files"] = receipt_files
         (custody_dir / "gi-v05-pilot-summary.json").write_text(
             json.dumps(summary_obj, indent=2, sort_keys=True) + "\n",
@@ -1376,6 +1524,11 @@ def run_gi_v05_pilot_suite(
             "excluded_induction_failed_worlds": induction_failed_world_ids,
             "claim_status": claim_status,
             "parser_version": GI_V05_PARSER_VERSION,
+            "card_template_version": GI_V05_CARD_TEMPLATE_VERSION,
+            "blind_order_and_refs": bool(blind_order_and_refs),
+            "m5_book_source": m5_book_source,
+            "loaded_books_sha256": loaded_books_sha256,
+            "setup_cost_inherited_from_book": setup_cost_inherited_from_book,
             "action_mode": action_mode,
             "seeds": list(seeds),
             "polarities": list(polarities),
@@ -1428,6 +1581,13 @@ def run_gi_v05_pilot_suite(
                             m5_cards=cards_for_arm,
                         )
                         p_digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+                        eff_payload = wrapped.build_effective_request_payload(
+                            prompt=prompt,
+                            seed=seed,
+                        )
+                        eff_payload_digest = hashlib.sha256(
+                            json.dumps(eff_payload, sort_keys=True).encode("utf-8")
+                        ).hexdigest()
                         orig_ctx = (
                             base_exec.active_case_context(rep.case_id)
                             if isinstance(base_exec, NeutralAwareMockTransferBackend)
@@ -1456,6 +1616,13 @@ def run_gi_v05_pilot_suite(
                             )
                             twin_p_digest = hashlib.sha256(
                                 twin_prompt.encode("utf-8")
+                            ).hexdigest()
+                            twin_eff_payload = wrapped.build_effective_request_payload(
+                                prompt=twin_prompt,
+                                seed=seed,
+                            )
+                            twin_eff_payload_digest = hashlib.sha256(
+                                json.dumps(twin_eff_payload, sort_keys=True).encode("utf-8")
                             ).hexdigest()
                             twin_ctx = (
                                 base_exec.active_case_context(twin.case_id)
@@ -1490,11 +1657,13 @@ def run_gi_v05_pilot_suite(
                                     "original_action": act,
                                     "original_malformed": bool(res.malformed),
                                     "original_prompt_digest": p_digest,
+                                    "original_effective_payload_digest": eff_payload_digest,
                                     "twin_action": twin_act,
                                     "twin_raw_text": twin_res.raw_text,
                                     "parser_version": GI_V05_PARSER_VERSION,
                                     "twin_malformed": bool(twin_res.malformed),
                                     "twin_prompt_digest": twin_p_digest,
+                                    "twin_effective_payload_digest": twin_eff_payload_digest,
                                     "fragility_flipped": flipped,
                                     "input_tokens": int(twin_res.input_tokens),
                                     "output_tokens": int(twin_res.output_tokens),
@@ -1528,6 +1697,7 @@ def run_gi_v05_pilot_suite(
                             "induction_failed_world": is_failed_world,
                             "fragility_flipped": flipped,
                             "prompt_digest": p_digest,
+                            "effective_payload_digest": eff_payload_digest,
                             "input_tokens": int(res.input_tokens),
                             "output_tokens": int(res.output_tokens),
                             "latency_ms": round(float(res.latency_ms), 3),
@@ -1703,6 +1873,11 @@ def run_gi_v05_pilot_suite(
         "excluded_induction_failed_worlds": induction_failed_world_ids,
         "claim_status": claim_status,
         "parser_version": GI_V05_PARSER_VERSION,
+        "card_template_version": GI_V05_CARD_TEMPLATE_VERSION,
+        "blind_order_and_refs": bool(blind_order_and_refs),
+        "m5_book_source": m5_book_source,
+        "loaded_books_sha256": loaded_books_sha256,
+        "setup_cost_inherited_from_book": setup_cost_inherited_from_book,
         "action_mode": action_mode,
         "seeds": list(seeds),
         "polarities": list(polarities),
