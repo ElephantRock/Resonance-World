@@ -97,3 +97,25 @@ Addressing all methodological limitations uncovered during the `GI-v0.4` confirm
    - Each RB summary reports `truncated_thinking_count` (count of receipts containing an unclosed `<think>` tag), and `RB > 0` requests append a concise, arm-symmetric thinking-budget instruction while leaving `RB = 0` payloads byte-identical.
 4. **Traceable `placebo_balance_audits`:**
    - Each entry in `placebo_balance_audits` carries `world_id`, `seed`, `law_polarity`, and `mismatch_category` (`"none"`, `"partial_induction_card_count"`, or `"placebo_construction_error"`), keeping `placebo_balance_all_passed` strict while clearly distinguishing incomplete live induction from placebo construction bugs.
+
+---
+
+## 6. Adversarial Blinding, Anti-Brute-Force & Arms A/B/C/D/E Readiness
+
+Closing the structural loopholes uncovered during adversarial stress testing while enabling clean 5-arm (`A/B/C/D/E`) and cross-book swap (`Gemma ↔ Qwen3`) evaluations without touching `gi_v04_*`:
+
+1. **Order & Opaque-Reference Blinding (`blind_order_and_refs=True` by default in pilot runs):**
+   - `build_g1_proposer_prompt` deterministically shuffles both `g1_records` (`gi-v05-g1-order:{seed}:{scope_tag}`) and `CANONICAL_PUBLIC_PATTERNS` (`gi-v05-pat-order:{seed}:{scope_tag}`) under independent PRNGs and replaces integer `seq` indices with opaque `ev-<8hex>` references (`SHA-256(gi-v05-evref:{seed}:{scope_tag}:{seq})[:8]`).
+   - `parse_llm_m5_proposals(..., opaque_ref_mode=True)` requires opaque `"evidence_ref"` strings and rejects raw integer `seq` (`bad_evidence_ref`).
+   - `proposer-setup-receipts.jsonl` seals `blind_order_and_refs`, `displayed_pattern_order`, and `opaque_ref_to_seq`.
+2. **Anti-`BruteForce16`, `g1_pattern_mismatch` & Unclosed `<think>` Guards:**
+   - `parse_llm_m5_proposals` immediately rejects any output containing an unclosed `<think>` tag (`unclosed_thinking_tag`), enforces `max_proposals = len(CANONICAL_PUBLIC_PATTERNS)` (`4`, rejecting excess entries with `too_many_proposals`), and rejects conflicting actions for the same `failure_pattern` before Gen-2 validation (`duplicate_pattern_proposal`), while preserving G1-grounding fallback when multiple refs exist for the same `(failure_pattern, verified_action)`.
+   - `induce_and_validate_m5_with_llm` verifies that `failure_pattern` appears in `_extract_direction_signature(src_rec.report_text)` (`g1_pattern_mismatch`) and reports `required_roles_total` and `role_activation_rate`.
+3. **Placebo ID Blinding & End-to-End Payload Custody (`A/B` Proposer & Executor):**
+   - `build_placebo_cross_domain_m5_cards` uses `"principle_id": f"p-v05-{idx:04d}"` (never exposing `"placebo"` in any prompt text) while keeping `"is_placebo_cross_domain": True` internal-only.
+   - `OpenAICompatM5ProposerBackend` defaults to `max_tokens=4096`, sends explicit `chat_template_kwargs: {"enable_thinking": not self.disable_thinking}` in both modes (CLI `--proposer-enable-thinking`, `--proposer-max-tokens`), and records `finish_reason`, `reasoning_text`, `effective_payload_digest`, `disable_thinking`, and `max_tokens` in proposer setup receipts.
+   - Every `transfer-receipts.jsonl` and `fragility-twin-receipts.jsonl` row records `effective_payload_digest` alongside `prompt_digest` so `RB > 0` payload transformations are cryptographically auditable.
+4. **Deterministic Ceiling Arm `C` & Fail-Closed Frozen M5 Books (`Gemma ↔ Qwen3` Swap):**
+   - `DeterministicCeilingM5ProposerBackend` (`--proposer-mode deterministic-ceiling`) provides a zero-token public-Gen-1-only ceiling proposer (`setup_tokens = 0`, `normalize_excluded_if=True`).
+   - Every non-aborted pilot exports `frozen-m5-books.json` (sealed into `CUSTODY_SHA256SUMS.json`) keyed by `"{seed}:{law_polarity}"` with `world_id`, `seed`, `law_polarity`, `action_mode`, `source_ledger_sha256`, `canonical_to_public`, `card_template_version` (`"gi-v05-card-template-v1"`), `proposer_model_id`, `setup_total_tokens`, and `cards`.
+   - Loading `--proposer-mode load-frozen-books --load-m5-books-from <path>` validates all 7 bindings fail-closed (`ValueError`) before any executor call, records `m5_book_source="loaded_frozen_books"`, `loaded_books_sha256`, and `setup_cost_inherited_from_book`, and charges the inherited setup cost in economic break-even.

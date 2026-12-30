@@ -28,6 +28,8 @@ from resonance_world.experimental_runtime.gi_v05_arena import (  # noqa: E402
     run_gi_v05_pilot_suite,
 )
 from resonance_world.experimental_runtime.gi_v05_llm_m5 import (  # noqa: E402
+    DeterministicCeilingM5ProposerBackend,
+    M5ProposerBackend,
     MockLLMM5ProposerBackend,
     OpenAICompatM5ProposerBackend,
 )
@@ -47,6 +49,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-induction-failure-rate", type=float, default=0.20)
     parser.add_argument("--max-breakeven-malformed-rate", type=float, default=0.10)
     parser.add_argument("--no-calibration-gate", action="store_true")
+    parser.add_argument("--no-blind-order-and-refs", action="store_true")
+    parser.add_argument(
+        "--proposer-mode",
+        choices=("llm", "deterministic-ceiling", "load-frozen-books"),
+        default="llm",
+    )
+    parser.add_argument("--load-m5-books-from", type=Path, default=None)
+    parser.add_argument("--proposer-enable-thinking", action="store_true")
+    parser.add_argument("--proposer-max-tokens", type=int, default=4096)
     parser.add_argument("--skip-fragility", action="store_true")
     parser.add_argument("--skip-adaptation", action="store_true")
     parser.add_argument("--endpoint", default=os.environ.get("GI_V05_LLM_ENDPOINT", ""))
@@ -55,12 +66,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--timeout-sec", type=float, default=240.0)
     args = parser.parse_args(argv)
 
+    if args.proposer_mode == "load-frozen-books" and args.load_m5_books_from is None:
+        print(
+            "ERROR: --load-m5-books-from is required when --proposer-mode load-frozen-books.",
+            file=sys.stderr,
+        )
+        return 2
+
     seeds = tuple(int(s.strip()) for s in args.seeds.split(",") if s.strip())
     polarities = tuple(p.strip() for p in args.polarities.split(",") if p.strip())
     rbs = tuple(int(r.strip()) for r in args.reasoning_budgets.split(",") if r.strip())
 
+    proposer: M5ProposerBackend
     if args.mode == "offline-mock":
-        proposer = MockLLMM5ProposerBackend(model_id="mock-proposer-v05")
+        if args.proposer_mode == "deterministic-ceiling":
+            proposer = DeterministicCeilingM5ProposerBackend()
+        else:
+            proposer = MockLLMM5ProposerBackend(model_id="mock-proposer-v05")
         executor = AdaptiveNeutralMockBackend(
             model_id="mock-executor-v05",
             degrade_raw_history_g2=True,
@@ -73,13 +95,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        prop_mid = args.proposer_model_id.strip() or args.model_id
-        proposer = OpenAICompatM5ProposerBackend(
-            endpoint=args.endpoint,
-            model_id=prop_mid,
-            timeout_sec=args.timeout_sec,
-            disable_thinking=True,
-        )
+        if args.proposer_mode == "deterministic-ceiling":
+            proposer = DeterministicCeilingM5ProposerBackend()
+        else:
+            prop_mid = args.proposer_model_id.strip() or args.model_id
+            proposer = OpenAICompatM5ProposerBackend(
+                endpoint=args.endpoint,
+                model_id=prop_mid,
+                timeout_sec=args.timeout_sec,
+                max_tokens=int(args.proposer_max_tokens),
+                disable_thinking=not args.proposer_enable_thinking,
+            )
         executor = OpenAICompatTransferBackend(
             endpoint=args.endpoint,
             model_id=args.model_id,
@@ -97,6 +123,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         proposer_backend=proposer,
         executor_backend=executor,
         require_calibration_fields=not args.no_calibration_gate,
+        blind_order_and_refs=not args.no_blind_order_and_refs,
+        frozen_m5_books_path=args.load_m5_books_from,
         include_fragility_probe=not args.skip_fragility,
         include_adaptation=not args.skip_adaptation,
         falsification_threshold=args.falsification_threshold,
@@ -112,6 +140,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "claim_status": summary["claim_status"],
         "action_mode": summary["action_mode"],
         "parser_version": summary["parser_version"],
+        "blind_order_and_refs": summary.get("blind_order_and_refs"),
+        "m5_book_source": summary.get("m5_book_source"),
+        "loaded_books_sha256": summary.get("loaded_books_sha256"),
         "placebo_balance_all_passed": summary["placebo_balance_all_passed"],
         "setup_cost_summary": summary["setup_cost_summary"],
         "contrasts_by_rb": {

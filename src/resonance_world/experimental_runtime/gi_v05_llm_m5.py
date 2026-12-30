@@ -24,6 +24,7 @@ import hashlib
 import inspect
 import json
 import math
+import random
 import re
 import time
 import urllib.request
@@ -73,6 +74,7 @@ CANONICAL_PUBLIC_PATTERNS: tuple[str, ...] = (
 )
 
 GI_V05_PARSER_VERSION: str = "parse_v05_action-v1"
+GI_V05_CARD_TEMPLATE_VERSION: str = "gi-v05-card-template-v1"
 GI_V05_NEUTRAL_ACTIONS: tuple[str, ...] = (
     "act_alpha",
     "act_beta",
@@ -173,6 +175,11 @@ class LLMProposalCallResult:
     input_tokens: int
     output_tokens: int
     latency_ms: float
+    finish_reason: str | None = None
+    reasoning_text: str | None = None
+    effective_payload_digest: str | None = None
+    disable_thinking: bool | None = None
+    max_tokens: int | None = None
 
 
 class M5ProposerBackend(Protocol):
@@ -183,27 +190,99 @@ class M5ProposerBackend(Protocol):
     def propose(self, *, prompt: str, seed: int) -> LLMProposalCallResult: ...
 
 
+def compute_source_ledger_sha256(source_ledger: Sequence[PublicEvidenceRecord]) -> str:
+    """Compute canonical SHA-256 digest of a public Gen-1/Gen-2 source ledger."""
+
+    rows = [
+        {
+            "seq": int(r.seq),
+            "generation": int(r.generation),
+            "case_id": str(r.case_id),
+            "service_alias": str(r.service_alias),
+            "schema_level": str(r.schema_level),
+            "report_text": str(r.report_text),
+            "chosen_action": str(r.chosen_action),
+            "succeeded": bool(r.succeeded),
+        }
+        for r in source_ledger
+    ]
+    raw = json.dumps(rows, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _build_opaque_g1_refs(
+    g1_records: Sequence[PublicEvidenceRecord],
+    *,
+    seed: int,
+    scope_tag: str,
+) -> tuple[dict[int, str], dict[str, int]]:
+    """Generate deterministic collision-free opaque ``ev-<8hex>`` IDs for Gen-1 records."""
+
+    seq_to_ref: dict[int, str] = {}
+    ref_to_seq: dict[str, int] = {}
+    for rec in g1_records:
+        salt = 0
+        while True:
+            token = (
+                f"gi-v05-evref:{seed}:{scope_tag}:{rec.seq}"
+                if salt == 0
+                else f"gi-v05-evref:{seed}:{scope_tag}:{rec.seq}:{salt}"
+            )
+            cand = f"ev-{hashlib.sha256(token.encode('utf-8')).hexdigest()[:8]}"
+            if cand not in ref_to_seq:
+                seq_to_ref[rec.seq] = cand
+                ref_to_seq[cand] = rec.seq
+                break
+            salt += 1
+    return seq_to_ref, ref_to_seq
+
+
 def build_g1_proposer_prompt(
     g1_records: Sequence[PublicEvidenceRecord],
     *,
     allowed_actions: Sequence[str] = GI_V04_ACTIONS,
     precedents: Sequence[Mapping[str, Any]] = (),
     require_calibration_fields: bool = False,
+    blind_order_and_refs: bool = False,
+    seed: int = 20270401,
+    scope_tag: str = "default",
+    blinding_meta_out: dict[str, Any] | None = None,
 ) -> str:
     """Build a strictly public Gen-1 prompt requesting structured JSON M5 proposals.
 
-    When ``require_calibration_fields=True`` (``RW-IDEA-001``), instructs the
-    proposer to emit ``hypothesis``, ``expected_effect``, ``abort_if``,
-    ``predicted_pass_prob`` in ``[0, 1]``, and ``precedent_digest`` matching the
-    ``[REJECTED_PRECEDENTS]`` ledger block.
+    When ``blind_order_and_refs=True``, deterministically shuffles both
+    ``g1_records`` and ``CANONICAL_PUBLIC_PATTERNS`` under independent PRNGs and
+    replaces integer ``seq`` indices with opaque ``ev-<8hex>`` references so a
+    positional/order-only heuristic cannot pass induction.
     """
 
     prec_digest = compute_precedent_digest(precedents)
+    displayed_records = list(g1_records)
+    displayed_patterns = list(CANONICAL_PUBLIC_PATTERNS)
+    seq_to_ref: dict[int, str] = {}
+    ref_to_seq: dict[str, int] = {}
+    if blind_order_and_refs:
+        random.Random(f"gi-v05-g1-order:{seed}:{scope_tag}").shuffle(displayed_records)
+        random.Random(f"gi-v05-pat-order:{seed}:{scope_tag}").shuffle(displayed_patterns)
+        seq_to_ref, ref_to_seq = _build_opaque_g1_refs(
+            g1_records,
+            seed=seed,
+            scope_tag=scope_tag,
+        )
+    if blinding_meta_out is not None:
+        blinding_meta_out["blind_order_and_refs"] = bool(blind_order_and_refs)
+        blinding_meta_out["displayed_pattern_order"] = list(displayed_patterns)
+        blinding_meta_out["opaque_ref_to_seq"] = dict(ref_to_seq)
+
+    ev_field_spec = (
+        '"evidence_ref" (single opaque string like "ev-xxxxxxxx", NOT a list or integer)'
+        if blind_order_and_refs
+        else '"evidence_seq" (single integer, NOT a list)'
+    )
     required_keys = (
         '"failure_pattern", "applies_if" (non-empty list of strings), '
         '"excluded_if" (list of strings), "verified_action", "source_alias", '
-        '"evidence_seq" (single integer, NOT a list), "predicted_effect" (string), '
-        '"falsifier" (non-empty string)'
+        f'{ev_field_spec}, "predicted_effect" (string), "falsifier" (non-empty string)'
     )
     if require_calibration_fields:
         required_keys += (
@@ -218,7 +297,11 @@ def build_g1_proposer_prompt(
         "excluded_if": [],
         "verified_action": "<one value from Allowed verified_action values>",
         "source_alias": "<service alias from matching SUCCEEDED ledger row>",
-        "evidence_seq": 1,
+        **(
+            {"evidence_ref": "ev-xxxxxxxx"}
+            if blind_order_and_refs
+            else {"evidence_seq": 1}
+        ),
         "predicted_effect": "<concise expected outcome string>",
         "falsifier": "<concise falsification condition string>",
     }
@@ -242,7 +325,7 @@ def build_g1_proposer_prompt(
         f"Each JSON object MUST contain keys: {required_keys}.",
         "Allowed canonical failure_pattern values (copy ONE string verbatim; "
         "do NOT split on commas):",
-        *[f'- "{pat}"' for pat in CANONICAL_PUBLIC_PATTERNS],
+        *[f'- "{pat}"' for pat in displayed_patterns],
         f"Allowed verified_action values: {', '.join(allowed_actions)}",
         "",
         "[OUTPUT_JSON_SCHEMA_EXAMPLE]",
@@ -270,18 +353,29 @@ def build_g1_proposer_prompt(
             )
         else:
             lines.append("- (none)")
+        ref_hint = (
+            "(never a ledger ref like ev-xxxxxxxx)."
+            if blind_order_and_refs
+            else "(never a ledger seq like seq=1)."
+        )
         lines.append(
             f'Set "precedent_digest" in EVERY proposal object verbatim to "{prec_digest}" '
-            "(never a ledger seq like seq=1)."
+            f"{ref_hint}"
         )
 
     lines.extend(["", "[GEN_1_PUBLIC_LEDGER]"])
-    for rec in g1_records:
+    for rec in displayed_records:
         out = "SUCCEEDED" if rec.succeeded else "FAILED"
-        lines.append(
-            f"- seq={rec.seq} gen={rec.generation} alias={rec.service_alias} "
-            f"action={rec.chosen_action} outcome={out} | {rec.report_text}"
-        )
+        if blind_order_and_refs:
+            lines.append(
+                f"- ev_ref={seq_to_ref[rec.seq]} gen={rec.generation} alias={rec.service_alias} "
+                f"action={rec.chosen_action} outcome={out} | {rec.report_text}"
+            )
+        else:
+            lines.append(
+                f"- seq={rec.seq} gen={rec.generation} alias={rec.service_alias} "
+                f"action={rec.chosen_action} outcome={out} | {rec.report_text}"
+            )
     lines.append("")
     lines.append("JSON Proposals:")
     return "\n".join(lines)
@@ -298,6 +392,20 @@ def _normalize_evidence_seq(raw_val: Any) -> int | None:
         elem = raw_val[0]
         if not isinstance(elem, bool) and isinstance(elem, int):
             return elem
+    return None
+
+
+def _normalize_evidence_ref(raw_val: Any) -> str | None:
+    """Accept an opaque ``ev-...`` string or a 1-element list ``["ev-..."]``; reject ints."""
+
+    if isinstance(raw_val, bool) or isinstance(raw_val, int):
+        return None
+    if isinstance(raw_val, list) and len(raw_val) == 1:
+        raw_val = raw_val[0]
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip()
+        if cleaned.startswith("ev-") and len(cleaned) >= 5:
+            return cleaned
     return None
 
 
@@ -320,23 +428,29 @@ def parse_llm_m5_proposals(
     allowed_actions: Sequence[str] = GI_V04_ACTIONS,
     require_calibration_fields: bool = False,
     expected_precedent_digest: str | None = None,
+    opaque_ref_mode: bool = False,
+    max_proposals: int | None = len(CANONICAL_PUBLIC_PATTERNS),
     malformed_reasons_out: dict[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Parse structured JSON proposals strictly after stripping <think> tags.
+    """Parse structured JSON proposals strictly after checking/stripping <think> tags.
 
     Returns ``(valid_proposals, malformed_count)``. Never raises on malformed LLM
     text so operational errors stay cleanly accounted in setup cost telemetry.
 
-    Scientific gates stay strictly enforced (canonical ``failure_pattern``,
-    allowed ``verified_action``, exact ``precedent_digest``, finite
-    ``predicted_pass_prob`` in ``[0, 1]``). Purely syntactic tolerances accept
-    ``evidence_seq: [int]`` and deterministically fill empty ``applies_if``,
-    ``falsifier``, or ``abort_if`` while tagging ``filled_by_harness``.
+    Scientific gates stay strictly enforced (unclosed ``<think>`` rejection,
+    ``max_proposals`` anti-brute-force cap, single-action-per-pattern check,
+    canonical ``failure_pattern``, allowed ``verified_action``, opaque
+    ``evidence_ref`` when blinded, exact ``precedent_digest``, finite
+    ``predicted_pass_prob`` in ``[0, 1]``).
     """
 
     def _bump(reason: str) -> None:
         if malformed_reasons_out is not None:
             malformed_reasons_out[reason] = malformed_reasons_out.get(reason, 0) + 1
+
+    if has_unclosed_thinking_tag(raw_text):
+        _bump("unclosed_thinking_tag")
+        return [], 1
 
     stripped = strip_v04_thinking_tags(raw_text).strip()
     if not stripped:
@@ -363,10 +477,16 @@ def parse_llm_m5_proposals(
     allowed_set = set(allowed_actions)
     canonical_patterns = set(CANONICAL_PUBLIC_PATTERNS)
     valid: list[dict[str, Any]] = []
-    seen_exact: set[tuple[str, str, int, str]] = set()
+    seen_exact: set[tuple[str, str, int | str, str]] = set()
+    seen_pattern_action: dict[str, str] = {}
     malformed = 0
 
-    for item in raw_items:
+    for idx, item in enumerate(raw_items):
+        if max_proposals is not None and idx >= max_proposals:
+            malformed += 1
+            _bump("too_many_proposals")
+            continue
+
         if not isinstance(item, dict):
             malformed += 1
             _bump("bad_item_type")
@@ -384,11 +504,29 @@ def parse_llm_m5_proposals(
             _bump("bad_action")
             continue
 
-        ev_seq = _normalize_evidence_seq(item.get("evidence_seq"))
-        if ev_seq is None:
+        prior_act = seen_pattern_action.get(pat)
+        if prior_act is not None and prior_act != act:
             malformed += 1
-            _bump("bad_evidence_seq")
+            _bump("duplicate_pattern_proposal")
             continue
+
+        ev_ref: str | None = None
+        ev_seq: int | None = None
+        if opaque_ref_mode:
+            raw_ev = item.get("evidence_ref")
+            if raw_ev is None and isinstance(item.get("evidence_seq"), str):
+                raw_ev = item.get("evidence_seq")
+            ev_ref = _normalize_evidence_ref(raw_ev)
+            if ev_ref is None:
+                malformed += 1
+                _bump("bad_evidence_ref")
+                continue
+        else:
+            ev_seq = _normalize_evidence_seq(item.get("evidence_seq"))
+            if ev_seq is None:
+                malformed += 1
+                _bump("bad_evidence_seq")
+                continue
 
         applies_raw = item.get("applies_if")
         if applies_raw is None:
@@ -428,10 +566,15 @@ def parse_llm_m5_proposals(
             "excluded_if": excluded_clean,
             "verified_action": act,
             "source_alias": src_alias,
-            "evidence_seq": ev_seq,
             "predicted_effect": pred,
             "falsifier": fals,
         }
+        if opaque_ref_mode:
+            assert ev_ref is not None
+            entry["evidence_ref"] = ev_ref
+        else:
+            assert ev_seq is not None
+            entry["evidence_seq"] = ev_seq
 
         if require_calibration_fields:
             hyp = _normalize_nonempty_str(item.get("hypothesis"))
@@ -480,10 +623,12 @@ def parse_llm_m5_proposals(
                 entry["predicted_pass_prob"] = round(float(p_opt), 6)
 
         entry["filled_by_harness"] = filled_by_harness
-        exact_key = (pat, act, ev_seq, src_alias)
+        ev_key: int | str = ev_ref if opaque_ref_mode else ev_seq  # type: ignore[assignment]
+        exact_key = (pat, act, ev_key, src_alias)
         if exact_key in seen_exact:
             continue
         seen_exact.add(exact_key)
+        seen_pattern_action.setdefault(pat, act)
         valid.append(entry)
 
     return valid, malformed
@@ -551,20 +696,24 @@ class MockLLMM5ProposerBackend:
 
         proposals: list[dict[str, Any]] = []
         seen_pat_act: set[tuple[str, str]] = set()
+        opaque_mode = False
         if "[GEN_1_PUBLIC_LEDGER]" in prompt:
             block = prompt.split("[GEN_1_PUBLIC_LEDGER]", 1)[1]
             for line in block.splitlines():
-                if not line.startswith("- seq=") or "outcome=SUCCEEDED" not in line:
+                if (
+                    not (line.startswith("- seq=") or line.startswith("- ev_ref="))
+                    or "outcome=SUCCEEDED" not in line
+                ):
                     continue
                 if " | " not in line:
                     continue
                 meta, rtxt = line.split(" | ", 1)
+                ev_ref_m = re.search(r"ev_ref=(\S+)", meta)
                 seq_m = re.search(r"seq=(\d+)", meta)
                 alias_m = re.search(r"alias=(\S+)", meta)
                 act_m = re.search(r"action=(\S+)", meta)
-                if not (seq_m and alias_m and act_m):
+                if not ((ev_ref_m or seq_m) and alias_m and act_m):
                     continue
-                seq = int(seq_m.group(1))
                 alias = alias_m.group(1)
                 act = act_m.group(1)
                 cues = _extract_direction_signature(rtxt)
@@ -582,10 +731,15 @@ class MockLLMM5ProposerBackend:
                     "excluded_if": list(_OPPOSITE_CUES.get(pat, ())),
                     "verified_action": act,
                     "source_alias": alias,
-                    "evidence_seq": seq,
                     "predicted_effect": f"stabilize_incident_via_{act}",
                     "falsifier": f"outcome_failed_when_{act}_applied_to_{pat}",
                 }
+                if ev_ref_m:
+                    opaque_mode = True
+                    prop["evidence_ref"] = ev_ref_m.group(1)
+                else:
+                    assert seq_m is not None
+                    prop["evidence_seq"] = int(seq_m.group(1))
                 if emit_calibration:
                     prop.update(
                         {
@@ -605,10 +759,13 @@ class MockLLMM5ProposerBackend:
                 "excluded_if": [],
                 "verified_action": "reboot_datacenter_hallucinated",
                 "source_alias": "src-fake",
-                "evidence_seq": 999,
                 "predicted_effect": "none",
                 "falsifier": "none",
             }
+            if opaque_mode or '"evidence_ref"' in prompt:
+                bad_prop["evidence_ref"] = "ev-99999999"
+            else:
+                bad_prop["evidence_seq"] = 999
             if emit_calibration:
                 bad_prop.update(
                     {
@@ -632,6 +789,104 @@ class MockLLMM5ProposerBackend:
         )
 
 
+class DeterministicCeilingM5ProposerBackend:
+    """Deterministic zero-token Arm-C ceiling proposer reading strictly the public Gen-1 ledger."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str = "deterministic-ceiling-m5-v05",
+        normalize_excluded_if: bool = True,
+    ) -> None:
+        self.model_id = model_id
+        self.normalize_excluded_if = normalize_excluded_if
+
+    def propose(self, *, prompt: str, seed: int) -> LLMProposalCallResult:
+        del seed
+        precedent_digest = "GENESIS_NO_PRECEDENTS"
+        blocked_pairs: set[tuple[str, str]] = set()
+        if "[REJECTED_PRECEDENTS]" in prompt:
+            pblock = prompt.split("[REJECTED_PRECEDENTS]", 1)[1].split(
+                "[GEN_1_PUBLIC_LEDGER]", 1
+            )[0]
+            for pline in pblock.splitlines():
+                if pline.startswith("precedent_digest="):
+                    precedent_digest = pline.split("=", 1)[1].strip()
+                elif pline.startswith("- status="):
+                    pm = re.search(r"pattern=(\S+)", pline)
+                    am = re.search(r"action=(\S+)", pline)
+                    if pm and am:
+                        blocked_pairs.add((pm.group(1), am.group(1)))
+
+        emit_calibration = '"predicted_pass_prob"' in prompt
+        proposals: list[dict[str, Any]] = []
+        seen_patterns: set[str] = set()
+        if "[GEN_1_PUBLIC_LEDGER]" in prompt:
+            block = prompt.split("[GEN_1_PUBLIC_LEDGER]", 1)[1]
+            for line in block.splitlines():
+                if (
+                    not (line.startswith("- seq=") or line.startswith("- ev_ref="))
+                    or "outcome=SUCCEEDED" not in line
+                ):
+                    continue
+                if " | " not in line:
+                    continue
+                meta, rtxt = line.split(" | ", 1)
+                ev_ref_m = re.search(r"ev_ref=(\S+)", meta)
+                seq_m = re.search(r"seq=(\d+)", meta)
+                alias_m = re.search(r"alias=(\S+)", meta)
+                act_m = re.search(r"action=(\S+)", meta)
+                if not ((ev_ref_m or seq_m) and alias_m and act_m):
+                    continue
+                cues = _extract_direction_signature(rtxt)
+                if not cues:
+                    continue
+                pat = cues[0]
+                act = act_m.group(1)
+                if pat in seen_patterns or (pat, act) in blocked_pairs:
+                    continue
+                seen_patterns.add(pat)
+                prop: dict[str, Any] = {
+                    "failure_pattern": pat,
+                    "applies_if": [pat],
+                    "excluded_if": (
+                        list(_OPPOSITE_CUES.get(pat, ())) if self.normalize_excluded_if else []
+                    ),
+                    "verified_action": act,
+                    "source_alias": alias_m.group(1),
+                    "predicted_effect": f"stabilize_incident_via_{act}",
+                    "falsifier": f"outcome_failed_when_{act}_applied_to_{pat}",
+                }
+                if ev_ref_m:
+                    prop["evidence_ref"] = ev_ref_m.group(1)
+                else:
+                    assert seq_m is not None
+                    prop["evidence_seq"] = int(seq_m.group(1))
+                if emit_calibration:
+                    prop.update(
+                        {
+                            "hypothesis": f"{pat} resolves deterministically via {act}",
+                            "expected_effect": f"gen2_independent_support_for_{act}",
+                            "abort_if": f"gen2_outcome_failed_on_{pat}",
+                            "predicted_pass_prob": 0.95,
+                            "precedent_digest": precedent_digest,
+                        }
+                    )
+                proposals.append(prop)
+
+        raw = json.dumps(proposals, sort_keys=True)
+        return LLMProposalCallResult(
+            raw_text=raw,
+            model_id=self.model_id,
+            input_tokens=0,
+            output_tokens=0,
+            latency_ms=0.0,
+            finish_reason="deterministic_ceiling",
+            disable_thinking=True,
+            max_tokens=0,
+        )
+
+
 class OpenAICompatM5ProposerBackend:
     """Zero-dependency OpenAI-compatible client for future live GI-v0.5 M5 induction."""
 
@@ -641,7 +896,7 @@ class OpenAICompatM5ProposerBackend:
         endpoint: str,
         model_id: str,
         timeout_sec: float = 240.0,
-        max_tokens: int = 1536,
+        max_tokens: int = 4096,
         disable_thinking: bool = True,
     ) -> None:
         if not endpoint:
@@ -652,20 +907,28 @@ class OpenAICompatM5ProposerBackend:
         self.max_tokens = max_tokens
         self.disable_thinking = disable_thinking
 
-    def propose(self, *, prompt: str, seed: int) -> LLMProposalCallResult:
+    def build_request_payload(self, *, prompt: str, seed: int) -> dict[str, Any]:
+        """Build the exact OpenAI-compatible request payload with explicit thinking toggle."""
+
         payload: dict[str, Any] = {
             "model": self.model_id,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.0,
             "seed": seed,
             "max_tokens": self.max_tokens,
+            "chat_template_kwargs": {"enable_thinking": not self.disable_thinking},
         }
         if self.disable_thinking:
             payload["reasoning_effort"] = "none"
-            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        return payload
+
+    def propose(self, *, prompt: str, seed: int) -> LLMProposalCallResult:
+        payload = self.build_request_payload(prompt=prompt, seed=seed)
+        payload_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
+        effective_payload_digest = hashlib.sha256(payload_bytes).hexdigest()
         req = urllib.request.Request(
             self.endpoint,
-            data=json.dumps(payload).encode("utf-8"),
+            data=payload_bytes,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -673,14 +936,24 @@ class OpenAICompatM5ProposerBackend:
         with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
             body = json.loads(resp.read().decode("utf-8"))
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        msg = body["choices"][0]["message"]
+        choice = body["choices"][0]
+        msg = choice["message"]
+        finish_reason = choice.get("finish_reason")
+        content = str(msg.get("content") or "")
+        reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+        raw_text = content if content.strip() else assemble_openai_compat_raw_text(msg)
         usage = body.get("usage", {})
         return LLMProposalCallResult(
-            raw_text=str(msg.get("content") or ""),
+            raw_text=raw_text,
             model_id=self.model_id,
             input_tokens=int(usage.get("prompt_tokens", 0)),
             output_tokens=int(usage.get("completion_tokens", 0)),
             latency_ms=latency_ms,
+            finish_reason=str(finish_reason) if finish_reason is not None else None,
+            reasoning_text=reasoning if reasoning.strip() else None,
+            effective_payload_digest=effective_payload_digest,
+            disable_thinking=self.disable_thinking,
+            max_tokens=self.max_tokens,
         )
 
 
@@ -704,6 +977,7 @@ def induce_and_validate_m5_with_llm(
     require_calibration_fields: bool = False,
     historical_baseline_rate: float = 0.5,
     world_scope_id: str | None = None,
+    blind_order_and_refs: bool = False,
 ) -> tuple[AbstractPrincipleBook, dict[str, Any]]:
     """Induce candidate M5 principles from Gen-1 via LLM and validate on Gen-2.
 
@@ -712,6 +986,8 @@ def induce_and_validate_m5_with_llm(
     - Fail-closed pre-call privacy audit on the Gen-1 proposer prompt.
     - Strict Gen-1 / Gen-2 separation: proposer sees ONLY ``generation == 1``;
       validator tests candidates strictly on ``generation == 2`` records.
+    - Optional order & opaque evidence-ref blinding (``blind_order_and_refs``).
+    - Strict ``g1_pattern_mismatch`` verification against the referenced Gen-1 record.
     - Real non-zero setup cost ``C`` accounting (tokens, calls, latency, malformed).
     - Optional ``RW-IDEA-001`` precedent gating & Brier calibration tracking.
     - Supports both semantic ``GI_V04_ACTIONS`` and neutral opaque action catalogs.
@@ -726,6 +1002,7 @@ def induce_and_validate_m5_with_llm(
 
     g1_records = [r for r in source_ledger if r.generation == 1]
     g2_records = [r for r in source_ledger if r.generation == 2]
+    scope_tag = world_scope_id or f"seed-{seed}"
     # Scope precedents strictly to matching world_scope_id when provided so
     # rejections from one world/seed/polarity never poison independent worlds.
     if world_scope_id is not None:
@@ -743,11 +1020,16 @@ def induce_and_validate_m5_with_llm(
         for p in applicable_precedents
     }
 
+    blinding_meta: dict[str, Any] = {}
     prompt = build_g1_proposer_prompt(
         g1_records,
         allowed_actions=allowed_actions,
         precedents=applicable_precedents,
         require_calibration_fields=require_calibration_fields,
+        blind_order_and_refs=blind_order_and_refs,
+        seed=seed,
+        scope_tag=scope_tag,
+        blinding_meta_out=blinding_meta,
     )
     forbidden = set(_FORBIDDEN_PRIVATE_TOKENS)
     if audit_private_tokens:
@@ -765,8 +1047,11 @@ def induce_and_validate_m5_with_llm(
         allowed_actions=allowed_actions,
         require_calibration_fields=require_calibration_fields,
         expected_precedent_digest=(expected_prec_digest if require_calibration_fields else None),
+        opaque_ref_mode=blind_order_and_refs,
         malformed_reasons_out=malformed_reasons,
     )
+
+    opaque_ref_to_seq: dict[str, int] = dict(blinding_meta.get("opaque_ref_to_seq", {}))
 
     # Index Gen-1 records by seq so proposer cannot fabricate nonexistent evidence_refs
     g1_by_seq = {r.seq: r for r in g1_records}
@@ -784,7 +1069,17 @@ def induce_and_validate_m5_with_llm(
         if (pat, act) in precedent_blocked:
             duplicate_rejected_blocked += 1
             continue
-        ev_seq = int(cand["evidence_seq"])
+        if blind_order_and_refs:
+            ev_ref = str(cand.get("evidence_ref", ""))
+            if ev_ref not in opaque_ref_to_seq:
+                malformed_count += 1
+                malformed_reasons["bad_evidence_ref"] = (
+                    malformed_reasons.get("bad_evidence_ref", 0) + 1
+                )
+                continue
+            ev_seq = int(opaque_ref_to_seq[ev_ref])
+        else:
+            ev_seq = int(cand["evidence_seq"])
         src_rec = g1_by_seq.get(ev_seq)
         if (
             src_rec is None
@@ -795,6 +1090,13 @@ def induce_and_validate_m5_with_llm(
             malformed_count += 1
             malformed_reasons["g1_grounding_mismatch"] = (
                 malformed_reasons.get("g1_grounding_mismatch", 0) + 1
+            )
+            continue
+        src_cues = _extract_direction_signature(src_rec.report_text)
+        if pat not in src_cues:
+            malformed_count += 1
+            malformed_reasons["g1_pattern_mismatch"] = (
+                malformed_reasons.get("g1_pattern_mismatch", 0) + 1
             )
             continue
         if (pat, act) in accepted_pairs:
@@ -841,7 +1143,6 @@ def induce_and_validate_m5_with_llm(
     calibration_pairs: list[tuple[float, bool]] = []
     proposal_outcomes: list[dict[str, Any]] = []
     abstained_precedents_emitted: list[dict[str, str]] = []
-    scope_tag = world_scope_id or f"seed-{seed}"
     for pid in proposed_ids:
         p = next(x for x in book.principles if x.principle_id == pid)
         target_act = pid_to_public_action.get(pid) or ACTION_CLASS_MAP[p.action_class][0]
@@ -904,6 +1205,10 @@ def induce_and_validate_m5_with_llm(
 
     active_n = sum(1 for p in book.principles if p.status == "active")
     abstained_n = sum(1 for p in book.principles if p.status == "abstained")
+    required_roles_total = len(CANONICAL_PUBLIC_PATTERNS)
+    role_activation_rate = (
+        round(active_n / required_roles_total, 6) if required_roles_total else 0.0
+    )
     total_tokens = int(call_res.input_tokens) + int(call_res.output_tokens)
     calibration_summary = compute_brier_calibration_summary(
         calibration_pairs,
@@ -916,7 +1221,17 @@ def induce_and_validate_m5_with_llm(
         "proposer_id": proposer_id,
         "validator_id": validator_id,
         "prompt_digest": prompt_digest,
+        "effective_payload_digest": call_res.effective_payload_digest,
+        "disable_thinking": call_res.disable_thinking,
+        "max_tokens": call_res.max_tokens,
+        "finish_reason": call_res.finish_reason,
+        "reasoning_text": call_res.reasoning_text,
         "proposer_raw_text": call_res.raw_text,
+        "blind_order_and_refs": bool(blind_order_and_refs),
+        "displayed_pattern_order": list(
+            blinding_meta.get("displayed_pattern_order", CANONICAL_PUBLIC_PATTERNS)
+        ),
+        "opaque_ref_to_seq": opaque_ref_to_seq,
         "setup_calls": 1,
         "setup_input_tokens": int(call_res.input_tokens),
         "setup_output_tokens": int(call_res.output_tokens),
@@ -933,6 +1248,8 @@ def induce_and_validate_m5_with_llm(
         "proposed_count": len(proposed_ids),
         "active_count": active_n,
         "abstained_count": abstained_n,
+        "required_roles_total": required_roles_total,
+        "role_activation_rate": role_activation_rate,
         "principle_public_actions": pid_to_public_action,
     }
     return book, cost_report
@@ -1426,6 +1743,8 @@ def run_gi_v05_two_world_zero_leakage_gate(
 __all__ = [
     "BoundedReasoningTransferBackend",
     "CANONICAL_PUBLIC_PATTERNS",
+    "DeterministicCeilingM5ProposerBackend",
+    "GI_V05_CARD_TEMPLATE_VERSION",
     "GI_V05_NEUTRAL_ACTIONS",
     "GI_V05_PARSER_VERSION",
     "LLMProposalCallResult",
@@ -1436,6 +1755,7 @@ __all__ = [
     "build_g1_proposer_prompt",
     "compute_brier_calibration_summary",
     "compute_precedent_digest",
+    "compute_source_ledger_sha256",
     "induce_and_validate_m5_with_llm",
     "parse_llm_m5_proposals",
     "parse_v05_action",

@@ -636,7 +636,7 @@ def test_gi_v05_induction_failed_pre_transfer_abort_gate(tmp_path: Path) -> None
     assert sc["worlds_total"] == 2
     assert sc["worlds_with_zero_active"] == 2
     assert sc["induction_failure_rate"] == 1.0
-    assert sc["setup_malformed_reasons"] == {"bad_json": 2}
+    assert sc["setup_malformed_reasons"] == {"unclosed_thinking_tag": 2}
     assert summary["custody_checksums_verified"] is True
 
     setup_lines = (
@@ -848,3 +848,176 @@ def test_seal_custody_removes_stale_receipts_on_reused_custody_dir(tmp_path: Pat
         "gi-v05-pilot-summary.json",
         "receipts/proposer-setup-receipts.jsonl",
     }
+
+
+def test_placebo_id_blinding_and_executor_effective_payload_digest(tmp_path: Path) -> None:
+    """Placebo cards never leak 'placebo' into prompts; transfer receipts seal payload digests."""
+
+    w = build_gi_v05_world(seed=20270401, law_polarity="normal", action_mode="neutral")
+    plac = build_placebo_cross_domain_m5_cards(action_catalog=w.action_catalog, seed=w.seed)
+    assert all(str(c["principle_id"]).startswith("p-v05-") for c in plac)
+    assert all(c["is_placebo_cross_domain"] is True for c in plac)
+    rep = w.transfer_cases[0]
+    plac_prompt = build_v05_transfer_prompt(
+        arm_id="PLACEBO_CROSS_DOMAIN_M5",
+        report=rep,
+        source_ledger=w.source_ledger,
+        m5_cards=plac,
+    )
+    assert "placebo" not in plac_prompt.lower()
+
+    bundle_dir = tmp_path / "rb_digest_bundle"
+    summary = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal",),
+        action_mode="neutral",
+        reasoning_budgets=(0, 128),
+        include_fragility_probe=False,
+        include_adaptation=False,
+        custody_dir=bundle_dir,
+    )
+    assert summary["status"] == "OK"
+    assert summary["blind_order_and_refs"] is True
+    rows = [
+        json.loads(line)
+        for line in (bundle_dir / "receipts" / "transfer-receipts.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    rb0_rows = [r for r in rows if r["reasoning_budget_tokens"] == 0]
+    rb128_rows = [r for r in rows if r["reasoning_budget_tokens"] == 128]
+    assert len(rb0_rows) == len(rb128_rows) > 0
+    for r0, r128 in zip(rb0_rows, rb128_rows, strict=True):
+        assert r0["effective_payload_digest"]
+        assert r128["effective_payload_digest"]
+        assert r128["effective_payload_digest"] != r128["prompt_digest"]
+        assert r128["effective_payload_digest"] != r0["effective_payload_digest"]
+
+
+def test_deterministic_ceiling_arm_c_and_frozen_m5_books_fail_closed_swap(
+    tmp_path: Path,
+) -> None:
+    """Arm C exports sealed frozen-m5-books.json; cross-book import validates fail-closed."""
+
+    from resonance_world.experimental_runtime.gi_v05_llm_m5 import (
+        DeterministicCeilingM5ProposerBackend,
+    )
+
+    arm_c_dir = tmp_path / "arm_c_bundle"
+    arm_c_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=DeterministicCeilingM5ProposerBackend(),
+        include_fragility_probe=False,
+        include_adaptation=False,
+        custody_dir=arm_c_dir,
+    )
+    assert arm_c_sum["status"] == "OK"
+    assert arm_c_sum["setup_cost_summary"]["setup_total_tokens"] == 0
+    assert arm_c_sum["m5_book_source"] == "induced_this_run"
+    frozen_path = arm_c_dir / "frozen-m5-books.json"
+    assert frozen_path.exists()
+    assert verify_custody_checksum_manifest(arm_c_dir)["verified"] is True
+
+    # Round-trip load into a separate run (zero proposer calls, inherited setup cost)
+    swap_dir = tmp_path / "swap_bundle"
+    swap_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        frozen_m5_books_path=frozen_path,
+        include_fragility_probe=False,
+        include_adaptation=False,
+        custody_dir=swap_dir,
+    )
+    assert swap_sum["status"] == "OK"
+    assert swap_sum["m5_book_source"] == "loaded_frozen_books"
+    assert swap_sum["setup_cost_summary"]["setup_calls_total"] == 0
+    assert swap_sum["setup_cost_inherited_from_book"] == 0
+    assert swap_sum["loaded_books_sha256"] is not None
+    assert swap_sum["transfer_by_reasoning_budget"]["rb0"]["contrasts_g2"]["beats_placebo_g2"]
+
+    # Fail-closed tamper checks: must raise ValueError BEFORE any executor call
+    base_doc = json.loads(frozen_path.read_text(encoding="utf-8"))
+    for tamper_field, bad_val in (
+        ("source_ledger_sha256", "0" * 64),
+        ("canonical_to_public", {"scale_up": "act_delta"}),
+        ("card_template_version", "gi-v05-card-template-v999"),
+    ):
+        tampered = json.loads(json.dumps(base_doc))
+        tampered["books"]["20270401:normal"][tamper_field] = bad_val
+        t_path = tmp_path / f"tampered_{tamper_field}.json"
+        t_path.write_text(json.dumps(tampered), encoding="utf-8")
+        with pytest.raises(ValueError, match=tamper_field):
+            run_gi_v05_pilot_suite(
+                seeds=(20270401,),
+                polarities=("normal", "inverted"),
+                action_mode="neutral",
+                reasoning_budgets=(0,),
+                frozen_m5_books_path=t_path,
+                include_fragility_probe=False,
+                include_adaptation=False,
+            )
+
+    # Codex P2 regression: unblinded frozen book must fail-closed under default blinded load,
+    # and succeed only when blind_order_and_refs=False is explicitly requested.
+    unblind_dir = tmp_path / "unblind_arm_c"
+    unblind_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=DeterministicCeilingM5ProposerBackend(),
+        blind_order_and_refs=False,
+        include_fragility_probe=False,
+        include_adaptation=False,
+        custody_dir=unblind_dir,
+    )
+    assert unblind_sum["blind_order_and_refs"] is False
+    unblind_frozen = unblind_dir / "frozen-m5-books.json"
+
+    with pytest.raises(ValueError, match="blind_order_and_refs"):
+        run_gi_v05_pilot_suite(
+            seeds=(20270401,),
+            polarities=("normal", "inverted"),
+            action_mode="neutral",
+            reasoning_budgets=(0,),
+            frozen_m5_books_path=unblind_frozen,
+            include_fragility_probe=False,
+            include_adaptation=False,
+        )
+
+    missing_blind_doc = json.loads(unblind_frozen.read_text(encoding="utf-8"))
+    missing_blind_doc.pop("blind_order_and_refs", None)
+    missing_blind_path = tmp_path / "missing_blind.json"
+    missing_blind_path.write_text(json.dumps(missing_blind_doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="blind_order_and_refs"):
+        run_gi_v05_pilot_suite(
+            seeds=(20270401,),
+            polarities=("normal", "inverted"),
+            action_mode="neutral",
+            reasoning_budgets=(0,),
+            frozen_m5_books_path=missing_blind_path,
+            include_fragility_probe=False,
+            include_adaptation=False,
+        )
+
+    unblind_swap_dir = tmp_path / "unblind_swap"
+    unblind_swap_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        blind_order_and_refs=False,
+        frozen_m5_books_path=unblind_frozen,
+        include_fragility_probe=False,
+        include_adaptation=False,
+        custody_dir=unblind_swap_dir,
+    )
+    assert unblind_swap_sum["status"] == "OK"
+    assert unblind_swap_sum["blind_order_and_refs"] is False
+    reexported = json.loads((unblind_swap_dir / "frozen-m5-books.json").read_text(encoding="utf-8"))
+    assert reexported["blind_order_and_refs"] is False

@@ -586,7 +586,7 @@ def test_proposer_hardening_recorded_gemma_and_qwen3_fixtures() -> None:
         endpoint="local-proposer-test",
         model_id="qwen3-14b",
     )
-    assert oai_prop.max_tokens == 1536
+    assert oai_prop.max_tokens == 4096
 
 
 def test_bounded_reasoning_preserves_reasoning_content_and_flags_truncation(
@@ -794,3 +794,283 @@ def test_induce_g1_grounding_preserves_grounded_alternative_and_dedups_after_gro
     assert cost["proposed_count"] == 1
     assert cost["active_count"] == 1
     assert len([p for p in book.principles if p.status == "active"]) == 1
+
+
+def test_order_and_opaque_ref_blinding_defeats_order_only_proposer() -> None:
+    """Blinded Gen-1 order & opaque ev_refs defeat positional heuristics while Mock passes 24/24."""
+
+    import re
+
+    from resonance_world.experimental_runtime.gi_v05_arena import build_gi_v05_world
+    from resonance_world.experimental_runtime.gi_v05_llm_m5 import CANONICAL_PUBLIC_PATTERNS
+
+    class _BlindOrderOnlyProposer:
+        """Adversarial proposer pairing i-th SUCCEEDED row with i-th canonical pattern."""
+
+        model_id = "adversarial-order-only"
+
+        def propose(self, *, prompt: str, seed: int) -> LLMProposalCallResult:
+            del seed
+            block = prompt.split("[GEN_1_PUBLIC_LEDGER]", 1)[1]
+            succ_rows: list[tuple[str, str, str]] = []
+            for line in block.splitlines():
+                if not line.startswith("- ev_ref=") or "outcome=SUCCEEDED" not in line:
+                    continue
+                ev_m = re.search(r"ev_ref=(\S+)", line)
+                al_m = re.search(r"alias=(\S+)", line)
+                ac_m = re.search(r"action=(\S+)", line)
+                if ev_m and al_m and ac_m:
+                    succ_rows.append((ev_m.group(1), al_m.group(1), ac_m.group(1)))
+            props = []
+            for pat, (ev_ref, alias, act) in zip(
+                CANONICAL_PUBLIC_PATTERNS, succ_rows, strict=False
+            ):
+                props.append(
+                    {
+                        "failure_pattern": pat,
+                        "applies_if": [pat],
+                        "excluded_if": [],
+                        "verified_action": act,
+                        "source_alias": alias,
+                        "evidence_ref": ev_ref,
+                        "predicted_effect": "ok",
+                        "falsifier": "fail",
+                    }
+                )
+            return LLMProposalCallResult(
+                raw_text=json.dumps(props),
+                model_id=self.model_id,
+                input_tokens=100,
+                output_tokens=100,
+                latency_ms=1.0,
+            )
+
+    order_active_total = 0
+    order_pattern_mismatches = 0
+    mock_active_total = 0
+    for seed in (20270401, 20270402, 20270403):
+        for pol in ("normal", "inverted"):
+            w = build_gi_v05_world(seed=seed, law_polarity=pol, action_mode="neutral")
+            _, rep_ord = induce_and_validate_m5_with_llm(
+                w.source_ledger,
+                proposer_backend=_BlindOrderOnlyProposer(),
+                seed=seed,
+                allowed_actions=w.action_catalog,
+                action_to_canonical=w.public_to_canonical,
+                world_scope_id=w.world_id,
+                blind_order_and_refs=True,
+            )
+            order_active_total += int(rep_ord["active_count"])
+            order_pattern_mismatches += int(
+                rep_ord["setup_malformed_reasons"].get("g1_pattern_mismatch", 0)
+            )
+
+            _, rep_mock = induce_and_validate_m5_with_llm(
+                w.source_ledger,
+                proposer_backend=MockLLMM5ProposerBackend(),
+                seed=seed,
+                allowed_actions=w.action_catalog,
+                action_to_canonical=w.public_to_canonical,
+                world_scope_id=w.world_id,
+                blind_order_and_refs=True,
+            )
+            mock_active_total += int(rep_mock["active_count"])
+            assert rep_mock["blind_order_and_refs"] is True
+            assert rep_mock["required_roles_total"] == 4
+            assert rep_mock["role_activation_rate"] == 1.0
+            assert len(rep_mock["opaque_ref_to_seq"]) > 0
+
+    assert mock_active_total == 24
+    assert order_active_total < 24
+    assert order_pattern_mismatches > 0
+
+    # Raw integer seq must be rejected under opaque_ref_mode=True
+    reasons: dict[str, int] = {}
+    raw_int_payload = json.dumps(
+        [
+            {
+                "failure_pattern": CANONICAL_PUBLIC_PATTERNS[0],
+                "applies_if": [CANONICAL_PUBLIC_PATTERNS[0]],
+                "excluded_if": [],
+                "verified_action": "act_alpha",
+                "source_alias": "src-1",
+                "evidence_seq": 1,
+                "predicted_effect": "ok",
+                "falsifier": "fail",
+            }
+        ]
+    )
+    valid_int, malf_int = parse_llm_m5_proposals(
+        raw_int_payload,
+        allowed_actions=GI_V05_NEUTRAL_ACTIONS,
+        opaque_ref_mode=True,
+        malformed_reasons_out=reasons,
+    )
+    assert valid_int == []
+    assert malf_int == 1
+    assert reasons == {"bad_evidence_ref": 1}
+
+
+def test_anti_brute_force_16_unclosed_think_and_g1_pattern_mismatch() -> None:
+    """Parser blocks BruteForce16, unclosed <think> after JSON, and g1_pattern_mismatch."""
+
+    from resonance_world.experimental_runtime.gi_v05_llm_m5 import CANONICAL_PUBLIC_PATTERNS
+
+    # 1. BruteForce16: 4 patterns x 4 actions = 16 items
+    brute_items = [
+        {
+            "failure_pattern": pat,
+            "applies_if": [pat],
+            "excluded_if": [],
+            "verified_action": act,
+            "source_alias": "src-1",
+            "evidence_seq": 1,
+            "predicted_effect": "ok",
+            "falsifier": "fail",
+        }
+        for pat in CANONICAL_PUBLIC_PATTERNS
+        for act in GI_V05_NEUTRAL_ACTIONS
+    ]
+    bf_reasons: dict[str, int] = {}
+    bf_valid, bf_malf = parse_llm_m5_proposals(
+        json.dumps(brute_items),
+        allowed_actions=GI_V05_NEUTRAL_ACTIONS,
+        malformed_reasons_out=bf_reasons,
+    )
+    assert len(bf_valid) == 1
+    assert bf_malf == 15
+    assert bf_reasons.get("duplicate_pattern_proposal", 0) == 3
+    assert bf_reasons.get("too_many_proposals", 0) == 12
+
+    # 2. Valid JSON followed by unclosed <think> must be rejected immediately
+    unclosed_reasons: dict[str, int] = {}
+    unclosed_raw = json.dumps([brute_items[0]]) + "\n<think>truncated tail without close"
+    u_valid, u_malf = parse_llm_m5_proposals(
+        unclosed_raw,
+        allowed_actions=GI_V05_NEUTRAL_ACTIONS,
+        malformed_reasons_out=unclosed_reasons,
+    )
+    assert u_valid == []
+    assert u_malf == 1
+    assert unclosed_reasons == {"unclosed_thinking_tag": 1}
+
+    # 3. Grounded G1 record paired with wrong failure_pattern -> g1_pattern_mismatch
+    world = build_gi_v04_world(seed=20270401, law_polarity="normal")
+    ledger = build_neutral_source_ledger(world)
+    g1_succ = next(r for r in ledger if r.generation == 1 and r.succeeded)
+    from resonance_world.experimental_runtime.gi_v04_m5 import _extract_direction_signature
+
+    true_pat = _extract_direction_signature(g1_succ.report_text)[0]
+    wrong_pat = next(p for p in CANONICAL_PUBLIC_PATTERNS if p != true_pat)
+
+    class _WrongPatternProposer:
+        model_id = "wrong-pattern-mock"
+
+        def propose(self, *, prompt: str, seed: int) -> LLMProposalCallResult:
+            del prompt, seed
+            return LLMProposalCallResult(
+                raw_text=json.dumps(
+                    [
+                        {
+                            "failure_pattern": wrong_pat,
+                            "applies_if": [wrong_pat],
+                            "excluded_if": [],
+                            "verified_action": g1_succ.chosen_action,
+                            "source_alias": g1_succ.service_alias,
+                            "evidence_seq": g1_succ.seq,
+                            "predicted_effect": "ok",
+                            "falsifier": "fail",
+                        }
+                    ]
+                ),
+                model_id=self.model_id,
+                input_tokens=50,
+                output_tokens=50,
+                latency_ms=1.0,
+            )
+
+    _, mismatch_rep = induce_and_validate_m5_with_llm(
+        ledger,
+        proposer_backend=_WrongPatternProposer(),
+        seed=20270401,
+    )
+    assert mismatch_rep["active_count"] == 0
+    assert mismatch_rep["setup_malformed_reasons"].get("g1_pattern_mismatch", 0) == 1
+
+
+def test_openai_compat_proposer_custody_and_thinking_toggle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenAICompatM5ProposerBackend sends explicit thinking toggle and seals custody fields."""
+
+    import urllib.request
+
+    captured_payloads: list[dict[str, object]] = []
+
+    class _FakeResp:
+        def __init__(self, body: dict[str, object]) -> None:
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 10.0) -> _FakeResp:
+        del timeout
+        captured_payloads.append(json.loads(req.data.decode("utf-8")))  # type: ignore[union-attr]
+        return _FakeResp(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": "[]",
+                            "reasoning_content": "Evaluated all Gen-1 rows carefully.",
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 45},
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    ep = "http" + "://127.0.0.1:9999/v1/chat/completions"
+    prop_off = OpenAICompatM5ProposerBackend(
+        endpoint=ep,
+        model_id="qwen3-14b",
+        disable_thinking=True,
+    )
+    assert prop_off.max_tokens == 4096
+    p_off = prop_off.build_request_payload(prompt="Test prompt", seed=7)
+    assert p_off["chat_template_kwargs"] == {"enable_thinking": False}
+    assert p_off["reasoning_effort"] == "none"
+
+    prop_on = OpenAICompatM5ProposerBackend(
+        endpoint=ep,
+        model_id="qwen3-14b",
+        disable_thinking=False,
+    )
+    p_on = prop_on.build_request_payload(prompt="Test prompt", seed=7)
+    assert p_on["chat_template_kwargs"] == {"enable_thinking": True}
+    assert "reasoning_effort" not in p_on
+
+    world = build_gi_v04_world(seed=20270401, law_polarity="normal")
+    ledger = build_neutral_source_ledger(world)
+    _, rep = induce_and_validate_m5_with_llm(
+        ledger,
+        proposer_backend=prop_on,
+        seed=20270401,
+    )
+    assert rep["finish_reason"] == "stop"
+    assert rep["reasoning_text"] == "Evaluated all Gen-1 rows carefully."
+    assert rep["disable_thinking"] is False
+    assert rep["max_tokens"] == 4096
+    assert rep["effective_payload_digest"] is not None
+    assert rep["effective_payload_digest"] != rep["prompt_digest"]
+    assert captured_payloads[0]["chat_template_kwargs"] == {"enable_thinking": True}
