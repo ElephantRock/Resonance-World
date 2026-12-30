@@ -44,6 +44,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--polarities", default="normal,inverted")
     parser.add_argument("--reasoning-budgets", default="0")
     parser.add_argument("--falsification-threshold", type=int, default=2)
+    parser.add_argument("--max-induction-failure-rate", type=float, default=0.20)
+    parser.add_argument("--max-breakeven-malformed-rate", type=float, default=0.10)
     parser.add_argument("--no-calibration-gate", action="store_true")
     parser.add_argument("--skip-fragility", action="store_true")
     parser.add_argument("--skip-adaptation", action="store_true")
@@ -98,11 +100,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         include_fragility_probe=not args.skip_fragility,
         include_adaptation=not args.skip_adaptation,
         falsification_threshold=args.falsification_threshold,
+        max_induction_failure_rate=args.max_induction_failure_rate,
+        max_breakeven_malformed_rate=args.max_breakeven_malformed_rate,
         custody_dir=args.output_dir,
         claim_status=claim_status,
     )
     compact = {
         "schema": summary["schema"],
+        "status": summary["status"],
+        "induction_gate_aborted": summary["induction_gate_aborted"],
         "claim_status": summary["claim_status"],
         "action_mode": summary["action_mode"],
         "parser_version": summary["parser_version"],

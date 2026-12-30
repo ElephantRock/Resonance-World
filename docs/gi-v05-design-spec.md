@@ -80,3 +80,20 @@ Addressing all methodological limitations uncovered during the `GI-v0.4` confirm
    - Samples the shifted action uniformly independent of `allowed_actions` list order (`resolve_v05_shifted_action`) and tracks `ever_recovered`, `sustained_two_consecutive_recovered`, `final_exposure_correct`, and `relapsed`.
 5. **Full `raw_text` & `parse_v05_action-v1` Receipt Custody (`scripts/run_gi_v05_pilot.py`):**
    - Every transfer and adaptation JSONL receipt stores verbatim `raw_text` + `parser_version="parse_v05_action-v1"` and seals `CUSTODY_SHA256SUMS.json`.
+
+---
+
+## 5. Proposer Hardening & Pilot Safety Guards (`gi_v05_llm_m5.py`, `gi_v05_arena.py`)
+
+1. **World-Level `INDUCTION_FAILED` Gate (`max_induction_failure_rate = 0.20`):**
+   - Every world's proposer setup receipt records `induction_status` (`"OK"` vs `"INDUCTION_FAILED"` when `active_count == 0`), `setup_malformed_reasons`, and transparent `filled_by_harness` metadata for deterministically derived empty `applies_if`/`falsifier`/`abort_if` fields.
+   - If `induction_failure_rate > max_induction_failure_rate`, `run_gi_v05_pilot_suite` aborts before transfer/adaptation (`status="INDUCTION_FAILED_ABORTED"`, `induction_gate_aborted=True`) and seals custody receipts cleanly.
+   - When `0 < induction_failure_rate <= max_induction_failure_rate`, failed worlds are excluded from clean `contrasts_g2` AND from `clean_tokens_per_decision` used in break-even marginal savings `S`, while keeping full actual `setup_cost_C` (`setup_cost_includes_excluded_worlds=True`).
+2. **Degenerate-Arm Break-Even Guard (`max_breakeven_malformed_rate = 0.10`):**
+   - Each arm reports explicit `malformed_rate` and `clean_tokens_per_decision`.
+   - `breakeven_tokens_c_over_s_vs_raw_history` rejects `"positive_savings"` (setting `break_even_decisions=None` and recording `invalidation_reasons`) if either `A9` or `RAW_HISTORY` exceeds `max_breakeven_malformed_rate`, if `A9` `g2_pair_rate <= 0.0`, or if `A9` fails `beats_placebo_g2` (`status="invalid_degenerate_arm"`), or if `A9` `g2_pair_rate < RAW_HISTORY` `g2_pair_rate` (`status="lower_quality_than_baseline"`).
+3. **`reasoning_content` Custody & `truncated_thinking_count` at `RB > 0`:**
+   - `BoundedReasoningTransferBackend` reconstructs OpenAI-compatible `message.reasoning_content` / `message.reasoning` into `<think>...</think>\n{content}` when `content` is non-empty, or unclosed `<think>{reasoning}` when truncated mid-thought (`content == ""`), ensuring `parse_v05_action` rejects truncations as `malformed=True` while preserving full thinking traces in `transfer-receipts.jsonl`.
+   - Each RB summary reports `truncated_thinking_count` (count of receipts containing an unclosed `<think>` tag), and `RB > 0` requests append a concise, arm-symmetric thinking-budget instruction while leaving `RB = 0` payloads byte-identical.
+4. **Traceable `placebo_balance_audits`:**
+   - Each entry in `placebo_balance_audits` carries `world_id`, `seed`, `law_polarity`, and `mismatch_category` (`"none"`, `"partial_induction_card_count"`, or `"placebo_construction_error"`), keeping `placebo_balance_all_passed` strict while clearly distinguishing incomplete live induction from placebo construction bugs.

@@ -200,23 +200,53 @@ def build_g1_proposer_prompt(
 
     prec_digest = compute_precedent_digest(precedents)
     required_keys = (
-        '"failure_pattern", "applies_if" (list), "excluded_if" (list), '
-        '"verified_action", "source_alias", "evidence_seq", '
-        '"predicted_effect", "falsifier"'
+        '"failure_pattern", "applies_if" (non-empty list of strings), '
+        '"excluded_if" (list of strings), "verified_action", "source_alias", '
+        '"evidence_seq" (single integer, NOT a list), "predicted_effect" (string), '
+        '"falsifier" (non-empty string)'
     )
     if require_calibration_fields:
         required_keys += (
-            ', "hypothesis", "expected_effect", "abort_if", '
-            '"predicted_pass_prob" (float in [0, 1]), "precedent_digest"'
+            ', "hypothesis" (non-empty string), "expected_effect" (non-empty string), '
+            '"abort_if" (non-empty string), "predicted_pass_prob" (float in [0, 1]), '
+            '"precedent_digest" (exact string copied verbatim from [REJECTED_PRECEDENTS])'
+        )
+
+    example_obj: dict[str, Any] = {
+        "failure_pattern": "<one exact line from Allowed canonical failure_pattern values>",
+        "applies_if": ["<one exact canonical failure_pattern>"],
+        "excluded_if": [],
+        "verified_action": "<one value from Allowed verified_action values>",
+        "source_alias": "<service alias from matching SUCCEEDED ledger row>",
+        "evidence_seq": 1,
+        "predicted_effect": "<concise expected outcome string>",
+        "falsifier": "<concise falsification condition string>",
+    }
+    if require_calibration_fields:
+        example_obj.update(
+            {
+                "hypothesis": "<concise causal hypothesis string>",
+                "expected_effect": "<concise expected Gen-2 effect string>",
+                "abort_if": "<concise abort condition string>",
+                "predicted_pass_prob": 0.85,
+                "precedent_digest": prec_digest,
+            }
         )
 
     lines: list[str] = [
         "You are an operations analyst inducing reusable abstract operational principles (M5).",
         "Analyze ONLY the Gen-1 public incident records below (service_alias, action, outcome).",
         "Return ONLY a JSON array of candidate principles for SUCCEEDED patterns.",
+        "Emit at most ONE JSON object per distinct canonical failure_pattern that SUCCEEDED "
+        "(<= 4 objects total; no duplicate (failure_pattern, verified_action) pairs).",
         f"Each JSON object MUST contain keys: {required_keys}.",
-        f"Allowed canonical failure_pattern values: {', '.join(CANONICAL_PUBLIC_PATTERNS)}",
+        "Allowed canonical failure_pattern values (copy ONE string verbatim; "
+        "do NOT split on commas):",
+        *[f'- "{pat}"' for pat in CANONICAL_PUBLIC_PATTERNS],
         f"Allowed verified_action values: {', '.join(allowed_actions)}",
+        "",
+        "[OUTPUT_JSON_SCHEMA_EXAMPLE]",
+        json.dumps([example_obj], indent=2),
     ]
     if require_calibration_fields or precedents:
         lines.extend(
@@ -240,6 +270,10 @@ def build_g1_proposer_prompt(
             )
         else:
             lines.append("- (none)")
+        lines.append(
+            f'Set "precedent_digest" in EVERY proposal object verbatim to "{prec_digest}" '
+            "(never a ledger seq like seq=1)."
+        )
 
     lines.extend(["", "[GEN_1_PUBLIC_LEDGER]"])
     for rec in g1_records:
@@ -253,21 +287,60 @@ def build_g1_proposer_prompt(
     return "\n".join(lines)
 
 
+def _normalize_evidence_seq(raw_val: Any) -> int | None:
+    """Accept an int or a 1-element list ``[int]`` (syntactic tolerance only)."""
+
+    if isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, int):
+        return raw_val
+    if isinstance(raw_val, list) and len(raw_val) == 1:
+        elem = raw_val[0]
+        if not isinstance(elem, bool) and isinstance(elem, int):
+            return elem
+    return None
+
+
+def _normalize_nonempty_str(raw_val: Any) -> str:
+    """Normalize a string field while treating ``None`` and empty lists ``[]`` as empty."""
+
+    if raw_val is None:
+        return ""
+    if isinstance(raw_val, str):
+        return raw_val.strip()
+    if isinstance(raw_val, list):
+        parts = [str(x).strip() for x in raw_val if x is not None and str(x).strip()]
+        return "; ".join(parts) if parts else ""
+    return str(raw_val).strip()
+
+
 def parse_llm_m5_proposals(
     raw_text: str,
     *,
     allowed_actions: Sequence[str] = GI_V04_ACTIONS,
     require_calibration_fields: bool = False,
     expected_precedent_digest: str | None = None,
+    malformed_reasons_out: dict[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Parse structured JSON proposals strictly after stripping <think> tags.
 
     Returns ``(valid_proposals, malformed_count)``. Never raises on malformed LLM
     text so operational errors stay cleanly accounted in setup cost telemetry.
+
+    Scientific gates stay strictly enforced (canonical ``failure_pattern``,
+    allowed ``verified_action``, exact ``precedent_digest``, finite
+    ``predicted_pass_prob`` in ``[0, 1]``). Purely syntactic tolerances accept
+    ``evidence_seq: [int]`` and deterministically fill empty ``applies_if``,
+    ``falsifier``, or ``abort_if`` while tagging ``filled_by_harness``.
     """
+
+    def _bump(reason: str) -> None:
+        if malformed_reasons_out is not None:
+            malformed_reasons_out[reason] = malformed_reasons_out.get(reason, 0) + 1
 
     stripped = strip_v04_thinking_tags(raw_text).strip()
     if not stripped:
+        _bump("bad_json")
         return [], 1
 
     fence_match = _JSON_FENCE_RE.search(stripped)
@@ -276,6 +349,7 @@ def parse_llm_m5_proposals(
     try:
         parsed = json.loads(candidate_json)
     except json.JSONDecodeError:
+        _bump("bad_json")
         return [], 1
 
     if isinstance(parsed, dict) and isinstance(parsed.get("proposals"), list):
@@ -283,44 +357,75 @@ def parse_llm_m5_proposals(
     elif isinstance(parsed, list):
         raw_items = parsed
     else:
+        _bump("bad_json")
         return [], 1
 
     allowed_set = set(allowed_actions)
+    canonical_patterns = set(CANONICAL_PUBLIC_PATTERNS)
     valid: list[dict[str, Any]] = []
+    seen_exact: set[tuple[str, str, int, str]] = set()
     malformed = 0
 
     for item in raw_items:
         if not isinstance(item, dict):
             malformed += 1
+            _bump("bad_item_type")
             continue
-        pat = str(item.get("failure_pattern", "")).strip()
-        act = str(item.get("verified_action", "")).strip()
-        applies = item.get("applies_if")
-        excluded = item.get("excluded_if", [])
-        pred = str(item.get("predicted_effect", "")).strip()
-        fals = str(item.get("falsifier", "")).strip()
-        src_alias = str(item.get("source_alias", "")).strip()
-        ev_seq = item.get("evidence_seq")
+
+        pat = _normalize_nonempty_str(item.get("failure_pattern"))
+        if not pat or pat not in canonical_patterns:
+            malformed += 1
+            _bump("bad_pattern")
+            continue
+
+        act = _normalize_nonempty_str(item.get("verified_action"))
+        if act not in allowed_set:
+            malformed += 1
+            _bump("bad_action")
+            continue
+
+        ev_seq = _normalize_evidence_seq(item.get("evidence_seq"))
+        if ev_seq is None:
+            malformed += 1
+            _bump("bad_evidence_seq")
+            continue
+
+        applies_raw = item.get("applies_if")
+        if applies_raw is None:
+            applies_raw = []
+        excluded_raw = item.get("excluded_if", [])
+        if excluded_raw is None:
+            excluded_raw = []
+        pred = _normalize_nonempty_str(item.get("predicted_effect"))
+        src_alias = _normalize_nonempty_str(item.get("source_alias"))
 
         if (
-            not pat
-            or act not in allowed_set
-            or not isinstance(applies, list)
-            or not applies
-            or not isinstance(excluded, list)
+            not isinstance(applies_raw, list)
+            or not isinstance(excluded_raw, list)
             or not pred
-            or not fals
             or not src_alias
-            or isinstance(ev_seq, bool)
-            or not isinstance(ev_seq, int)
         ):
             malformed += 1
+            _bump("empty_required_field")
             continue
+
+        filled_by_harness: list[str] = []
+        applies_clean = [str(x).strip() for x in applies_raw if x is not None and str(x).strip()]
+        if not applies_clean:
+            applies_clean = [pat]
+            filled_by_harness.append("applies_if")
+
+        excluded_clean = [str(x).strip() for x in excluded_raw if x is not None and str(x).strip()]
+
+        fals = _normalize_nonempty_str(item.get("falsifier"))
+        if not fals:
+            fals = f"outcome_failed_when_{act}_applied_to_{pat}"
+            filled_by_harness.append("falsifier")
 
         entry: dict[str, Any] = {
             "failure_pattern": pat,
-            "applies_if": [str(x).strip() for x in applies if str(x).strip()],
-            "excluded_if": [str(x).strip() for x in excluded if str(x).strip()],
+            "applies_if": applies_clean,
+            "excluded_if": excluded_clean,
             "verified_action": act,
             "source_alias": src_alias,
             "evidence_seq": ev_seq,
@@ -329,25 +434,30 @@ def parse_llm_m5_proposals(
         }
 
         if require_calibration_fields:
-            hyp = str(item.get("hypothesis", "")).strip()
-            exp_eff = str(item.get("expected_effect", "")).strip()
-            abort_if = str(item.get("abort_if", "")).strip()
+            hyp = _normalize_nonempty_str(item.get("hypothesis"))
+            exp_eff = _normalize_nonempty_str(item.get("expected_effect"))
+            abort_if = _normalize_nonempty_str(item.get("abort_if"))
+            if not abort_if:
+                abort_if = f"gen2_outcome_failed_on_{pat}"
+                filled_by_harness.append("abort_if")
             p_raw = item.get("predicted_pass_prob")
-            p_dig = str(item.get("precedent_digest", "")).strip()
+            p_dig = _normalize_nonempty_str(item.get("precedent_digest"))
+            if not hyp or not exp_eff:
+                malformed += 1
+                _bump("empty_required_field")
+                continue
             if (
-                not hyp
-                or not exp_eff
-                or not abort_if
-                or isinstance(p_raw, bool)
+                isinstance(p_raw, bool)
                 or not isinstance(p_raw, (int, float))
                 or not math.isfinite(float(p_raw))
                 or not (0.0 <= float(p_raw) <= 1.0)
-                or not p_dig
             ):
                 malformed += 1
+                _bump("bad_predicted_pass_prob")
                 continue
-            if expected_precedent_digest and p_dig != expected_precedent_digest:
+            if not p_dig or (expected_precedent_digest and p_dig != expected_precedent_digest):
                 malformed += 1
+                _bump("bad_precedent_digest")
                 continue
             entry.update(
                 {
@@ -362,9 +472,18 @@ def parse_llm_m5_proposals(
             item.get("predicted_pass_prob"), bool
         ):
             p_opt = item.get("predicted_pass_prob")
-            if isinstance(p_opt, (int, float)) and 0.0 <= float(p_opt) <= 1.0:
+            if (
+                isinstance(p_opt, (int, float))
+                and math.isfinite(float(p_opt))
+                and 0.0 <= float(p_opt) <= 1.0
+            ):
                 entry["predicted_pass_prob"] = round(float(p_opt), 6)
 
+        entry["filled_by_harness"] = filled_by_harness
+        exact_key = (pat, act, ev_seq, src_alias)
+        if exact_key in seen_exact:
+            continue
+        seen_exact.add(exact_key)
         valid.append(entry)
 
     return valid, malformed
@@ -522,7 +641,7 @@ class OpenAICompatM5ProposerBackend:
         endpoint: str,
         model_id: str,
         timeout_sec: float = 240.0,
-        max_tokens: int = 1024,
+        max_tokens: int = 1536,
         disable_thinking: bool = True,
     ) -> None:
         if not endpoint:
@@ -640,11 +759,13 @@ def induce_and_validate_m5_with_llm(
     prompt_digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
     call_res = proposer_backend.propose(prompt=prompt, seed=seed)
+    malformed_reasons: dict[str, int] = {}
     parsed_proposals, malformed_count = parse_llm_m5_proposals(
         call_res.raw_text,
         allowed_actions=allowed_actions,
         require_calibration_fields=require_calibration_fields,
         expected_precedent_digest=(expected_prec_digest if require_calibration_fields else None),
+        malformed_reasons_out=malformed_reasons,
     )
 
     # Index Gen-1 records by seq so proposer cannot fabricate nonexistent evidence_refs
@@ -653,7 +774,9 @@ def induce_and_validate_m5_with_llm(
     proposed_ids: list[str] = []
     pid_to_public_action: dict[str, str] = {}
     pid_to_predicted_prob: dict[str, float] = {}
+    pid_to_filled_by_harness: dict[str, list[str]] = {}
     duplicate_rejected_blocked = 0
+    accepted_pairs: set[tuple[str, str]] = set()
 
     for cand in parsed_proposals:
         pat = str(cand["failure_pattern"])
@@ -670,7 +793,13 @@ def induce_and_validate_m5_with_llm(
             or src_rec.chosen_action != act
         ):
             malformed_count += 1
+            malformed_reasons["g1_grounding_mismatch"] = (
+                malformed_reasons.get("g1_grounding_mismatch", 0) + 1
+            )
             continue
+        if (pat, act) in accepted_pairs:
+            continue
+        accepted_pairs.add((pat, act))
         canon_act = action_to_canonical.get(act, act) if action_to_canonical else act
         act_cls = ACTION_TO_CLASS.get(canon_act, f"neutral_action:{act}")
         pid = f"p-v05-{len(proposed_ids):04d}"
@@ -690,6 +819,7 @@ def induce_and_validate_m5_with_llm(
         )
         proposed_ids.append(pid)
         pid_to_public_action[pid] = act
+        pid_to_filled_by_harness[pid] = list(cand.get("filled_by_harness", ()))
         if "predicted_pass_prob" in cand:
             pid_to_predicted_prob[pid] = float(cand["predicted_pass_prob"])
 
@@ -756,6 +886,7 @@ def induce_and_validate_m5_with_llm(
                 "status": p.status,
                 "activated": activated,
                 "predicted_pass_prob": pred_prob,
+                "filled_by_harness": pid_to_filled_by_harness.get(pid, []),
             }
         )
         if pred_prob is not None:
@@ -780,6 +911,7 @@ def induce_and_validate_m5_with_llm(
     )
     cost_report = {
         "world_scope_id": scope_tag,
+        "induction_status": "OK" if active_n > 0 else "INDUCTION_FAILED",
         "proposer_model_id": call_res.model_id,
         "proposer_id": proposer_id,
         "validator_id": validator_id,
@@ -791,6 +923,7 @@ def induce_and_validate_m5_with_llm(
         "setup_total_tokens": total_tokens,
         "setup_latency_ms": round(float(call_res.latency_ms), 3),
         "setup_malformed_proposals": malformed_count,
+        "setup_malformed_reasons": dict(sorted(malformed_reasons.items())),
         "duplicate_rejected_proposals_blocked": duplicate_rejected_blocked,
         "precedent_digest_expected": expected_prec_digest,
         "require_calibration_fields": require_calibration_fields,
@@ -835,6 +968,33 @@ _V05_NEGATION_TOKENS: tuple[str, ...] = (
 )
 
 
+def has_unclosed_thinking_tag(raw_text: str) -> bool:
+    """Return True when ``raw_text`` contains an unclosed ``<think>`` tag."""
+
+    without_closed = _V05_THINK_CLOSED_RE.sub("", raw_text)
+    return "<think>" in without_closed.lower()
+
+
+def assemble_openai_compat_raw_text(msg: Mapping[str, Any]) -> str:
+    """Reconstruct ``raw_text`` preserving ``reasoning_content`` / ``reasoning`` fields.
+
+    OpenAI-compatible local servers (e.g. LM Studio with Qwen3) often separate
+    chain-of-thought into ``message.reasoning_content`` and leave ``content``
+    empty when ``max_tokens`` is exhausted mid-thought. Preserving reasoning
+    inside ``<think>...</think>`` (or unclosed ``<think>...`` on truncation)
+    keeps full custody telemetry and ensures ``parse_v05_action`` flags
+    truncated thinking strictly as ``malformed=True``.
+    """
+
+    content = str(msg.get("content") or "")
+    reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+    if reasoning.strip():
+        if content.strip():
+            return f"<think>{reasoning}</think>\n{content}"
+        return f"<think>{reasoning}"
+    return content
+
+
 def parse_v05_action(
     raw_text: str,
     allowed_actions: Sequence[str] = GI_V04_ACTIONS,
@@ -876,6 +1036,9 @@ class BoundedReasoningTransferBackend:
       ``reasoning_effort``, ``chat_template_kwargs``) to ``OpenAICompatTransferBackend``
       and to any custom backend accepting ``complete_with_budget_options`` or a
       ``request_options`` parameter.
+    - Reconstructs ``reasoning_content`` / ``reasoning`` fields from OpenAI-compat
+      responses into ``<think>`` tags so thinking traces and mid-thought truncations
+      are preserved verbatim in custody receipts.
     - Parses responses via strict ``parse_v05_action`` (rejecting unclosed ``<think>``
       blocks, prohibitions, and partial identifier matches).
     - Tracks ``reasoning_budget_tokens`` and ``last_request_options`` cleanly.
@@ -886,12 +1049,16 @@ class BoundedReasoningTransferBackend:
         *,
         base_backend: GIV04LLMBackend,
         reasoning_budget_tokens: int = 0,
+        reasoning_headroom_tokens: int = 32,
         simulate_reasoning_tokens: bool = False,
     ) -> None:
         if reasoning_budget_tokens < 0:
             raise ValueError("reasoning_budget_tokens must be >= 0")
+        if reasoning_headroom_tokens < 0:
+            raise ValueError("reasoning_headroom_tokens must be >= 0")
         self._base = base_backend
         self.reasoning_budget_tokens = reasoning_budget_tokens
+        self.reasoning_headroom_tokens = reasoning_headroom_tokens
         self._simulate_reasoning_tokens = simulate_reasoning_tokens
         self.model_id = f"{base_backend.model_id}:rb{reasoning_budget_tokens}"
         self.last_request_options: dict[str, Any] = self.build_budget_request_options()
@@ -906,7 +1073,7 @@ class BoundedReasoningTransferBackend:
                 "chat_template_kwargs": {"enable_thinking": False},
             }
         return {
-            "max_tokens": self.reasoning_budget_tokens + 32,
+            "max_tokens": self.reasoning_budget_tokens + self.reasoning_headroom_tokens,
             "chat_template_kwargs": {"enable_thinking": True},
         }
 
@@ -923,6 +1090,15 @@ class BoundedReasoningTransferBackend:
                 "temperature": 0.0,
                 "seed": seed,
             }
+        if self.reasoning_budget_tokens > 0 and isinstance(payload.get("messages"), list):
+            msgs = [dict(m) for m in payload["messages"]]
+            if msgs and isinstance(msgs[-1].get("content"), str):
+                msgs[-1]["content"] = (
+                    f"{msgs[-1]['content']}\n\n"
+                    f"[Keep internal thinking concise (<= {self.reasoning_budget_tokens} tokens) "
+                    "and end with a single allowed action name.]"
+                )
+            payload["messages"] = msgs
         payload.pop("reasoning_effort", None)
         payload.update(opts)
         return payload
@@ -950,7 +1126,7 @@ class BoundedReasoningTransferBackend:
                 body = json.loads(resp.read().decode("utf-8"))
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             msg = body["choices"][0]["message"]
-            raw_text = str(msg.get("content") or "")
+            raw_text = assemble_openai_compat_raw_text(msg)
             usage = body.get("usage", {})
             action, malformed = parse_v05_action(raw_text, allowed_actions)
             return LLMCallResult(

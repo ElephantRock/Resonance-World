@@ -7,6 +7,8 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+import pytest
+
 from resonance_world.experimental_runtime.gi_v04_arena import (
     GI_V04_ACTIONS,
     verify_custody_checksum_manifest,
@@ -600,3 +602,249 @@ def test_fragility_flip_mock_restricts_flips_to_requested_case_ids() -> None:
         m5_cards=(),
     )
     assert cache_rep.case_id not in prompt
+
+
+def test_gi_v05_induction_failed_pre_transfer_abort_gate(tmp_path: Path) -> None:
+    """Pre-transfer gate aborts before executor calls when >20% worlds fail induction."""
+
+    class _CountingExecutor(AdaptiveNeutralMockBackend):
+        def __init__(self) -> None:
+            super().__init__(degrade_raw_history_g2=True)
+            self.call_count = 0
+
+        def complete(self, **kwargs):  # type: ignore[override]
+            self.call_count += 1
+            return super().complete(**kwargs)
+
+    counting_exec = _CountingExecutor()
+    summary = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=MockLLMM5ProposerBackend(inject_malformed=True),
+        executor_backend=counting_exec,
+        max_induction_failure_rate=0.20,
+        custody_dir=tmp_path / "aborted_bundle",
+    )
+    assert summary["status"] == "INDUCTION_FAILED_ABORTED"
+    assert summary["induction_gate_aborted"] is True
+    assert counting_exec.call_count == 0
+    assert summary["transfer_by_reasoning_budget"] == {}
+    assert summary["adaptation_v05_summary"] == {}
+    sc = summary["setup_cost_summary"]
+    assert sc["worlds_total"] == 2
+    assert sc["worlds_with_zero_active"] == 2
+    assert sc["induction_failure_rate"] == 1.0
+    assert sc["setup_malformed_reasons"] == {"bad_json": 2}
+    assert summary["custody_checksums_verified"] is True
+
+    setup_lines = (
+        (tmp_path / "aborted_bundle" / "receipts" / "proposer-setup-receipts.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    assert len(setup_lines) == 2
+    assert all(json.loads(ln)["induction_status"] == "INDUCTION_FAILED" for ln in setup_lines)
+
+
+def test_gi_v05_induction_failed_partial_world_exclusion() -> None:
+    """When <=20% worlds fail induction, gate passes and excludes failed worlds from contrasts."""
+
+    class _FailOneWorldProposer(MockLLMM5ProposerBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self._calls = 0
+
+        def propose(self, *, prompt: str, seed: int):  # type: ignore[override]
+            self._calls += 1
+            if self._calls == 1:
+                bad = MockLLMM5ProposerBackend(inject_malformed=True)
+                return bad.propose(prompt=prompt, seed=seed)
+            return super().propose(prompt=prompt, seed=seed)
+
+    summary = run_gi_v05_pilot_suite(
+        seeds=(20270401, 20270402, 20270403),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=_FailOneWorldProposer(),
+        executor_backend=AdaptiveNeutralMockBackend(degrade_raw_history_g2=True),
+        include_fragility_probe=False,
+        include_adaptation=False,
+        max_induction_failure_rate=0.20,
+    )
+    assert summary["status"] == "OK"
+    assert summary["induction_gate_aborted"] is False
+    sc = summary["setup_cost_summary"]
+    assert sc["worlds_total"] == 6
+    assert sc["worlds_with_zero_active"] == 1
+    assert sc["induction_failure_rate"] == pytest.approx(1 / 6, abs=1e-5)
+    assert len(sc["induction_failed_world_ids"]) == 1
+    contrasts = summary["transfer_by_reasoning_budget"]["rb0"]["contrasts_g2"]
+    assert contrasts["excluded_induction_failed_worlds"] == sc["induction_failed_world_ids"]
+    assert contrasts["beats_placebo_g2"] is True
+
+    # Verify clean denominator consistency (clean_tokens_per_decision vs all_cases)
+    rb0 = summary["transfer_by_reasoning_budget"]["rb0"]
+    a9 = rb0["arms"]["A9_LLM_INDUCED_M5"]
+    rh = rb0["arms"]["RAW_HISTORY_LLM"]
+    be = rb0["breakeven_tokens_c_over_s_vs_raw_history"]
+    assert a9["clean_tokens_per_decision"] > a9["tokens_per_decision"]
+    assert be["marginal_cost"] == a9["clean_tokens_per_decision"]
+    assert be["baseline_marginal_cost"] == rh["clean_tokens_per_decision"]
+    assert be["setup_cost_C"] == float(sc["setup_total_tokens"])
+    assert be["setup_cost_includes_excluded_worlds"] is True
+
+
+def test_breakeven_rejects_degenerate_collapsed_arms_and_counts_truncated_thinking() -> None:
+    """Breakeven guard must refuse positive_savings when arms collapse with truncated thinking."""
+
+    class _TruncatedThinkingExecutor:
+        model_id = "collapsed-think-mock"
+
+        def complete(
+            self,
+            *,
+            prompt: str,
+            allowed_actions: Sequence[str],
+            seed: int,
+        ) -> LLMCallResult:
+            del allowed_actions, seed
+            return LLMCallResult(
+                action=None,
+                raw_text="<think>ran out of tokens mid thought",
+                model_id=self.model_id,
+                input_tokens=max(1, len(prompt) // 4),
+                output_tokens=160,
+                latency_ms=5.0,
+                malformed=True,
+            )
+
+    summary = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal",),
+        action_mode="neutral",
+        reasoning_budgets=(128,),
+        executor_backend=_TruncatedThinkingExecutor(),
+        include_fragility_probe=False,
+        include_adaptation=False,
+    )
+    rb128 = summary["transfer_by_reasoning_budget"]["rb128"]
+    assert rb128["truncated_thinking_count"] == 4 * 14
+    assert rb128["arms"]["A9_LLM_INDUCED_M5"]["malformed_rate"] == 1.0
+    assert rb128["arms"]["RAW_HISTORY_LLM"]["malformed_rate"] == 1.0
+    be = rb128["breakeven_tokens_c_over_s_vs_raw_history"]
+    assert be["status"] == "invalid_degenerate_arm"
+    assert be["break_even_decisions"] is None
+    assert "a9_malformed_rate_exceeded" in be["invalidation_reasons"]
+    assert "raw_history_malformed_rate_exceeded" in be["invalidation_reasons"]
+    assert "a9_g2_pair_rate_zero" in be["invalidation_reasons"]
+    assert "a9_failed_to_beat_placebo_g2" in be["invalidation_reasons"]
+
+
+def test_placebo_balance_audits_world_metadata_and_mismatch_category() -> None:
+    """placebo_balance_audits carries world_id and distinguishes partial induction from bugs."""
+
+    full_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        include_fragility_probe=False,
+        include_adaptation=False,
+    )
+    assert full_sum["placebo_balance_all_passed"] is True
+    for audit in full_sum["placebo_balance_audits"]:
+        assert audit["balanced"] is True
+        assert audit["mismatch_category"] == "none"
+        assert audit["world_id"].startswith("w05-20270401-")
+        assert audit["seed"] == 20270401
+        assert audit["law_polarity"] in ("normal", "inverted")
+
+    w = build_gi_v05_world(seed=20270401, law_polarity="normal", action_mode="neutral")
+    plac = build_placebo_cross_domain_m5_cards(action_catalog=w.action_catalog, seed=w.seed)
+    partial_true = [
+        {
+            "principle_id": f"p-part-{i}",
+            "failure_pattern": pat,
+            "applies_if": [pat],
+            "excluded_if": [],
+            "recommended_action": w.action_catalog[i],
+            "observed_symptoms": ["Sample symptom"],
+            "falsified_actions": [],
+        }
+        for i, pat in enumerate(
+            (
+                "concurrency_up=>throughput_up,wait_down",
+                "ttl_expiry=>origin_miss_burst",
+                "dependency_stall=>caller_backlog",
+            )
+        )
+    ]
+    partial_audit = audit_placebo_balance(
+        true_cards=partial_true,
+        placebo_cards=plac,
+        action_catalog=w.action_catalog,
+        world_id=w.world_id,
+        seed=w.seed,
+        law_polarity="normal",
+    )
+    assert partial_audit["balanced"] is False
+    assert partial_audit["mismatch_category"] == "partial_induction_card_count"
+    assert partial_audit["world_id"] == w.world_id
+
+    broken_plac = plac[:2]
+    broken_audit = audit_placebo_balance(
+        true_cards=partial_true,
+        placebo_cards=broken_plac,
+        action_catalog=w.action_catalog,
+    )
+    assert broken_audit["balanced"] is False
+    assert broken_audit["mismatch_category"] == "placebo_construction_error"
+
+
+def test_seal_custody_removes_stale_receipts_on_reused_custody_dir(tmp_path: Path) -> None:
+    """Reusing custody_dir for an aborted run must purge stale receipts from prior runs."""
+
+    bundle_dir = tmp_path / "reused_bundle"
+    full_summary = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal",),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        include_fragility_probe=True,
+        include_adaptation=True,
+        custody_dir=bundle_dir,
+    )
+    assert full_summary["status"] == "OK"
+    rec_dir = bundle_dir / "receipts"
+    stale_names = (
+        "transfer-receipts.jsonl",
+        "fragility-twin-receipts.jsonl",
+        "adaptation-receipts.jsonl",
+    )
+    for name in stale_names:
+        assert (rec_dir / name).exists()
+
+    aborted_summary = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal",),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=MockLLMM5ProposerBackend(inject_malformed=True),
+        max_induction_failure_rate=0.20,
+        custody_dir=bundle_dir,
+    )
+    assert aborted_summary["status"] == "INDUCTION_FAILED_ABORTED"
+    for name in stale_names:
+        assert not (rec_dir / name).exists()
+
+    chk = verify_custody_checksum_manifest(bundle_dir)
+    assert chk["verified"] is True
+    manifest = json.loads((bundle_dir / "CUSTODY_SHA256SUMS.json").read_text(encoding="utf-8"))
+    manifest_files = set(manifest["files"].keys())
+    assert manifest_files == {
+        "gi-v05-pilot-summary.json",
+        "receipts/proposer-setup-receipts.jsonl",
+    }
