@@ -802,3 +802,49 @@ def test_placebo_balance_audits_world_metadata_and_mismatch_category() -> None:
     )
     assert broken_audit["balanced"] is False
     assert broken_audit["mismatch_category"] == "placebo_construction_error"
+
+
+def test_seal_custody_removes_stale_receipts_on_reused_custody_dir(tmp_path: Path) -> None:
+    """Reusing custody_dir for an aborted run must purge stale receipts from prior runs."""
+
+    bundle_dir = tmp_path / "reused_bundle"
+    full_summary = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal",),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        include_fragility_probe=True,
+        include_adaptation=True,
+        custody_dir=bundle_dir,
+    )
+    assert full_summary["status"] == "OK"
+    rec_dir = bundle_dir / "receipts"
+    stale_names = (
+        "transfer-receipts.jsonl",
+        "fragility-twin-receipts.jsonl",
+        "adaptation-receipts.jsonl",
+    )
+    for name in stale_names:
+        assert (rec_dir / name).exists()
+
+    aborted_summary = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal",),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=MockLLMM5ProposerBackend(inject_malformed=True),
+        max_induction_failure_rate=0.20,
+        custody_dir=bundle_dir,
+    )
+    assert aborted_summary["status"] == "INDUCTION_FAILED_ABORTED"
+    for name in stale_names:
+        assert not (rec_dir / name).exists()
+
+    chk = verify_custody_checksum_manifest(bundle_dir)
+    assert chk["verified"] is True
+    manifest = json.loads((bundle_dir / "CUSTODY_SHA256SUMS.json").read_text(encoding="utf-8"))
+    manifest_files = set(manifest["files"].keys())
+    assert manifest_files == {
+        "gi-v05-pilot-summary.json",
+        "receipts/proposer-setup-receipts.jsonl",
+    }

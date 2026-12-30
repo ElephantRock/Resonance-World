@@ -363,7 +363,7 @@ def parse_llm_m5_proposals(
     allowed_set = set(allowed_actions)
     canonical_patterns = set(CANONICAL_PUBLIC_PATTERNS)
     valid: list[dict[str, Any]] = []
-    seen_pairs: set[tuple[str, str]] = set()
+    seen_exact: set[tuple[str, str, int, str]] = set()
     malformed = 0
 
     for item in raw_items:
@@ -480,10 +480,10 @@ def parse_llm_m5_proposals(
                 entry["predicted_pass_prob"] = round(float(p_opt), 6)
 
         entry["filled_by_harness"] = filled_by_harness
-        pair = (pat, act)
-        if pair in seen_pairs:
+        exact_key = (pat, act, ev_seq, src_alias)
+        if exact_key in seen_exact:
             continue
-        seen_pairs.add(pair)
+        seen_exact.add(exact_key)
         valid.append(entry)
 
     return valid, malformed
@@ -776,6 +776,7 @@ def induce_and_validate_m5_with_llm(
     pid_to_predicted_prob: dict[str, float] = {}
     pid_to_filled_by_harness: dict[str, list[str]] = {}
     duplicate_rejected_blocked = 0
+    accepted_pairs: set[tuple[str, str]] = set()
 
     for cand in parsed_proposals:
         pat = str(cand["failure_pattern"])
@@ -796,6 +797,9 @@ def induce_and_validate_m5_with_llm(
                 malformed_reasons.get("g1_grounding_mismatch", 0) + 1
             )
             continue
+        if (pat, act) in accepted_pairs:
+            continue
+        accepted_pairs.add((pat, act))
         canon_act = action_to_canonical.get(act, act) if action_to_canonical else act
         act_cls = ACTION_TO_CLASS.get(canon_act, f"neutral_action:{act}")
         pid = f"p-v05-{len(proposed_ids):04d}"
@@ -984,7 +988,7 @@ def assemble_openai_compat_raw_text(msg: Mapping[str, Any]) -> str:
 
     content = str(msg.get("content") or "")
     reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
-    if reasoning:
+    if reasoning.strip():
         if content.strip():
             return f"<think>{reasoning}</think>\n{content}"
         return f"<think>{reasoning}"

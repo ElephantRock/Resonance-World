@@ -1335,6 +1335,8 @@ def run_gi_v05_pilot_suite(
                 encoding="utf-8",
             )
             receipt_files.append("receipts/transfer-receipts.jsonl")
+        else:
+            (rec_dir / "transfer-receipts.jsonl").unlink(missing_ok=True)
 
         if fragility_rows:
             (rec_dir / "fragility-twin-receipts.jsonl").write_text(
@@ -1342,6 +1344,8 @@ def run_gi_v05_pilot_suite(
                 encoding="utf-8",
             )
             receipt_files.append("receipts/fragility-twin-receipts.jsonl")
+        else:
+            (rec_dir / "fragility-twin-receipts.jsonl").unlink(missing_ok=True)
 
         if adaptation_rows:
             (rec_dir / "adaptation-receipts.jsonl").write_text(
@@ -1349,6 +1353,8 @@ def run_gi_v05_pilot_suite(
                 encoding="utf-8",
             )
             receipt_files.append("receipts/adaptation-receipts.jsonl")
+        else:
+            (rec_dir / "adaptation-receipts.jsonl").unlink(missing_ok=True)
 
         summary_obj["custody_receipt_files"] = receipt_files
         (custody_dir / "gi-v05-pilot-summary.json").write_text(

@@ -20,9 +20,11 @@ from resonance_world.experimental_runtime.gi_v04_transfer import (
 from resonance_world.experimental_runtime.gi_v05_llm_m5 import (
     GI_V05_NEUTRAL_ACTIONS,
     BoundedReasoningTransferBackend,
+    LLMProposalCallResult,
     MockLLMM5ProposerBackend,
     OpenAICompatM5ProposerBackend,
     PrecedentLedgerEntry,
+    assemble_openai_compat_raw_text,
     build_g1_proposer_prompt,
     compute_brier_calibration_summary,
     compute_precedent_digest,
@@ -507,7 +509,7 @@ def test_proposer_hardening_recorded_gemma_and_qwen3_fixtures() -> None:
     assert malf_q4 == 1
     assert reasons_q4 == {"bad_json": 1}
 
-    # 5. Deduplication within the same response + prompt formatting & max_tokens=1536
+    # 5. Exact 4-tuple dedup in parser preserves alternative evidence_seq for G1 grounding
     dup_raw = json.dumps(
         [
             {
@@ -520,6 +522,21 @@ def test_proposer_hardening_recorded_gemma_and_qwen3_fixtures() -> None:
                 "predicted_effect": "origin_miss_burst",
                 "falsifier": [],
                 "hypothesis": "h1",
+                "expected_effect": "e1",
+                "abort_if": [],
+                "predicted_pass_prob": 0.9,
+                "precedent_digest": expected_dig,
+            },
+            {
+                "failure_pattern": "ttl_expiry=>origin_miss_burst",
+                "applies_if": [],
+                "excluded_if": [],
+                "verified_action": "act_delta",
+                "source_alias": "src-765ed05d",
+                "evidence_seq": [8],
+                "predicted_effect": "origin_miss_burst",
+                "falsifier": [],
+                "hypothesis": "h1_exact_dup",
                 "expected_effect": "e1",
                 "abort_if": [],
                 "predicted_pass_prob": 0.9,
@@ -549,8 +566,8 @@ def test_proposer_hardening_recorded_gemma_and_qwen3_fixtures() -> None:
         expected_precedent_digest=expected_dig,
     )
     assert malf_dup == 0
-    assert len(valid_dup) == 1
-    assert valid_dup[0]["evidence_seq"] == 8
+    assert len(valid_dup) == 2
+    assert [p["evidence_seq"] for p in valid_dup] == [8, 10]
 
     world = build_gi_v04_world(seed=20270401, law_polarity="normal")
     ledger = build_neutral_source_ledger(world)
@@ -654,3 +671,126 @@ def test_bounded_reasoning_preserves_reasoning_content_and_flags_truncation(
     assert res_trunc.malformed is True
     assert res_trunc.raw_text == "<think>Still analyzing incident without finishing"
     assert has_unclosed_thinking_tag(res_trunc.raw_text) is True
+
+    # Whitespace-only reasoning_content must not emit an unclosed <think> tag
+    assert (
+        assemble_openai_compat_raw_text({"content": "act_alpha", "reasoning_content": "   \n\t  "})
+        == "act_alpha"
+    )
+    ws_empty = assemble_openai_compat_raw_text({"content": "", "reasoning_content": "   "})
+    assert ws_empty == ""
+    assert has_unclosed_thinking_tag(ws_empty) is False
+
+
+def test_induce_g1_grounding_preserves_grounded_alternative_and_dedups_after_grounding() -> None:
+    """An ungrounded first proposal must not shadow a grounded second proposal for the same pair."""
+
+    world = build_gi_v04_world(seed=20270401, law_polarity="normal")
+    ledger = build_neutral_source_ledger(world)
+    g1 = [r for r in ledger if r.generation == 1]
+    bad_seq = next(r.seq for r in g1 if not r.succeeded)
+    # Derive an active canonical pattern from MockLLMM5ProposerBackend on this ledger
+    ref_book, _ = induce_and_validate_m5_with_llm(
+        ledger,
+        proposer_backend=MockLLMM5ProposerBackend(),
+        seed=20270401,
+    )
+    from resonance_world.experimental_runtime.gi_v05_llm_m5 import ACTION_TO_CLASS
+
+    pat = ""
+    matching_succs = []
+    ref_actives = [p for p in ref_book.principles if p.status == "active"]
+    for ref_active in ref_actives:
+        cands = [
+            r
+            for r in g1
+            if r.succeeded and ACTION_TO_CLASS.get(r.chosen_action) == ref_active.action_class
+        ]
+        if len(cands) >= 2:
+            pat = ref_active.failure_pattern
+            matching_succs = cands
+            break
+    if not matching_succs:
+        ref_active = ref_actives[0]
+        pat = ref_active.failure_pattern
+        matching_succs = [
+            r
+            for r in g1
+            if r.succeeded and ACTION_TO_CLASS.get(r.chosen_action) == ref_active.action_class
+        ]
+    assert len(matching_succs) >= 1
+    good1 = matching_succs[0]
+    good2 = matching_succs[1] if len(matching_succs) >= 2 else matching_succs[0]
+    act = good1.chosen_action
+    expected_dig = compute_precedent_digest(())
+
+    class _MultiCandProposer:
+        model_id = "multi-cand-mock"
+
+        def propose(self, *, prompt: str, seed: int) -> LLMProposalCallResult:
+            del prompt, seed
+            proposals = [
+                {
+                    "failure_pattern": pat,
+                    "applies_if": [pat],
+                    "excluded_if": [],
+                    "verified_action": act,
+                    "source_alias": good1.service_alias,
+                    "evidence_seq": bad_seq,
+                    "predicted_effect": "target_effect",
+                    "falsifier": ["recurs"],
+                    "hypothesis": "bad first",
+                    "expected_effect": "target_effect",
+                    "abort_if": ["recurs"],
+                    "predicted_pass_prob": 0.85,
+                    "precedent_digest": expected_dig,
+                },
+                {
+                    "failure_pattern": pat,
+                    "applies_if": [pat],
+                    "excluded_if": [],
+                    "verified_action": act,
+                    "source_alias": good1.service_alias,
+                    "evidence_seq": good1.seq,
+                    "predicted_effect": "target_effect",
+                    "falsifier": ["recurs"],
+                    "hypothesis": "grounded second",
+                    "expected_effect": "target_effect",
+                    "abort_if": ["recurs"],
+                    "predicted_pass_prob": 0.85,
+                    "precedent_digest": expected_dig,
+                },
+                {
+                    "failure_pattern": pat,
+                    "applies_if": [pat],
+                    "excluded_if": [],
+                    "verified_action": act,
+                    "source_alias": good2.service_alias,
+                    "evidence_seq": good2.seq,
+                    "predicted_effect": "target_effect",
+                    "falsifier": ["recurs"],
+                    "hypothesis": "grounded third duplicate",
+                    "expected_effect": "target_effect",
+                    "abort_if": ["recurs"],
+                    "predicted_pass_prob": 0.85,
+                    "precedent_digest": expected_dig,
+                },
+            ]
+            return LLMProposalCallResult(
+                raw_text=json.dumps({"proposals": proposals}),
+                model_id=self.model_id,
+                input_tokens=100,
+                output_tokens=120,
+                latency_ms=5.0,
+            )
+
+    book, cost = induce_and_validate_m5_with_llm(
+        ledger,
+        proposer_backend=_MultiCandProposer(),
+        require_calibration_fields=True,
+        seed=20270401,
+    )
+    assert cost["setup_malformed_reasons"].get("g1_grounding_mismatch", 0) == 1
+    assert cost["proposed_count"] == 1
+    assert cost["active_count"] == 1
+    assert len([p for p in book.principles if p.status == "active"]) == 1
