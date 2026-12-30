@@ -684,3 +684,121 @@ def test_gi_v05_induction_failed_partial_world_exclusion() -> None:
     contrasts = summary["transfer_by_reasoning_budget"]["rb0"]["contrasts_g2"]
     assert contrasts["excluded_induction_failed_worlds"] == sc["induction_failed_world_ids"]
     assert contrasts["beats_placebo_g2"] is True
+
+    # Verify clean denominator consistency (clean_tokens_per_decision vs all_cases)
+    rb0 = summary["transfer_by_reasoning_budget"]["rb0"]
+    a9 = rb0["arms"]["A9_LLM_INDUCED_M5"]
+    rh = rb0["arms"]["RAW_HISTORY_LLM"]
+    be = rb0["breakeven_tokens_c_over_s_vs_raw_history"]
+    assert a9["clean_tokens_per_decision"] > a9["tokens_per_decision"]
+    assert be["marginal_cost"] == a9["clean_tokens_per_decision"]
+    assert be["baseline_marginal_cost"] == rh["clean_tokens_per_decision"]
+    assert be["setup_cost_C"] == float(sc["setup_total_tokens"])
+    assert be["setup_cost_includes_excluded_worlds"] is True
+
+
+def test_breakeven_rejects_degenerate_collapsed_arms_and_counts_truncated_thinking() -> None:
+    """Breakeven guard must refuse positive_savings when arms collapse with truncated thinking."""
+
+    class _TruncatedThinkingExecutor:
+        model_id = "collapsed-think-mock"
+
+        def complete(
+            self,
+            *,
+            prompt: str,
+            allowed_actions: Sequence[str],
+            seed: int,
+        ) -> LLMCallResult:
+            del allowed_actions, seed
+            return LLMCallResult(
+                action=None,
+                raw_text="<think>ran out of tokens mid thought",
+                model_id=self.model_id,
+                input_tokens=max(1, len(prompt) // 4),
+                output_tokens=160,
+                latency_ms=5.0,
+                malformed=True,
+            )
+
+    summary = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal",),
+        action_mode="neutral",
+        reasoning_budgets=(128,),
+        executor_backend=_TruncatedThinkingExecutor(),
+        include_fragility_probe=False,
+        include_adaptation=False,
+    )
+    rb128 = summary["transfer_by_reasoning_budget"]["rb128"]
+    assert rb128["truncated_thinking_count"] == 4 * 14
+    assert rb128["arms"]["A9_LLM_INDUCED_M5"]["malformed_rate"] == 1.0
+    assert rb128["arms"]["RAW_HISTORY_LLM"]["malformed_rate"] == 1.0
+    be = rb128["breakeven_tokens_c_over_s_vs_raw_history"]
+    assert be["status"] == "invalid_degenerate_arm"
+    assert be["break_even_decisions"] is None
+    assert "a9_malformed_rate_exceeded" in be["invalidation_reasons"]
+    assert "raw_history_malformed_rate_exceeded" in be["invalidation_reasons"]
+    assert "a9_g2_pair_rate_zero" in be["invalidation_reasons"]
+    assert "a9_failed_to_beat_placebo_g2" in be["invalidation_reasons"]
+
+
+def test_placebo_balance_audits_world_metadata_and_mismatch_category() -> None:
+    """placebo_balance_audits carries world_id and distinguishes partial induction from bugs."""
+
+    full_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        include_fragility_probe=False,
+        include_adaptation=False,
+    )
+    assert full_sum["placebo_balance_all_passed"] is True
+    for audit in full_sum["placebo_balance_audits"]:
+        assert audit["balanced"] is True
+        assert audit["mismatch_category"] == "none"
+        assert audit["world_id"].startswith("w05-20270401-")
+        assert audit["seed"] == 20270401
+        assert audit["law_polarity"] in ("normal", "inverted")
+
+    w = build_gi_v05_world(seed=20270401, law_polarity="normal", action_mode="neutral")
+    plac = build_placebo_cross_domain_m5_cards(action_catalog=w.action_catalog, seed=w.seed)
+    partial_true = [
+        {
+            "principle_id": f"p-part-{i}",
+            "failure_pattern": pat,
+            "applies_if": [pat],
+            "excluded_if": [],
+            "recommended_action": w.action_catalog[i],
+            "observed_symptoms": ["Sample symptom"],
+            "falsified_actions": [],
+        }
+        for i, pat in enumerate(
+            (
+                "concurrency_up=>throughput_up,wait_down",
+                "ttl_expiry=>origin_miss_burst",
+                "dependency_stall=>caller_backlog",
+            )
+        )
+    ]
+    partial_audit = audit_placebo_balance(
+        true_cards=partial_true,
+        placebo_cards=plac,
+        action_catalog=w.action_catalog,
+        world_id=w.world_id,
+        seed=w.seed,
+        law_polarity="normal",
+    )
+    assert partial_audit["balanced"] is False
+    assert partial_audit["mismatch_category"] == "partial_induction_card_count"
+    assert partial_audit["world_id"] == w.world_id
+
+    broken_plac = plac[:2]
+    broken_audit = audit_placebo_balance(
+        true_cards=partial_true,
+        placebo_cards=broken_plac,
+        action_catalog=w.action_catalog,
+    )
+    assert broken_audit["balanced"] is False
+    assert broken_audit["mismatch_category"] == "placebo_construction_error"

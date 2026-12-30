@@ -26,6 +26,7 @@ from resonance_world.experimental_runtime.gi_v05_llm_m5 import (
     build_g1_proposer_prompt,
     compute_brier_calibration_summary,
     compute_precedent_digest,
+    has_unclosed_thinking_tag,
     induce_and_validate_m5_with_llm,
     parse_llm_m5_proposals,
     parse_v05_action,
@@ -569,3 +570,87 @@ def test_proposer_hardening_recorded_gemma_and_qwen3_fixtures() -> None:
         model_id="qwen3-14b",
     )
     assert oai_prop.max_tokens == 1536
+
+
+def test_bounded_reasoning_preserves_reasoning_content_and_flags_truncation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenAI-compat reasoning_content is preserved in raw_text and truncated think is malformed."""
+
+    import urllib.request
+
+    responses = iter(
+        [
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "act_alpha",
+                            "reasoning_content": "Check telemetry pattern -> choose act_alpha.",
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 24},
+            },
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "reasoning_content": "Still analyzing incident without finishing",
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 160},
+            },
+        ]
+    )
+    captured_payloads: list[dict[str, object]] = []
+
+    class _FakeResp:
+        def __init__(self, body: dict[str, object]) -> None:
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 10.0) -> _FakeResp:
+        del timeout
+        captured_payloads.append(json.loads(req.data.decode("utf-8")))  # type: ignore[union-attr]
+        return _FakeResp(next(responses))
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    oai = OpenAICompatTransferBackend(
+        endpoint="http" + "://127.0.0.1:9999/v1/chat/completions", model_id="qwen3-14b"
+    )
+    rb0_wrap = BoundedReasoningTransferBackend(base_backend=oai, reasoning_budget_tokens=0)
+    rb128_wrap = BoundedReasoningTransferBackend(base_backend=oai, reasoning_budget_tokens=128)
+    p0 = rb0_wrap.build_effective_request_payload(prompt="Action:", seed=1)
+    assert p0["messages"][0]["content"] == "Action:"
+
+    res_ok = rb128_wrap.complete(
+        prompt="Action:", allowed_actions=GI_V05_NEUTRAL_ACTIONS, seed=1
+    )
+    assert res_ok.action == "act_alpha"
+    assert res_ok.malformed is False
+    assert res_ok.raw_text == (
+        "<think>Check telemetry pattern -> choose act_alpha.</think>\nact_alpha"
+    )
+    assert has_unclosed_thinking_tag(res_ok.raw_text) is False
+    sent_msgs = captured_payloads[0]["messages"]
+    assert "<= 128 tokens" in str(sent_msgs[0]["content"])  # type: ignore[index]
+
+    res_trunc = rb128_wrap.complete(
+        prompt="Action:", allowed_actions=GI_V05_NEUTRAL_ACTIONS, seed=1
+    )
+    assert res_trunc.action is None
+    assert res_trunc.malformed is True
+    assert res_trunc.raw_text == "<think>Still analyzing incident without finishing"
+    assert has_unclosed_thinking_tag(res_trunc.raw_text) is True

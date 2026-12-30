@@ -964,6 +964,33 @@ _V05_NEGATION_TOKENS: tuple[str, ...] = (
 )
 
 
+def has_unclosed_thinking_tag(raw_text: str) -> bool:
+    """Return True when ``raw_text`` contains an unclosed ``<think>`` tag."""
+
+    without_closed = _V05_THINK_CLOSED_RE.sub("", raw_text)
+    return "<think>" in without_closed.lower()
+
+
+def assemble_openai_compat_raw_text(msg: Mapping[str, Any]) -> str:
+    """Reconstruct ``raw_text`` preserving ``reasoning_content`` / ``reasoning`` fields.
+
+    OpenAI-compatible local servers (e.g. LM Studio with Qwen3) often separate
+    chain-of-thought into ``message.reasoning_content`` and leave ``content``
+    empty when ``max_tokens`` is exhausted mid-thought. Preserving reasoning
+    inside ``<think>...</think>`` (or unclosed ``<think>...`` on truncation)
+    keeps full custody telemetry and ensures ``parse_v05_action`` flags
+    truncated thinking strictly as ``malformed=True``.
+    """
+
+    content = str(msg.get("content") or "")
+    reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+    if reasoning:
+        if content.strip():
+            return f"<think>{reasoning}</think>\n{content}"
+        return f"<think>{reasoning}"
+    return content
+
+
 def parse_v05_action(
     raw_text: str,
     allowed_actions: Sequence[str] = GI_V04_ACTIONS,
@@ -1005,6 +1032,9 @@ class BoundedReasoningTransferBackend:
       ``reasoning_effort``, ``chat_template_kwargs``) to ``OpenAICompatTransferBackend``
       and to any custom backend accepting ``complete_with_budget_options`` or a
       ``request_options`` parameter.
+    - Reconstructs ``reasoning_content`` / ``reasoning`` fields from OpenAI-compat
+      responses into ``<think>`` tags so thinking traces and mid-thought truncations
+      are preserved verbatim in custody receipts.
     - Parses responses via strict ``parse_v05_action`` (rejecting unclosed ``<think>``
       blocks, prohibitions, and partial identifier matches).
     - Tracks ``reasoning_budget_tokens`` and ``last_request_options`` cleanly.
@@ -1015,12 +1045,16 @@ class BoundedReasoningTransferBackend:
         *,
         base_backend: GIV04LLMBackend,
         reasoning_budget_tokens: int = 0,
+        reasoning_headroom_tokens: int = 32,
         simulate_reasoning_tokens: bool = False,
     ) -> None:
         if reasoning_budget_tokens < 0:
             raise ValueError("reasoning_budget_tokens must be >= 0")
+        if reasoning_headroom_tokens < 0:
+            raise ValueError("reasoning_headroom_tokens must be >= 0")
         self._base = base_backend
         self.reasoning_budget_tokens = reasoning_budget_tokens
+        self.reasoning_headroom_tokens = reasoning_headroom_tokens
         self._simulate_reasoning_tokens = simulate_reasoning_tokens
         self.model_id = f"{base_backend.model_id}:rb{reasoning_budget_tokens}"
         self.last_request_options: dict[str, Any] = self.build_budget_request_options()
@@ -1035,7 +1069,7 @@ class BoundedReasoningTransferBackend:
                 "chat_template_kwargs": {"enable_thinking": False},
             }
         return {
-            "max_tokens": self.reasoning_budget_tokens + 32,
+            "max_tokens": self.reasoning_budget_tokens + self.reasoning_headroom_tokens,
             "chat_template_kwargs": {"enable_thinking": True},
         }
 
@@ -1052,6 +1086,15 @@ class BoundedReasoningTransferBackend:
                 "temperature": 0.0,
                 "seed": seed,
             }
+        if self.reasoning_budget_tokens > 0 and isinstance(payload.get("messages"), list):
+            msgs = [dict(m) for m in payload["messages"]]
+            if msgs and isinstance(msgs[-1].get("content"), str):
+                msgs[-1]["content"] = (
+                    f"{msgs[-1]['content']}\n\n"
+                    f"[Keep internal thinking concise (<= {self.reasoning_budget_tokens} tokens) "
+                    "and end with a single allowed action name.]"
+                )
+            payload["messages"] = msgs
         payload.pop("reasoning_effort", None)
         payload.update(opts)
         return payload
@@ -1079,7 +1122,7 @@ class BoundedReasoningTransferBackend:
                 body = json.loads(resp.read().decode("utf-8"))
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             msg = body["choices"][0]["message"]
-            raw_text = str(msg.get("content") or "")
+            raw_text = assemble_openai_compat_raw_text(msg)
             usage = body.get("usage", {})
             action, malformed = parse_v05_action(raw_text, allowed_actions)
             return LLMCallResult(

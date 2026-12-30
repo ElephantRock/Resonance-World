@@ -76,6 +76,7 @@ from resonance_world.experimental_runtime.gi_v05_llm_m5 import (
     BoundedReasoningTransferBackend,
     M5ProposerBackend,
     MockLLMM5ProposerBackend,
+    has_unclosed_thinking_tag,
     induce_and_validate_m5_with_llm,
     parse_v05_action,
 )
@@ -409,6 +410,9 @@ def audit_placebo_balance(
     true_cards: Sequence[Mapping[str, Any]],
     placebo_cards: Sequence[Mapping[str, Any]],
     action_catalog: Sequence[str],
+    world_id: str | None = None,
+    seed: int | None = None,
+    law_polarity: str | None = None,
 ) -> dict[str, Any]:
     """Verify placebo cards match true M5 in count, action balance, length, and disjointness."""
 
@@ -445,8 +449,23 @@ def audit_placebo_balance(
     if true_len > 0 and not (0.65 <= ratio <= 1.35):
         mismatches.append(f"placebo card length ratio {ratio} outside [0.65, 1.35]")
 
-    return {
+    placebo_construction_valid = (
+        len(placebo_cards) == len(action_catalog)
+        and plac_acts == set(action_catalog)
+        and all(cnt == 1 for cnt in plac_action_counts.values())
+        and not overlap
+        and not (plac_pats & set(CANONICAL_PUBLIC_PATTERNS))
+    )
+    if not mismatches:
+        mismatch_category = "none"
+    elif placebo_construction_valid and len(true_cards) < len(action_catalog):
+        mismatch_category = "partial_induction_card_count"
+    else:
+        mismatch_category = "placebo_construction_error"
+
+    result: dict[str, Any] = {
         "balanced": len(mismatches) == 0,
+        "mismatch_category": mismatch_category,
         "true_card_count": len(true_cards),
         "placebo_card_count": len(placebo_cards),
         "true_action_counts": dict(sorted(true_action_counts.items())),
@@ -456,6 +475,13 @@ def audit_placebo_balance(
         "length_ratio": ratio,
         "mismatches": mismatches,
     }
+    if world_id is not None:
+        result["world_id"] = world_id
+    if seed is not None:
+        result["seed"] = seed
+    if law_polarity is not None:
+        result["law_polarity"] = law_polarity
+    return result
 
 
 def build_v05_transfer_prompt(
@@ -1160,6 +1186,7 @@ def run_gi_v05_pilot_suite(
     include_adaptation: bool = True,
     falsification_threshold: int = 2,
     max_induction_failure_rate: float = 0.20,
+    max_breakeven_malformed_rate: float = 0.10,
     custody_dir: Path | None = None,
     claim_status: str = "gi_v05_offline_prototype_only",
 ) -> dict[str, Any]:
@@ -1229,6 +1256,9 @@ def run_gi_v05_pilot_suite(
                     true_cards=cards,
                     placebo_cards=plac,
                     action_catalog=w.action_catalog,
+                    world_id=w.world_id,
+                    seed=seed,
+                    law_polarity=pol,
                 )
             )
 
@@ -1505,17 +1535,33 @@ def run_gi_v05_pilot_suite(
 
         arm_summaries: dict[str, Any] = {}
         clean_arm_scores: dict[str, dict[str, Any]] = {}
+        clean_tok_per_dec_by_arm: dict[str, float] = {}
+        clean_malformed_rate_by_arm: dict[str, float] = {}
+        truncated_thinking_count = 0
         for arm_id in GI_V05_TRANSFER_ARMS:
             sc_all = _score_arm_receipts(arm_recs[arm_id])
-            sc_clean = (
-                _score_arm_receipts(arm_clean_recs[arm_id]) if arm_clean_recs[arm_id] else sc_all
-            )
+            clean_rows = arm_clean_recs[arm_id] if arm_clean_recs[arm_id] else arm_recs[arm_id]
+            sc_clean = _score_arm_receipts(clean_rows)
             clean_arm_scores[arm_id] = sc_clean
             sc_stable = (
                 _score_arm_receipts(arm_stable_recs[arm_id]) if arm_stable_recs[arm_id] else {}
             )
             n_dec = sc_all["decisions_total"]
             tok_per_dec = arm_tokens[arm_id] / n_dec if n_dec else 0.0
+            malf_all = sum(int(bool(r["malformed"])) for r in arm_recs[arm_id])
+            malf_rate = round(malf_all / n_dec, 6) if n_dec else 0.0
+            clean_tok_sum = sum(
+                int(r["input_tokens"]) + int(r["output_tokens"]) for r in clean_rows
+            )
+            clean_tok_per_dec = clean_tok_sum / len(clean_rows) if clean_rows else 0.0
+            clean_tok_per_dec_by_arm[arm_id] = round(clean_tok_per_dec, 4)
+            clean_malf_cnt = sum(int(bool(r["malformed"])) for r in clean_rows)
+            clean_malformed_rate_by_arm[arm_id] = (
+                round(clean_malf_cnt / len(clean_rows), 6) if clean_rows else 0.0
+            )
+            truncated_thinking_count += sum(
+                int(has_unclosed_thinking_tag(str(r["raw_text"]))) for r in arm_recs[arm_id]
+            )
             frag_rate = (
                 round(arm_flips[arm_id] / arm_total_probes[arm_id], 4)
                 if arm_total_probes[arm_id]
@@ -1528,10 +1574,12 @@ def run_gi_v05_pilot_suite(
                     "decision_rate": sc_stable.get("decision_rate", 0.0),
                     "g2_decision_rate": sc_stable.get("g2_decision_rate", 0.0),
                 },
+                "malformed_rate": malf_rate,
                 "fragility_rate": frag_rate,
                 "fragility_flips": arm_flips[arm_id],
                 "total_tokens": arm_tokens[arm_id],
                 "tokens_per_decision": round(tok_per_dec, 4),
+                "clean_tokens_per_decision": clean_tok_per_dec_by_arm[arm_id],
                 "successes_per_1k_output_tokens": (
                     round(1000.0 * sc_all["decisions_correct"] / arm_out_tokens[arm_id], 2)
                     if arm_out_tokens[arm_id]
@@ -1542,16 +1590,47 @@ def run_gi_v05_pilot_suite(
         a9_sc = clean_arm_scores["A9_LLM_INDUCED_M5"]
         rh_sc = clean_arm_scores["RAW_HISTORY_LLM"]
         pl_sc = clean_arm_scores["PLACEBO_CROSS_DOMAIN_M5"]
-        be_vs_rh = compute_economic_breakeven(
-            setup_cost_c=float(c_tokens_total),
-            arm_marginal_cost=float(arm_summaries["A9_LLM_INDUCED_M5"]["tokens_per_decision"]),
-            baseline_marginal_cost=float(arm_summaries["RAW_HISTORY_LLM"]["tokens_per_decision"]),
-            arm_accuracy=float(a9_sc["decision_rate"]),
-            baseline_accuracy=float(rh_sc["decision_rate"]),
+        beats_placebo_g2 = float(a9_sc["g2_pair_rate"]) > float(pl_sc["g2_pair_rate"])
+        be_vs_rh = dict(
+            compute_economic_breakeven(
+                setup_cost_c=float(c_tokens_total),
+                arm_marginal_cost=float(clean_tok_per_dec_by_arm["A9_LLM_INDUCED_M5"]),
+                baseline_marginal_cost=float(clean_tok_per_dec_by_arm["RAW_HISTORY_LLM"]),
+                arm_accuracy=float(a9_sc["decision_rate"]),
+                baseline_accuracy=float(rh_sc["decision_rate"]),
+            )
         )
+        be_vs_rh["setup_cost_includes_excluded_worlds"] = bool(induction_failed_world_ids)
+        invalidation_reasons: list[str] = []
+        a9_malf_rate = clean_malformed_rate_by_arm["A9_LLM_INDUCED_M5"]
+        rh_malf_rate = clean_malformed_rate_by_arm["RAW_HISTORY_LLM"]
+        if a9_malf_rate > float(max_breakeven_malformed_rate):
+            invalidation_reasons.append("a9_malformed_rate_exceeded")
+        if rh_malf_rate > float(max_breakeven_malformed_rate):
+            invalidation_reasons.append("raw_history_malformed_rate_exceeded")
+        if float(a9_sc["g2_pair_rate"]) <= 0.0:
+            invalidation_reasons.append("a9_g2_pair_rate_zero")
+        if not beats_placebo_g2:
+            invalidation_reasons.append("a9_failed_to_beat_placebo_g2")
+        if float(a9_sc["g2_pair_rate"]) < float(rh_sc["g2_pair_rate"]):
+            invalidation_reasons.append("a9_g2_pair_below_raw_history")
+        if invalidation_reasons:
+            be_vs_rh["break_even_decisions"] = None
+            degenerate_set = {
+                "a9_malformed_rate_exceeded",
+                "raw_history_malformed_rate_exceeded",
+                "a9_g2_pair_rate_zero",
+                "a9_failed_to_beat_placebo_g2",
+            }
+            if any(reason in degenerate_set for reason in invalidation_reasons):
+                be_vs_rh["status"] = "invalid_degenerate_arm"
+            else:
+                be_vs_rh["status"] = "lower_quality_than_baseline"
+        be_vs_rh["invalidation_reasons"] = invalidation_reasons
         rb_results[f"rb{int(rb)}"] = {
             "reasoning_budget_tokens": int(rb),
             "applied_request_options": wrapped.build_budget_request_options(),
+            "truncated_thinking_count": truncated_thinking_count,
             "arms": arm_summaries,
             "contrasts_g2": {
                 "delta_a9_minus_raw_history": round(
@@ -1560,7 +1639,7 @@ def run_gi_v05_pilot_suite(
                 "delta_a9_minus_placebo": round(
                     float(a9_sc["g2_pair_rate"]) - float(pl_sc["g2_pair_rate"]), 6
                 ),
-                "beats_placebo_g2": float(a9_sc["g2_pair_rate"]) > float(pl_sc["g2_pair_rate"]),
+                "beats_placebo_g2": beats_placebo_g2,
                 "excluded_induction_failed_worlds": induction_failed_world_ids,
             },
             "breakeven_tokens_c_over_s_vs_raw_history": be_vs_rh,
