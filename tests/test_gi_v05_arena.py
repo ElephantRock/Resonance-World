@@ -961,3 +961,63 @@ def test_deterministic_ceiling_arm_c_and_frozen_m5_books_fail_closed_swap(
                 include_fragility_probe=False,
                 include_adaptation=False,
             )
+
+    # Codex P2 regression: unblinded frozen book must fail-closed under default blinded load,
+    # and succeed only when blind_order_and_refs=False is explicitly requested.
+    unblind_dir = tmp_path / "unblind_arm_c"
+    unblind_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=DeterministicCeilingM5ProposerBackend(),
+        blind_order_and_refs=False,
+        include_fragility_probe=False,
+        include_adaptation=False,
+        custody_dir=unblind_dir,
+    )
+    assert unblind_sum["blind_order_and_refs"] is False
+    unblind_frozen = unblind_dir / "frozen-m5-books.json"
+
+    with pytest.raises(ValueError, match="blind_order_and_refs"):
+        run_gi_v05_pilot_suite(
+            seeds=(20270401,),
+            polarities=("normal", "inverted"),
+            action_mode="neutral",
+            reasoning_budgets=(0,),
+            frozen_m5_books_path=unblind_frozen,
+            include_fragility_probe=False,
+            include_adaptation=False,
+        )
+
+    missing_blind_doc = json.loads(unblind_frozen.read_text(encoding="utf-8"))
+    missing_blind_doc.pop("blind_order_and_refs", None)
+    missing_blind_path = tmp_path / "missing_blind.json"
+    missing_blind_path.write_text(json.dumps(missing_blind_doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="blind_order_and_refs"):
+        run_gi_v05_pilot_suite(
+            seeds=(20270401,),
+            polarities=("normal", "inverted"),
+            action_mode="neutral",
+            reasoning_budgets=(0,),
+            frozen_m5_books_path=missing_blind_path,
+            include_fragility_probe=False,
+            include_adaptation=False,
+        )
+
+    unblind_swap_dir = tmp_path / "unblind_swap"
+    unblind_swap_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        blind_order_and_refs=False,
+        frozen_m5_books_path=unblind_frozen,
+        include_fragility_probe=False,
+        include_adaptation=False,
+        custody_dir=unblind_swap_dir,
+    )
+    assert unblind_swap_sum["status"] == "OK"
+    assert unblind_swap_sum["blind_order_and_refs"] is False
+    reexported = json.loads((unblind_swap_dir / "frozen-m5-books.json").read_text(encoding="utf-8"))
+    assert reexported["blind_order_and_refs"] is False

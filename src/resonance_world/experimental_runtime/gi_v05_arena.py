@@ -1228,6 +1228,17 @@ def run_gi_v05_pilot_suite(
             raise ValueError(
                 f"Invalid frozen M5 books payload in {book_path}: missing 'books' mapping"
             )
+        loaded_blind = loaded_doc.get("blind_order_and_refs")
+        if not isinstance(loaded_blind, bool):
+            raise ValueError(
+                f"Invalid frozen M5 books payload in {book_path}: "
+                "missing boolean 'blind_order_and_refs'"
+            )
+        if loaded_blind != bool(blind_order_and_refs):
+            raise ValueError(
+                f"Frozen M5 book blind_order_and_refs mismatch in {book_path}: "
+                f"book={loaded_blind!r} != requested={bool(blind_order_and_refs)!r}"
+            )
         loaded_books_map = loaded_doc["books"]
         m5_book_source = "loaded_frozen_books"
         setup_cost_inherited_from_book = 0
