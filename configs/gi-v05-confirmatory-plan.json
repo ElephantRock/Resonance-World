@@ -1,0 +1,149 @@
+{
+  "schema": "rw-gi-v0.5-confirmatory-plan-v1",
+  "plan_id": "gi-v05-track-a",
+  "status": "draft_offline_only",
+  "planned_seed_count": 40,
+  "governance_contract": "docs/mechanism-governance-v0.1.md",
+  "design": "docs/gi-v05-design-spec.md#8-confirmatory-track-a",
+  "sizing_script": "scripts/plan_gi_v05_confirmatory.py",
+  "holdout": {
+    "seeds": [],
+    "excluded_ranges_inclusive": [[20270401, 20270499], [20270501, 20270503], [20270600, 20270613]],
+    "selection": "Check prior use, draw fresh seeds equally across four law indices (4 x 10 = 40) and pin before execution.",
+    "s8_candidate_only": 20270799,
+    "s8_per_model": {"prompts": 12, "independent_repeats": 5}
+  },
+  "executor": {
+    "Q": "qwen3-14b",
+    "G": "gemma-4-12b-it",
+    "reasoning_budget_tokens": 0,
+    "action_mode": "neutral",
+    "temperature": 0,
+    "max_tokens": 64
+  },
+  "arms": {
+    "A": "Q fast induction on Q",
+    "B": "Q thinking induction on Q",
+    "C": "deterministic ceiling on Q with normalized exclusions",
+    "Dq": "RAW_HISTORY_LLM on Q",
+    "Eq": "PLACEBO_CROSS_DOMAIN_M5 on Q",
+    "Y": "frozen B on G",
+    "Dg": "RAW_HISTORY_LLM on G",
+    "Eg": "PLACEBO_CROSS_DOMAIN_M5 on G",
+    "Y_noex": "frozen B on G without exemplars"
+  },
+  "secondary": [
+    "B and Y fragility twins",
+    "G fast book on G and Q to complete the 2x2",
+    "C above A",
+    "latency break-even",
+    "mirror-collapsed G2"
+  ],
+  "adaptation": "deferred",
+  "controls": {
+    "proposer_max_tokens": 4096,
+    "blind_order_and_refs": true,
+    "canonicalize_v05_cards_for_display": true,
+    "expected_books_sha256_required": true,
+    "verify_transfer_determinism": true,
+    "max_executor_malformed_rate_each": 0.05,
+    "min_B_stop_rate": 0.95,
+    "max_B_empty_book_rate": 0.05,
+    "min_Y_noex_observed": 0.85,
+    "raw_brier": "Require lower raw Brier for B than A. Report coverage and block missing calibration on either arm."
+  },
+  "decisions_per_book": 14,
+  "economic_gate": "For B and Y separately require positive mean net tokens per book at the fixed horizon and no observed G2 decline versus the same executor's D. Charge every setup once per deployment.",
+  "statistical_contract": {
+    "estimand": "Equal-weight mean of paired seed differences in active roles or G2 both-correct pair fractions.",
+    "experimental_unit": "Independent seed, two polarities together",
+    "outcome_type": "Eight role slots and eight G2 pairs per seed, two per axis",
+    "paired_or_unpaired_structure": "Paired on identical seeds, polarities, targets and evidence",
+    "hypothesis_direction": "one-sided greater than null",
+    "alpha": 0.05,
+    "multiplicity_family": "Maximum component p within each required conjunction, then Holm across the three primary gates (Option A)",
+    "planned_test": "Fixed product test on independent bounded seed differences, including ties",
+    "stake": 0.9,
+    "confidence_interval_method": "Invert the same test for marginal 95% lower bounds, report Holm-adjusted decisions separately.",
+    "sample_size_justification": "Option A selects planned_seed_count = 40 above design candidate_n = 28 to secure high joint power under partial_20 and cluster_stress with balanced 4 x 10 law-index allocation.",
+    "target_power": 0.8,
+    "minimum_analyzable_n": "All 40 seeds of the final frozen size. No holdout until freeze.",
+    "expected_information_structure": "Joint matched seed profiles with shared books, tied complete roles, partial loss and whole-book failure sensitivity.",
+    "SESOI_or_materiality_gate": "minimum fields are observed floors. Negative null values are non-inferiority boundaries.",
+    "SESOI_type": "conventional",
+    "SESOI_provenance": "Prospective Track A advancement criteria from the blinded pilot review. Fourteen uses match the pilot decisions per effective book.",
+    "stopping_rule": "Fixed horizon. No peeking, extension or outcome-dependent retries.",
+    "missing_or_incomplete_run_policy": "Zero credit for malformed replies and failed effective books on their dependent arms. Preserve D and E. Missing receipts block evaluation.",
+    "replication_requirement": "Within-executor controls, disjoint S8, primary and secondary custody, independent archive rescore with acceptor_id != proposer_id."
+  },
+  "gates": {
+    "induce": {
+      "B_roles-A_roles": {"null": 0, "minimum": 0.25},
+      "B-A": {"null": 0, "minimum": 0.15}
+    },
+    "value": {
+      "B-Dq": {"null": 0, "minimum": 0.20},
+      "B-Eq": {"null": 0, "minimum": 0.25}
+    },
+    "portable": {
+      "Y-Eg": {"null": 0, "minimum": 0.50},
+      "Y-Dg": {"null": -0.05}
+    }
+  },
+  "diagnostic_ceiling": {
+    "consumes_primary_alpha": false,
+    "mandatory_report": true,
+    "comparisons": {
+      "B_roles-C_roles": {"reference_margin": -0.05},
+      "B-C": {"reference_margin": -0.075},
+      "C-A": {"reference_margin": 0.0}
+    },
+    "report_fields": [
+      "marginal_95_lcb",
+      "content_agreement_rate",
+      "prompt_digest_agreement_rate",
+      "effective_payload_digest_agreement_rate",
+      "c_above_a_g2"
+    ]
+  },
+  "sizing": {
+    "rng_seed": 51037,
+    "replicates": 4000,
+    "grid": [16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 96, 128],
+    "mc_error_probability": 0.05,
+    "scenarios": {
+      "proxy_only": {"proxy1": 1, "proxy2": 1, "proxy3": 1},
+      "design": {"proxy1": 3, "proxy2": 3, "proxy3": 3, "partial": 1},
+      "partial_20": {"proxy1": 8, "proxy2": 8, "proxy3": 8, "partial": 6},
+      "cluster_stress": {"proxy1": 27, "proxy2": 27, "proxy3": 27, "partial": 17, "empty": 2}
+    },
+    "profile_units": "Arm counts out of eight. Each book gives setup tokens, Q and G marginal token savings per decision. Brier delta is A minus B. No model calls.",
+    "profiles": {
+      "proxy1": {
+        "A_roles": 2, "B_roles": 8, "C_roles": 8, "A": 2, "B": 6, "C": 6, "Dq": 1, "Eq": 2,
+        "Y": 8, "Dg": 7, "Eg": 0, "Y_noex": 8, "brier_delta": 0.45535, "empty_books": 0,
+        "books": [[3536, 1340, 1394], [3554, 1340, 1394]]
+      },
+      "proxy2": {
+        "A_roles": 3, "B_roles": 8, "C_roles": 8, "A": 4, "B": 3, "C": 3, "Dq": 0, "Eq": 0,
+        "Y": 8, "Dg": 6, "Eg": 0, "Y_noex": 8, "brier_delta": 0.3910125, "empty_books": 0,
+        "books": [[3352, 1346, 1387], [4562, 1346, 1387]]
+      },
+      "proxy3": {
+        "A_roles": 2, "B_roles": 8, "C_roles": 8, "A": 1, "B": 8, "C": 8, "Dq": 2, "Eq": 0,
+        "Y": 8, "Dg": 8, "Eg": 0, "Y_noex": 8, "brier_delta": 0.4475, "empty_books": 0,
+        "books": [[3521, 1364, 1419], [3806, 1364, 1419]]
+      },
+      "partial": {
+        "A_roles": 3, "B_roles": 6, "C_roles": 8, "A": 3, "B": 4, "C": 6, "Dq": 2, "Eq": 1,
+        "Y": 6, "Dg": 7, "Eg": 0, "Y_noex": 6, "brier_delta": 0.15, "empty_books": 0,
+        "books": [[4500, 1200, 1300], [4500, 1200, 1300]]
+      },
+      "empty": {
+        "A_roles": 3, "B_roles": 4, "C_roles": 8, "A": 3, "B": 3, "C": 6, "Dq": 2, "Eq": 1,
+        "Y": 3, "Dg": 7, "Eg": 0, "Y_noex": 3, "brier_delta": -0.2, "empty_books": 1,
+        "books": [[4500, 1200, 1300], [4500, 1200, 1300]]
+      }
+    }
+  }
+}
