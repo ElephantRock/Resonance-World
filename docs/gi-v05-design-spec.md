@@ -1,6 +1,6 @@
 # GI-v0.5 Design Specification — LLM-Proposed M5 Induction, Real Setup Cost (`C > 0`) & Bounded Reasoning (`RB > 0`)
 
-**Status:** Offline zero-GPU engineering suite complete (`gi_v05_llm_m5.py`, `gi_v05_arena.py`, `scripts/run_gi_v05_pilot.py`; builds strictly on top of frozen `GI-v0.4` without mutating any `gi_v04_*` execution module).
+**Status** — [Exploratory pilots closed](gi-v05-pilot-closeout.md). [Confirmatory Track A](#8-confirmatory-track-a) is an offline draft. The pilot procedures below remain the historical reference.
 **Governance Alignment:** `docs/mechanism-governance-v0.1.md` (post-`GI-v0.4` `model_generalized` closeout; no live `GI-v0.5` confirmatory claims until exploratory pilots complete and a dedicated `GI-v0.5` preregistration is frozen on disjoint holdout seeds).
 
 ---
@@ -137,3 +137,68 @@ Closing the five methodological audit items surfaced during the exploratory clos
    - Each RB transfer summary adds per-arm `latency_ms_per_decision`, `clean_latency_ms_per_decision`, `breakeven_latency_ms_c_over_s_vs_raw_history` (with identical degenerate-arm guards), and explicit 4-axis `g2_by_axis` (`pair_cache_g2`, `pair_inv_g2`, `pair_law_g2`, `pair_para_g2`).
 4. **Fail-Closed Transfer Determinism Auditor (`verify_transfer_determinism`):**
    - Exported from `gi_v05_arena.py`, verifies decision-level action agreement on `(world_id, case_id)` using canonical receipt keys (`arm_id`, `reasoning_budget_tokens`, `action`, `model_credited_succeeded`, `effective_payload_digest`, `prompt_digest`), raises `ValueError` on zero-denominator or mismatched case sets, and isolates `same_payload_action_diffs`.
+
+---
+
+## 8. Confirmatory Track A (Option A, Planned `N = 40`)
+
+**Offline draft.** The [machine-readable plan](../configs/gi-v05-confirmatory-plan.json) covers the four known patterns and the two tested model families under **Option A** (`planned_seed_count = 40`, balanced `4 × 10` across the four law indices). The [pilot closeout](gi-v05-pilot-closeout.md) remains exploratory. The confirmatory seed list is empty (`status = "draft_offline_only"`). The following rules govern prospective scoring, leaving historical pilot summaries unchanged.
+
+### Comparisons and scoring
+
+Use paired seeds, both polarities, neutral actions, blinded references, canonical display IDs and fast executors (`RB = 0`). Keep the Qwen3 proposer prompt and 4,096-token cap identical across A and B. Toggle proposer thinking only. C uses the public deterministic book (`normalize_excluded_if = True`). Load the exact frozen B book on Gemma (Y), including a second condition without examples (`Y_noex`), verifying `--expected-books-sha256` and `CUSTODY_SHA256SUMS.json` fail-closed. Share the raw history (D) and placebo (E) observations **once per executor** (`Dq`, `Eq` on Q; `Dg`, `Eg` on G). Audit placebo construction and report incomplete induction separately. E measures removal of relevant information.
+
+| Primary gate (Holm family, FWER ≤ 0.05) | Per-seed comparisons | Additional observed criteria |
+| --- | --- | --- |
+| `induce` | `B_roles - A_roles > 0`, `B - A > 0` | At least `+25` pp roles and `+15` pp G2 respectively; lower unconditional `raw_brier` for B than A (missing calibration on any world in A or B blocks the gate). |
+| `value` | `B - Dq > 0`, `B - Eq > 0` | At least `+20` pp over `Dq` and `+25` pp over `Eq` respectively, plus positive per-book net token savings at 14 decisions and no observed G2 decline vs `Dq`. |
+| `portable` | `Y - Eg > 0`, `Y - Dg > -0.05` | At least `+50` pp over `Eg`, at least `85%` observed G2 on `Y_noex`, plus positive per-book net token savings at 14 decisions and no observed G2 decline vs `Dg`. |
+
+**Mandatory diagnostic ceiling (`diagnostic_ceiling`, outside primary α):** Report `B_roles - C_roles` (reference margin `-0.05`), `B - C` (reference margin `-0.075`), and `C - A` with marginal `95% LCB` from `bounded_test`, alongside content agreement, `prompt_digest` agreement, and `effective_payload_digest` agreement. Moving ceiling non-inferiority out of the primary Holm family prevents the conservative zero-variance tie floor (`0.955^N <= 0.05`) from inflating the core study to `N = 208` while keeping ceiling parity transparently audited in every confirmatory report.
+
+Report fragility twins for `B` and `Y`, the two Gemma-proposer cells (`G` on `G` and `X: G→Q`) completing the `2×2` matrix, latency break-even, and mirror-collapsed G2 (`7` unique pairs/seed) as secondary analyses. Defer H4 adaptation to a separate study after replacement-principle promotion is available.
+
+Each seed has eight role slots and eight G2 pairs. Average the two polarities within each axis, then average all four axes equally (`25%` per axis). Require both sides correct. Report a sensitivity analysis averaging the two mirrored law-pair scores into one of seven equal-weight observations per seed. Keep ties, malformed responses and empty books. Give zero credit to malformed outputs and to decisions depending on a failed effective book (`active_count == 0`). On side B of `local_law_shift` use the opposite polarity's book (`eff_pol`), including for failed-book zeroing and cost attribution. `Dq/Dg/Eq/Eg` retain their own full denominators. Run `A` through the full horizon without the pilot's early induction cutoff. Score valid raw probabilities against activation including rejected candidates, average equally across worlds, and disclose raw coverage. An absent world calibration score blocks the Brier comparison.
+
+### One test for discrete, paired seed differences
+
+For each contrast use one bounded difference `d` per independent seed. With fixed stake `b = 0.9` and null boundary `m`, use
+
+```text
+T = product_s(1 + b*d_s) / (1 + b*m)^N
+p = min(1, 1/T)
+lower(alpha) = max(-1, (exp((sum_s log(1+b*d_s) + log(alpha))/N) - 1)/b)
+```
+
+All factors are positive. For independent seeds whose average expected difference is at most `m`, independence and the arithmetic–geometric mean inequality give `E[T] ≤ 1`. Markov's inequality then bounds the false rejection rate, even at zero sample variance. The stake leaves a positive factor after a whole-seed loss. This conservative fixed-horizon test follows the [bounded-mean betting approach](https://arxiv.org/abs/2010.09686). Dependence between books inside a seed is allowed. Independence across seeds must be justified before freeze.
+
+Take the largest component p-value within each primary gate (`induce`, `value`, `portable`). Apply [Holm step-down](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/p.adjust.html) to those **three** values at family level `0.05`. Report individual `95%` lower bounds, raw and adjusted p-values, seed differences, ties and effective sample counts. All three primary gates and all operational guards must pass.
+
+### Fixed cost horizon
+
+Each effective book serves `14` primary decisions across G1 and G2. For each book charge actual setup `C_i` including reasoning and compute `S_i` as the mean token difference between matching `D` and the book arm. Record `ceil(C_i / S_i)` only for positive savings. Retain every book in mean net savings `mean_i(14 × S_i − C_i)`, including setup for failed books. Require this mean to be positive with no observed G2 decline against `D` for `B` and `Y` separately. Show latency separately and split token counts by tokenizer (`Qwen3` vs `Gemma4`) for `Y`. Count inherited setup once per standalone deployment and once overall in actual campaign spending.
+
+### Offline sizing and known-answer checks
+
+Run from the repository root with Python 3.12:
+
+```sh
+python -B scripts/plan_gi_v05_confirmatory.py
+python -B -m pytest -q tests/test_gi_v05_plan.py
+```
+
+The script draws an entire paired seed profile at once, preserving shared books and controls across all three primary gates. No arena seeds or model calls are used. Four scenarios are simulated with `4,000` replicates across 14 balanced grid sizes (`16..128`): `proxy_only`, `design` (`10%` partial 2-role loss), `partial_20` (`20%` partial 2-role loss), and `cluster_stress` (`17%` partial loss + `2%` one-empty-book seeds).
+
+| Independent seeds | `design` passes | `design` Hoeffding LB | `partial_20` passes | `cluster_stress` passes |
+| ---: | ---: | ---: | ---: | ---: |
+| 24 | 2120/4000 (53.00%) | 50.35% | 724/4000 (18.10%) | 618/4000 (15.45%) |
+| **28 (`candidate_n`)** | **3332/4000 (83.30%)** | **80.65%** | 1767/4000 (44.18%) | 1499/4000 (37.48%) |
+| 32 | 3856/4000 (96.40%) | 93.75% | 2818/4000 (70.45%) | 2316/4000 (57.90%) |
+| 36 | 3978/4000 (99.45%) | 96.80% | 3480/4000 (87.00%) | 2946/4000 (73.65%) |
+| **40 (`planned_seed_count`)** | **3996/4000 (99.90%)** | **97.25%** | **3780/4000 (94.50%)** | **3372/4000 (84.30%)** |
+
+Under Option A, `candidate_n = 28` first clears the `80%` Hoeffding lower bound under `design`, and **`planned_seed_count = 40`** (balanced `4 × 10` across the four law indices) secures `99.90%` under `design`, `94.50%` under `partial_20`, and `84.30%` under `cluster_stress`.
+
+### Selective runner & before a live freeze
+
+The selective confirmatory runner (`src/resonance_world/experimental_runtime/gi_v05_confirmatory.py` and `scripts/run_gi_v05_confirmatory.py`) shares `Dq/Eq` and `Dg/Eg` once per executor, supports atomic per-seed checkpoint/resume with strict zero-peeking (no p-values or gate verdicts computed until all `N` seeds complete), exports dual `.tar.gz` custody archives, and enforces a fail-closed `--mode live` lock (exit code `2`) until a dedicated freeze PR pins `status = "frozen_preregistered"`, `len(holdout.seeds) == planned_seed_count`, disjointness from `excluded_ranges_inclusive`, and exact 4-law-index balance. Restore custody archives and independently rescore (`--evaluate-only` with `acceptor_id != proposer_id`) before any registry decision.
