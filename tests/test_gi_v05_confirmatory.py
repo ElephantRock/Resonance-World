@@ -1175,3 +1175,57 @@ def test_interrupted_s8_g_resumes_with_positive_max_seeds_this_run(
     assert resumed["evaluation"]["audit_passed"] is True
 
 
+def test_deterministic_custody_archive_sha256_matches_and_evaluates(tmp_path: Path) -> None:
+    """PR #331 regression: primary & secondary .tar.gz archives are byte-identical and evaluable."""
+
+    import os
+
+    from resonance_world.experimental_runtime.gi_v05_confirmatory import _export_custody_archive
+
+    plan = _load_plan()
+    seeds = _four_balanced_seeds()
+    custody_dir = tmp_path / "det_gzip_bundle"
+    primary_archive_dir = tmp_path / "primary_archives"
+    secondary_archive_dir = tmp_path / "secondary_archives"
+
+    result = run_gi_v05_confirmatory_campaign(
+        plan=plan,
+        seeds=seeds,
+        custody_dir=custody_dir,
+        archive_dir=primary_archive_dir,
+        secondary_archive_dir=secondary_archive_dir,
+        proposer_q_fast=MockLLMM5ProposerBackend(model_id="mock-q-fast", inject_malformed=True),
+        proposer_q_think=MockLLMM5ProposerBackend(model_id="mock-q-think"),
+        executor_q=AdaptiveNeutralMockBackend(model_id="mock-exec-q", degrade_raw_history_g2=True),
+        executor_g=AdaptiveNeutralMockBackend(model_id="mock-exec-g", degrade_raw_history_g2=True),
+        proposer_id="runner-det-gzip",
+        acceptor_id="acceptor-det-gzip-live",
+    )
+
+    assert result["status"] == "SEALED"
+    primary_info = result["archives"]["primary"]
+    secondary_info = result["archives"]["secondary"]
+    assert primary_info["sha256"] == secondary_info["sha256"]
+    assert primary_info["size_bytes"] == secondary_info["size_bytes"]
+
+    # Mutate file mtimes and re-export directly: archive SHA-256 must remain byte-identical
+    for item in custody_dir.rglob("*"):
+        if item.is_file():
+            os.utime(item, (1700000000, 1700000123))
+    third_info = _export_custody_archive(
+        custody_dir, tmp_path / "third_archives", f"{custody_dir.name}.tar.gz"
+    )
+    assert third_info["sha256"] == primary_info["sha256"]
+    assert Path(third_info["path"]).read_bytes()[4:8] == b"\x00\x00\x00\x00"
+
+    # Independent cleanroom evaluation directly from the deterministic secondary archive
+    cleanroom_eval = evaluate_gi_v05_confirmatory_bundle(
+        Path(secondary_info["path"]),
+        acceptor_id="acceptor-det-gzip-cleanroom",
+        plan=plan,
+    )
+    assert cleanroom_eval["audit_passed"] is True
+    assert cleanroom_eval["bundle_sha256"] == result["bundle_sha256"]
+
+
+
