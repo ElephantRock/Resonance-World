@@ -799,10 +799,12 @@ def run_gi_v05_confirmatory_campaign(
         reasoning_budget_tokens=0,
     )
 
-    # Fail closed if custody_dir already holds a sealed campaign (no-retry contract)
-    if (
+    # Fail closed if custody_dir already holds a sealed campaign (no-retry contract).
+    # If _checkpoints still exists without CUSTODY_SHA256SUMS.json, a prior consolidation
+    # failed before durable sealing finished, so resuming from _checkpoints remains allowed.
+    if (custody_dir / "CUSTODY_SHA256SUMS.json").exists() or (
         (custody_dir / "gi-v05-confirmatory-manifest.json").exists()
-        or (custody_dir / "CUSTODY_SHA256SUMS.json").exists()
+        and not (custody_dir / "_checkpoints").exists()
     ):
         raise FileExistsError(
             f"Refusing to rerun or overwrite an already sealed confirmatory campaign in "
@@ -943,70 +945,101 @@ def run_gi_v05_confirmatory_campaign(
             base_g=executor_g,
         )
 
-    # Remove _checkpoints before sealing so resumed and continuous runs are byte-identical
-    shutil.rmtree(ckpt_dir, ignore_errors=True)
-
-    rec_dir = custody_dir / "receipts"
-    rec_dir.mkdir(parents=True, exist_ok=True)
-    (rec_dir / "proposer-setup-receipts.jsonl").write_text(
-        "".join(json.dumps(r, sort_keys=True) + "\n" for r in all_proposer_receipts),
-        encoding="utf-8",
-    )
-    (rec_dir / "transfer-receipts.jsonl").write_text(
-        "".join(json.dumps(r, sort_keys=True) + "\n" for r in all_transfer_receipts),
-        encoding="utf-8",
-    )
-    if all_fragility_receipts:
-        (rec_dir / "fragility-twin-receipts.jsonl").write_text(
-            "".join(json.dumps(r, sort_keys=True) + "\n" for r in all_fragility_receipts),
+    # Stage and cryptographically seal the consolidated bundle while keeping _checkpoints intact.
+    # Only remove _checkpoints after CUSTODY_SHA256SUMS.json is durably committed to custody_dir.
+    stage_dir = custody_dir.parent / f".{custody_dir.name}.sealing"
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        rec_dir = stage_dir / "receipts"
+        rec_dir.mkdir(parents=True, exist_ok=True)
+        (rec_dir / "proposer-setup-receipts.jsonl").write_text(
+            "".join(json.dumps(r, sort_keys=True) + "\n" for r in all_proposer_receipts),
             encoding="utf-8",
         )
-    else:
-        (rec_dir / "fragility-twin-receipts.jsonl").unlink(missing_ok=True)
+        (rec_dir / "transfer-receipts.jsonl").write_text(
+            "".join(json.dumps(r, sort_keys=True) + "\n" for r in all_transfer_receipts),
+            encoding="utf-8",
+        )
+        if all_fragility_receipts:
+            (rec_dir / "fragility-twin-receipts.jsonl").write_text(
+                "".join(json.dumps(r, sort_keys=True) + "\n" for r in all_fragility_receipts),
+                encoding="utf-8",
+            )
 
-    if s8_report is not None:
-        _atomic_write_json(custody_dir / "s8-characterization.json", s8_report)
-    else:
-        (custody_dir / "s8-characterization.json").unlink(missing_ok=True)
+        if s8_report is not None:
+            _atomic_write_json(stage_dir / "s8-characterization.json", s8_report)
 
-    frozen_books_doc = {
-        "schema": "rw-gi-v0.5-frozen-m5-books-v1",
-        "card_template_version": GI_V05_CARD_TEMPLATE_VERSION,
-        "action_mode": "neutral",
-        "blind_order_and_refs": True,
-        "canonicalize_v05_cards_for_display": True,
-        "m5_book_source": "induced_this_run",
-        "books": books_by_arm.get("B", {}),
-        "books_by_arm": books_by_arm,
-    }
-    frozen_books_path = custody_dir / "frozen-m5-books.json"
-    _atomic_write_json(frozen_books_path, frozen_books_doc)
-    frozen_books_sha = sha256_file(frozen_books_path)
+        frozen_books_doc = {
+            "schema": "rw-gi-v0.5-frozen-m5-books-v1",
+            "card_template_version": GI_V05_CARD_TEMPLATE_VERSION,
+            "action_mode": "neutral",
+            "blind_order_and_refs": True,
+            "canonicalize_v05_cards_for_display": True,
+            "m5_book_source": "induced_this_run",
+            "books": books_by_arm.get("B", {}),
+            "books_by_arm": books_by_arm,
+        }
+        frozen_books_path = stage_dir / "frozen-m5-books.json"
+        _atomic_write_json(frozen_books_path, frozen_books_doc)
+        frozen_books_sha = sha256_file(frozen_books_path)
 
-    _atomic_write_json(custody_dir / "plan-snapshot.json", dict(plan))
+        _atomic_write_json(stage_dir / "plan-snapshot.json", dict(plan))
 
-    arm_decision_counts = dict(sorted(Counter(r["arm_id"] for r in all_transfer_receipts).items()))
-    manifest = {
-        "schema": GI_V05_CONFIRMATORY_MANIFEST_SCHEMA,
-        "status": "SEALED",
-        "proposer_id": proposer_id,
-        "claim_status": claim_status,
-        "seeds": seed_list,
-        "seed_count": len(seed_list),
-        "blind_order_and_refs": True,
-        "canonicalize_v05_cards_for_display": True,
-        "books_sha256_verified_against_anchor": True,
-        "frozen_books_sha256": frozen_books_sha,
-        "include_fragility": bool(include_fragility),
-        "include_secondary_2x2": bool(include_secondary_2x2),
-        "include_s8": bool(include_s8),
-        "arm_decision_counts": arm_decision_counts,
-        "placebo_balance_all_passed": all(a["balanced"] for a in all_placebo_audits),
-        "placebo_balance_audits": all_placebo_audits,
-    }
-    _atomic_write_json(custody_dir / "gi-v05-confirmatory-manifest.json", manifest)
+        arm_decision_counts = dict(
+            sorted(Counter(r["arm_id"] for r in all_transfer_receipts).items())
+        )
+        manifest = {
+            "schema": GI_V05_CONFIRMATORY_MANIFEST_SCHEMA,
+            "status": "SEALED",
+            "proposer_id": proposer_id,
+            "claim_status": claim_status,
+            "seeds": seed_list,
+            "seed_count": len(seed_list),
+            "blind_order_and_refs": True,
+            "canonicalize_v05_cards_for_display": True,
+            "books_sha256_verified_against_anchor": True,
+            "frozen_books_sha256": frozen_books_sha,
+            "include_fragility": bool(include_fragility),
+            "include_secondary_2x2": bool(include_secondary_2x2),
+            "include_s8": bool(include_s8),
+            "arm_decision_counts": arm_decision_counts,
+            "placebo_balance_all_passed": all(a["balanced"] for a in all_placebo_audits),
+            "placebo_balance_audits": all_placebo_audits,
+        }
+        _atomic_write_json(stage_dir / "gi-v05-confirmatory-manifest.json", manifest)
 
-    write_custody_checksum_manifest(custody_dir)
+        write_custody_checksum_manifest(stage_dir)
+        stage_chk = verify_custody_checksum_manifest(stage_dir)
+        if not stage_chk["verified"]:
+            raise RuntimeError(
+                f"Custody verification failed in staging: {stage_chk['mismatches']}"
+            )
+
+        # Commit verified files into custody_dir with CUSTODY_SHA256SUMS.json placed last
+        rec_dst = custody_dir / "receipts"
+        if rec_dst.exists():
+            shutil.rmtree(rec_dst)
+        shutil.move(str(rec_dir), str(rec_dst))
+        if s8_report is None:
+            (custody_dir / "s8-characterization.json").unlink(missing_ok=True)
+        for fname in (
+            "s8-characterization.json",
+            "frozen-m5-books.json",
+            "plan-snapshot.json",
+            "gi-v05-confirmatory-manifest.json",
+            "CUSTODY_SHA256SUMS.json",
+        ):
+            src_f = stage_dir / fname
+            if src_f.is_file():
+                src_f.replace(custody_dir / fname)
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    shutil.rmtree(ckpt_dir, ignore_errors=True)
     chk = verify_custody_checksum_manifest(custody_dir)
     if not chk["verified"]:
         raise RuntimeError(f"Custody verification failed after sealing: {chk['mismatches']}")

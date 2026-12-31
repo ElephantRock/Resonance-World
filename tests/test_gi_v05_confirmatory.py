@@ -659,3 +659,71 @@ def test_evaluator_rejects_duplicate_seeds_and_mismatched_frozen_live_holdout(
             acceptor_id="acceptor-live-check",
             plan=frozen_plan,
         )
+
+
+def test_checkpoints_preserved_when_consolidation_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex P1 regression: OSError during consolidation preserves checkpoints for 0-call resume."""
+
+    plan = _load_plan()
+    seeds = _four_balanced_seeds()
+    custody_dir = tmp_path / "crash_during_seal"
+
+    orig_write_text = Path.write_text
+
+    def _flaky_write_text(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        if self.name == "proposer-setup-receipts.jsonl":
+            raise OSError("Simulated disk failure during receipt consolidation")
+        return orig_write_text(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", _flaky_write_text)
+    with pytest.raises(OSError, match="Simulated disk failure"):
+        run_gi_v05_confirmatory_campaign(
+            plan=plan,
+            seeds=seeds,
+            custody_dir=custody_dir,
+            proposer_q_fast=MockLLMM5ProposerBackend(
+                model_id="mock-q-fast", inject_malformed=True
+            ),
+            proposer_q_think=MockLLMM5ProposerBackend(model_id="mock-q-think"),
+            executor_q=AdaptiveNeutralMockBackend(
+                model_id="mock-exec-q", degrade_raw_history_g2=True
+            ),
+            executor_g=AdaptiveNeutralMockBackend(
+                model_id="mock-exec-g", degrade_raw_history_g2=True
+            ),
+            proposer_id="runner-crash",
+            resume=True,
+        )
+
+    # All 4 seed checkpoints + config must still exist, and bundle is not sealed yet
+    ckpt_dir = custody_dir / "_checkpoints"
+    assert ckpt_dir.is_dir()
+    assert (ckpt_dir / "campaign_config.json").is_file()
+    for s in seeds:
+        assert (ckpt_dir / f"seed_{s}.json").is_file()
+    assert not (custody_dir / "CUSTODY_SHA256SUMS.json").exists()
+
+    # Restore write_text and resume: must seal with ZERO proposer or executor calls!
+    monkeypatch.setattr(Path, "write_text", orig_write_text)
+    prop_b = _CountingProposer(model_id="mock-q-think")
+    exec_q = _CountingExecutor(model_id="mock-exec-q", degrade_raw_history_g2=True)
+    resumed = run_gi_v05_confirmatory_campaign(
+        plan=plan,
+        seeds=seeds,
+        custody_dir=custody_dir,
+        proposer_q_fast=MockLLMM5ProposerBackend(model_id="mock-q-fast", inject_malformed=True),
+        proposer_q_think=prop_b,
+        executor_q=exec_q,
+        executor_g=AdaptiveNeutralMockBackend(model_id="mock-exec-g", degrade_raw_history_g2=True),
+        proposer_id="runner-crash",
+        acceptor_id="acceptor-crash",
+        resume=True,
+    )
+    assert resumed["status"] == "SEALED"
+    assert resumed["custody_checksums_verified"] is True
+    assert prop_b.call_count == 0
+    assert exec_q.call_count == 0
+    assert not ckpt_dir.exists()
+    assert resumed["evaluation"]["audit_passed"] is True
