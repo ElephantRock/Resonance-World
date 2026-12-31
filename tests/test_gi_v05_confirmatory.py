@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,10 @@ if SCRIPTS_DIR not in sys.path:
 
 def _load_plan() -> dict[str, Any]:
     return json.loads(PLAN_PATH.read_text(encoding="utf-8"))
+
+
+def _four_balanced_seeds() -> list[int]:
+    return [20270401, 20270402, 20270403, 20270404]
 
 
 class _CountingExecutor(AdaptiveNeutralMockBackend):
@@ -498,3 +504,158 @@ def test_checkpoint_resume_zero_peeking_matches_continuous_run(tmp_path: Path) -
     # Final evaluation and bundle_sha256 must match continuous run identically!
     assert part2["bundle_sha256"] == cont_res["bundle_sha256"]
     assert part2["evaluation"] == cont_res["evaluation"]
+
+
+def test_sealed_campaign_cannot_be_rerun_or_overwritten(tmp_path: Path) -> None:
+    """Codex P1 regression: resuming an already sealed custody_dir fails closed with 0 calls."""
+
+    plan = _load_plan()
+    seeds = _four_balanced_seeds()
+    custody_dir = tmp_path / "already_sealed"
+    first = run_gi_v05_confirmatory_campaign(
+        plan=plan,
+        seeds=seeds,
+        custody_dir=custody_dir,
+        proposer_q_fast=MockLLMM5ProposerBackend(model_id="mock-q-fast", inject_malformed=True),
+        proposer_q_think=MockLLMM5ProposerBackend(model_id="mock-q-think"),
+        executor_q=AdaptiveNeutralMockBackend(model_id="mock-exec-q", degrade_raw_history_g2=True),
+        executor_g=AdaptiveNeutralMockBackend(model_id="mock-exec-g", degrade_raw_history_g2=True),
+        proposer_id="runner-sealed",
+    )
+    assert first["status"] == "SEALED"
+    manifest_before = (custody_dir / "gi-v05-confirmatory-manifest.json").read_bytes()
+
+    prop_b = _CountingProposer(model_id="mock-q-think")
+    exec_q = _CountingExecutor(model_id="mock-exec-q", degrade_raw_history_g2=True)
+    with pytest.raises(FileExistsError, match="already sealed"):
+        run_gi_v05_confirmatory_campaign(
+            plan=plan,
+            seeds=seeds,
+            custody_dir=custody_dir,
+            proposer_q_fast=MockLLMM5ProposerBackend(
+                model_id="mock-q-fast", inject_malformed=True
+            ),
+            proposer_q_think=prop_b,
+            executor_q=exec_q,
+            executor_g=AdaptiveNeutralMockBackend(
+                model_id="mock-exec-g", degrade_raw_history_g2=True
+            ),
+            proposer_id="runner-sealed",
+            resume=True,
+        )
+    assert prop_b.call_count == 0
+    assert exec_q.call_count == 0
+    assert (custody_dir / "gi-v05-confirmatory-manifest.json").read_bytes() == manifest_before
+
+
+def test_resume_rejects_incompatible_campaign_configuration(tmp_path: Path) -> None:
+    """Codex P1 regression: mismatched options/backends on resume fail closed with 0 calls."""
+
+    plan = _load_plan()
+    seeds = _four_balanced_seeds()
+    custody_dir = tmp_path / "incompatible_resume"
+
+    part1 = run_gi_v05_confirmatory_campaign(
+        plan=plan,
+        seeds=seeds,
+        custody_dir=custody_dir,
+        proposer_q_fast=MockLLMM5ProposerBackend(model_id="mock-q-fast", inject_malformed=True),
+        proposer_q_think=MockLLMM5ProposerBackend(model_id="mock-q-think"),
+        executor_q=AdaptiveNeutralMockBackend(model_id="mock-exec-q", degrade_raw_history_g2=True),
+        executor_g=AdaptiveNeutralMockBackend(model_id="mock-exec-g", degrade_raw_history_g2=True),
+        include_secondary_2x2=False,
+        proposer_id="runner-cfg",
+        resume=True,
+        max_seeds_this_run=2,
+    )
+    assert part1["status"] == "CHECKPOINT_IN_PROGRESS"
+
+    prop_b = _CountingProposer(model_id="mock-q-think")
+    exec_q = _CountingExecutor(model_id="mock-exec-q", degrade_raw_history_g2=True)
+    with pytest.raises(ValueError, match="Incompatible checkpoint resume"):
+        run_gi_v05_confirmatory_campaign(
+            plan=plan,
+            seeds=seeds,
+            custody_dir=custody_dir,
+            proposer_q_fast=MockLLMM5ProposerBackend(
+                model_id="mock-q-fast", inject_malformed=True
+            ),
+            proposer_q_think=prop_b,
+            proposer_g_fast=MockLLMM5ProposerBackend(model_id="mock-g-fast"),
+            executor_q=exec_q,
+            executor_g=AdaptiveNeutralMockBackend(
+                model_id="mock-exec-g", degrade_raw_history_g2=True
+            ),
+            include_secondary_2x2=True,
+            proposer_id="runner-cfg",
+            resume=True,
+        )
+    assert prop_b.call_count == 0
+    assert exec_q.call_count == 0
+
+    # Also reject backend model_id drift on resume
+    prop_b_drift = _CountingProposer(model_id="mock-q-think-v2")
+    with pytest.raises(ValueError, match="Incompatible checkpoint resume"):
+        run_gi_v05_confirmatory_campaign(
+            plan=plan,
+            seeds=seeds,
+            custody_dir=custody_dir,
+            proposer_q_fast=MockLLMM5ProposerBackend(
+                model_id="mock-q-fast", inject_malformed=True
+            ),
+            proposer_q_think=prop_b_drift,
+            executor_q=exec_q,
+            executor_g=AdaptiveNeutralMockBackend(
+                model_id="mock-exec-g", degrade_raw_history_g2=True
+            ),
+            include_secondary_2x2=False,
+            proposer_id="runner-cfg",
+            resume=True,
+        )
+    assert prop_b_drift.call_count == 0
+
+
+def test_evaluator_rejects_duplicate_seeds_and_mismatched_frozen_live_holdout(
+    tmp_path: Path,
+) -> None:
+    """Codex P1 regression: reject duplicated manifest seeds and live holdout mismatches."""
+
+    plan = _load_plan()
+    seeds = _four_balanced_seeds()
+    custody_dir = tmp_path / "dup_seeds_bundle"
+    run_gi_v05_confirmatory_campaign(
+        plan=plan,
+        seeds=seeds,
+        custody_dir=custody_dir,
+        proposer_q_fast=MockLLMM5ProposerBackend(model_id="mock-q-fast", inject_malformed=True),
+        proposer_q_think=MockLLMM5ProposerBackend(model_id="mock-q-think"),
+        executor_q=AdaptiveNeutralMockBackend(model_id="mock-exec-q", degrade_raw_history_g2=True),
+        executor_g=AdaptiveNeutralMockBackend(model_id="mock-exec-g", degrade_raw_history_g2=True),
+        proposer_id="runner-dup",
+    )
+
+    # 1. Duplicate the 4 seeds x10 to inflate N=40 and reseal custody checksums
+    dup_dir = tmp_path / "dup_seeds_resealed"
+    shutil.copytree(custody_dir, dup_dir)
+    manifest_path = dup_dir / "gi-v05-confirmatory-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["seeds"] = seeds * 10
+    manifest["seed_count"] = 40
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    write_custody_checksum_manifest(dup_dir)
+    with pytest.raises(ValueError, match="duplicate seeds"):
+        evaluate_gi_v05_confirmatory_bundle(dup_dir, acceptor_id="acceptor-dup", plan=plan)
+
+    # 2. Frozen live plan requires exact preregistered holdout.seeds and planned_seed_count
+    frozen_plan = copy.deepcopy(plan)
+    frozen_plan["status"] = "frozen_preregistered"
+    frozen_plan["planned_seed_count"] = 40
+    frozen_plan["holdout"]["seeds"] = list(range(20270801, 20270841))
+    with pytest.raises(ValueError, match="Live confirmatory evaluation blocked"):
+        evaluate_gi_v05_confirmatory_bundle(
+            custody_dir,
+            acceptor_id="acceptor-live-check",
+            plan=frozen_plan,
+        )

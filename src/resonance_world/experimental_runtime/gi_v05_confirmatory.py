@@ -799,13 +799,75 @@ def run_gi_v05_confirmatory_campaign(
         reasoning_budget_tokens=0,
     )
 
+    # Fail closed if custody_dir already holds a sealed campaign (no-retry contract)
+    if (
+        (custody_dir / "gi-v05-confirmatory-manifest.json").exists()
+        or (custody_dir / "CUSTODY_SHA256SUMS.json").exists()
+    ):
+        raise FileExistsError(
+            f"Refusing to rerun or overwrite an already sealed confirmatory campaign in "
+            f"{custody_dir}; choose a fresh output directory."
+        )
+
+    campaign_config = {
+        "plan_sha256": hashlib.sha256(
+            json.dumps(dict(plan), sort_keys=True).encode("utf-8")
+        ).hexdigest(),
+        "seeds": seed_list,
+        "proposer_q_fast_model_id": str(proposer_q_fast.model_id),
+        "proposer_q_think_model_id": str(proposer_q_think.model_id),
+        "proposer_c_ceiling_model_id": str(ceiling_backend.model_id),
+        "proposer_g_fast_model_id": (
+            str(proposer_g_fast.model_id) if proposer_g_fast is not None else None
+        ),
+        "executor_q_model_id": str(executor_q.model_id),
+        "executor_g_model_id": str(executor_g.model_id),
+        "include_fragility": bool(include_fragility),
+        "include_secondary_2x2": bool(include_secondary_2x2),
+        "include_s8": bool(include_s8),
+        "s8_seed": int(s8_seed) if s8_seed is not None else None,
+        "proposer_id": str(proposer_id),
+        "claim_status": str(claim_status),
+    }
+    config_fingerprint = hashlib.sha256(
+        json.dumps(campaign_config, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
     custody_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir = custody_dir / "_checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    config_path = ckpt_dir / "campaign_config.json"
 
     if not resume:
         for stale in ckpt_dir.glob("seed_*.json"):
             stale.unlink()
+        config_path.unlink(missing_ok=True)
+        _atomic_write_json(
+            config_path,
+            {"fingerprint": config_fingerprint, "config": campaign_config},
+        )
+    else:
+        existing_seed_ckpts = list(ckpt_dir.glob("seed_*.json"))
+        if config_path.is_file():
+            stored_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+            if (
+                stored_cfg.get("fingerprint") != config_fingerprint
+                or stored_cfg.get("config") != campaign_config
+            ):
+                raise ValueError(
+                    "Incompatible checkpoint resume: campaign configuration fingerprint "
+                    "does not match existing checkpoints in _checkpoints/campaign_config.json"
+                )
+        elif existing_seed_ckpts:
+            raise ValueError(
+                "Incompatible checkpoint resume: found seed checkpoints without "
+                "_checkpoints/campaign_config.json"
+            )
+        else:
+            _atomic_write_json(
+                config_path,
+                {"fingerprint": config_fingerprint, "config": campaign_config},
+            )
 
     completed_data: dict[int, dict[str, Any]] = {}
     newly_executed = 0
@@ -1079,9 +1141,37 @@ def evaluate_gi_v05_confirmatory_bundle(
             if line.strip()
         ]
 
-        seeds = [int(s) for s in manifest.get("seeds", [])]
-        if not seeds:
+        raw_manifest_seeds = manifest.get("seeds")
+        if not isinstance(raw_manifest_seeds, list) or not raw_manifest_seeds:
             raise ValueError("Manifest contains zero seeds")
+        seeds: list[int] = []
+        for s in raw_manifest_seeds:
+            if isinstance(s, bool) or not isinstance(s, int):
+                raise ValueError(f"Manifest contains non-integer seed: {s!r}")
+            seeds.append(s)
+        if len(set(seeds)) != len(seeds):
+            raise ValueError(
+                "Manifest contains duplicate seeds; independent seed identities are required"
+            )
+        if manifest.get("seed_count") is not None and manifest.get("seed_count") != len(seeds):
+            raise ValueError(
+                f"Manifest seed_count ({manifest.get('seed_count')!r}) does not match "
+                f"len(seeds) ({len(seeds)})"
+            )
+        if (
+            str(plan_doc.get("status", "")) == "frozen_preregistered"
+            or str(manifest.get("claim_status", "")) == "gi_v05_confirmatory_live"
+        ):
+            validate_confirmatory_plan_for_live(plan_doc)
+            expected_live_seeds = [int(s) for s in plan_doc["holdout"]["seeds"]]
+            if (
+                len(seeds) != int(plan_doc["planned_seed_count"])
+                or set(seeds) != set(expected_live_seeds)
+            ):
+                raise ValueError(
+                    "Live confirmatory evaluation blocked: manifest seeds must match the "
+                    "exact preregistered holdout.seeds and planned_seed_count"
+                )
 
         # Index proposer setup receipts by (book_arm, seed, pol)
         prop_by_key: dict[tuple[str, int, str], dict[str, Any]] = {}
