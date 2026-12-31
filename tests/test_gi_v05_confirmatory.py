@@ -1063,3 +1063,40 @@ def test_evaluator_claim_status_preregistered_prefix_enforces_live_lock(tmp_path
             acceptor_id="acceptor-prefix-frozen",
             plan=_load_repo_plan(),
         )
+
+
+def test_legacy_seed_checkpoints_rejected_on_resume_with_zero_calls(tmp_path: Path) -> None:
+    """Codex P2 regression: legacy seed_*.json checkpoints fail closed on resume with 0 calls."""
+
+    plan = _load_plan()
+    seeds = _four_balanced_seeds()
+    custody_dir = tmp_path / "legacy_ckpt_dir"
+    ckpt_dir = custody_dir / "_checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    # Seed a legacy single-file checkpoint as produced by the pre-batching runner
+    (ckpt_dir / f"seed_{seeds[0]}.json").write_text(
+        json.dumps({"seed": seeds[0]}),
+        encoding="utf-8",
+    )
+
+    prop_b = _CountingProposer(model_id="mock-q-think")
+    exec_q = _CountingExecutor(model_id="mock-exec-q", degrade_raw_history_g2=True)
+    with pytest.raises(ValueError, match="legacy single-file"):
+        run_gi_v05_confirmatory_campaign(
+            plan=plan,
+            seeds=seeds,
+            custody_dir=custody_dir,
+            proposer_q_fast=MockLLMM5ProposerBackend(
+                model_id="mock-q-fast", inject_malformed=True
+            ),
+            proposer_q_think=prop_b,
+            executor_q=exec_q,
+            executor_g=AdaptiveNeutralMockBackend(
+                model_id="mock-exec-g", degrade_raw_history_g2=True
+            ),
+            proposer_id="runner-legacy",
+            resume=True,
+        )
+    assert prop_b.call_count == 0
+    assert exec_q.call_count == 0
+

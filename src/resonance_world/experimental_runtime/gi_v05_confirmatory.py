@@ -1059,6 +1059,7 @@ def run_gi_v05_confirmatory_campaign(
         "s8_seed": eff_s8_seed,
         "proposer_id": str(proposer_id),
         "claim_status": str(claim_status),
+        "checkpoint_format": "3phase_model_batched_v1",
     }
     config_fingerprint = hashlib.sha256(
         json.dumps(campaign_config, sort_keys=True).encode("utf-8")
@@ -1168,6 +1169,13 @@ def run_gi_v05_confirmatory_campaign(
             {"fingerprint": config_fingerprint, "config": campaign_config},
         )
     else:
+        legacy_seed_ckpts = sorted(ckpt_dir.glob("seed_*.json"))
+        if legacy_seed_ckpts:
+            raise ValueError(
+                "Incompatible checkpoint resume: legacy single-file seed_*.json checkpoints "
+                "cannot be resumed by the 3-phase model-batched runner; use a fresh output "
+                "directory or resume=False."
+            )
         existing_ckpts = [p for pat in ckpt_patterns for p in ckpt_dir.glob(pat)]
         if config_path.is_file():
             stored_cfg = json.loads(config_path.read_text(encoding="utf-8"))
