@@ -56,6 +56,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="llm",
     )
     parser.add_argument("--load-m5-books-from", type=Path, default=None)
+    parser.add_argument("--expected-books-sha256", default=None)
     parser.add_argument("--proposer-enable-thinking", action="store_true")
     parser.add_argument("--proposer-max-tokens", type=int, default=4096)
     parser.add_argument("--skip-fragility", action="store_true")
@@ -125,6 +126,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         require_calibration_fields=not args.no_calibration_gate,
         blind_order_and_refs=not args.no_blind_order_and_refs,
         frozen_m5_books_path=args.load_m5_books_from,
+        expected_books_sha256=args.expected_books_sha256,
         include_fragility_probe=not args.skip_fragility,
         include_adaptation=not args.skip_adaptation,
         falsification_threshold=args.falsification_threshold,
@@ -143,6 +145,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "blind_order_and_refs": summary.get("blind_order_and_refs"),
         "m5_book_source": summary.get("m5_book_source"),
         "loaded_books_sha256": summary.get("loaded_books_sha256"),
+        "books_sha256_verified_against_anchor": summary.get("books_sha256_verified_against_anchor"),
         "placebo_balance_all_passed": summary["placebo_balance_all_passed"],
         "setup_cost_summary": summary["setup_cost_summary"],
         "contrasts_by_rb": {

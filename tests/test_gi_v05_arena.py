@@ -1166,3 +1166,378 @@ def test_arm_c_template_parity_with_live_llm_cards_and_book_source_tag(tmp_path:
         include_adaptation=False,
     )
     assert mock_sum["m5_book_source"] == "induced_this_run"
+
+
+def test_canonicalize_cards_guarantees_84_of_84_prompt_parity_across_permutations(
+    tmp_path: Path,
+) -> None:
+    """Proposer output permutations yield 84/84 prompt_digest parity and keep original IDs."""
+
+    from resonance_world.experimental_runtime.gi_v05_arena import (
+        canonicalize_v05_cards_for_display,
+    )
+    from resonance_world.experimental_runtime.gi_v05_llm_m5 import (
+        DeterministicCeilingM5ProposerBackend,
+        LLMProposalCallResult,
+    )
+
+    class _ReversedOrderProposer(DeterministicCeilingM5ProposerBackend):
+        def __init__(self) -> None:
+            super().__init__(model_id="reversed-order-mock", normalize_excluded_if=True)
+
+        def propose(self, *, prompt: str, seed: int) -> LLMProposalCallResult:
+            base = super().propose(prompt=prompt, seed=seed)
+            items = list(reversed(json.loads(base.raw_text)))
+            return LLMProposalCallResult(
+                raw_text=json.dumps(items),
+                model_id=self.model_id,
+                input_tokens=120,
+                output_tokens=100,
+                latency_ms=10.0,
+            )
+
+    dir_c = tmp_path / "run_c"
+    dir_rev = tmp_path / "run_rev"
+    run_gi_v05_pilot_suite(
+        seeds=(20270401, 20270402, 20270403),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=DeterministicCeilingM5ProposerBackend(),
+        include_fragility_probe=False,
+        include_adaptation=False,
+        custody_dir=dir_c,
+    )
+    run_gi_v05_pilot_suite(
+        seeds=(20270401, 20270402, 20270403),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=_ReversedOrderProposer(),
+        include_fragility_probe=False,
+        include_adaptation=False,
+        custody_dir=dir_rev,
+    )
+
+    rec_c_path = dir_c / "receipts/transfer-receipts.jsonl"
+    rec_c = [
+        json.loads(line)
+        for line in rec_c_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    rec_rev_path = dir_rev / "receipts/transfer-receipts.jsonl"
+    rec_rev = [
+        json.loads(line)
+        for line in rec_rev_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    for arm_id in ("A9_LLM_INDUCED_M5", "A9_NO_EXEMPLARS_LLM_M5"):
+        map_c = {
+            (r["world_id"], r["case_id"]): r["prompt_digest"]
+            for r in rec_c
+            if r["arm_id"] == arm_id
+        }
+        map_rev = {
+            (r["world_id"], r["case_id"]): r["prompt_digest"]
+            for r in rec_rev
+            if r["arm_id"] == arm_id
+        }
+        assert len(map_c) == 84
+        assert map_c == map_rev
+
+    # Verify original_principle_id is preserved while display principle_id is canonicalized
+    frozen_rev = json.loads((dir_rev / "frozen-m5-books.json").read_text(encoding="utf-8"))
+    sample_cards = frozen_rev["books"]["20270401:normal"]["cards"]
+    assert [c["principle_id"] for c in sample_cards] == [
+        "p-v05-0000",
+        "p-v05-0001",
+        "p-v05-0002",
+        "p-v05-0003",
+    ]
+    assert [c["original_principle_id"] for c in sample_cards] == [
+        "p-v05-0003",
+        "p-v05-0002",
+        "p-v05-0001",
+        "p-v05-0000",
+    ]
+    # Direct helper check across re-canonicalization preserves historical original_principle_id
+    re_canon = canonicalize_v05_cards_for_display(list(reversed(sample_cards)))
+    assert all(c["original_principle_id"] != "" for c in re_canon)
+
+
+def test_frozen_books_cryptographic_anchor_rejects_card_and_cost_tampering(tmp_path: Path) -> None:
+    """Tampering with recommended_action or setup_total_tokens fails closed via anchor SHA-256."""
+
+    src_dir = tmp_path / "src_bundle"
+    src_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=MockLLMM5ProposerBackend(),
+        include_fragility_probe=False,
+        include_adaptation=False,
+        custody_dir=src_dir,
+    )
+    frozen_path = src_dir / "frozen-m5-books.json"
+    custody_manifest = json.loads((src_dir / "CUSTODY_SHA256SUMS.json").read_text(encoding="utf-8"))
+    true_sha = custody_manifest["files"]["frozen-m5-books.json"]
+
+    # Untampered load with explicit expected_books_sha256 succeeds and inherits latency
+    ok_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        frozen_m5_books_path=frozen_path,
+        expected_books_sha256=true_sha,
+        include_fragility_probe=False,
+        include_adaptation=False,
+    )
+    assert ok_sum["books_sha256_verified_against_anchor"] is True
+    assert ok_sum["setup_cost_summary"]["books_sha256_verified_against_anchor"] is True
+    assert ok_sum["setup_cost_summary"]["setup_latency_ms"] == pytest.approx(
+        src_sum["setup_cost_summary"]["setup_latency_ms"], abs=1e-3
+    )
+
+    # 1. Wrong expected_books_sha256 fails closed immediately
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        run_gi_v05_pilot_suite(
+            seeds=(20270401,),
+            polarities=("normal", "inverted"),
+            action_mode="neutral",
+            reasoning_budgets=(0,),
+            frozen_m5_books_path=frozen_path,
+            expected_books_sha256="0" * 64,
+            include_fragility_probe=False,
+            include_adaptation=False,
+        )
+
+    # 2. Tampering recommended_action caught by sibling CUSTODY_SHA256SUMS.json
+    tamper_dir_1 = tmp_path / "tamper_action"
+    tamper_dir_1.mkdir()
+    (tamper_dir_1 / "CUSTODY_SHA256SUMS.json").write_text(
+        (src_dir / "CUSTODY_SHA256SUMS.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    doc_1 = json.loads(frozen_path.read_text(encoding="utf-8"))
+    orig_act = doc_1["books"]["20270401:normal"]["cards"][0]["recommended_action"]
+    doc_1["books"]["20270401:normal"]["cards"][0]["recommended_action"] = (
+        "act_delta" if orig_act != "act_delta" else "act_alpha"
+    )
+    t_path_1 = tamper_dir_1 / "frozen-m5-books.json"
+    t_path_1.write_text(json.dumps(doc_1, indent=2, sort_keys=True), encoding="utf-8")
+    with pytest.raises(ValueError, match="tamper detected"):
+        run_gi_v05_pilot_suite(
+            seeds=(20270401,),
+            polarities=("normal", "inverted"),
+            action_mode="neutral",
+            reasoning_budgets=(0,),
+            frozen_m5_books_path=t_path_1,
+            include_fragility_probe=False,
+            include_adaptation=False,
+        )
+
+    # 3. Tampering setup_total_tokens caught by sibling CUSTODY_SHA256SUMS.json
+    tamper_dir_2 = tmp_path / "tamper_tokens"
+    tamper_dir_2.mkdir()
+    (tamper_dir_2 / "CUSTODY_SHA256SUMS.json").write_text(
+        (src_dir / "CUSTODY_SHA256SUMS.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    doc_2 = json.loads(frozen_path.read_text(encoding="utf-8"))
+    doc_2["books"]["20270401:normal"]["setup_total_tokens"] = 0
+    t_path_2 = tamper_dir_2 / "frozen-m5-books.json"
+    t_path_2.write_text(json.dumps(doc_2, indent=2, sort_keys=True), encoding="utf-8")
+    with pytest.raises(ValueError, match="tamper detected"):
+        run_gi_v05_pilot_suite(
+            seeds=(20270401,),
+            polarities=("normal", "inverted"),
+            action_mode="neutral",
+            reasoning_budgets=(0,),
+            frozen_m5_books_path=t_path_2,
+            include_fragility_probe=False,
+            include_adaptation=False,
+        )
+
+    # 4. Codex P2 regression: incomplete sibling CUSTODY_SHA256SUMS.json fails closed
+    for idx, bad_manifest in enumerate(
+        (
+            {},
+            {"files": {"other-file.json": "a" * 64}},
+            {"files": {"frozen-m5-books.json": ""}},
+        )
+    ):
+        inc_dir = tmp_path / f"incomplete_manifest_{idx}"
+        inc_dir.mkdir()
+        (inc_dir / "CUSTODY_SHA256SUMS.json").write_text(
+            json.dumps(bad_manifest), encoding="utf-8"
+        )
+        inc_book = inc_dir / "frozen-m5-books.json"
+        inc_book.write_text(frozen_path.read_text(encoding="utf-8"), encoding="utf-8")
+        with pytest.raises(ValueError, match="Sibling custody manifest"):
+            run_gi_v05_pilot_suite(
+                seeds=(20270401,),
+                polarities=("normal", "inverted"),
+                action_mode="neutral",
+                reasoning_budgets=(0,),
+                frozen_m5_books_path=inc_book,
+                include_fragility_probe=False,
+                include_adaptation=False,
+            )
+
+
+def test_latency_breakeven_and_g2_by_axis_summary() -> None:
+    """Transfer summary reports latency break-even and explicit 4-axis G2 breakdown."""
+
+    summary = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=MockLLMM5ProposerBackend(),
+        executor_backend=AdaptiveNeutralMockBackend(degrade_raw_history_g2=True),
+        include_fragility_probe=False,
+        include_adaptation=False,
+    )
+    rb0 = summary["transfer_by_reasoning_budget"]["rb0"]
+    for arm_id in ("A9_LLM_INDUCED_M5", "RAW_HISTORY_LLM"):
+        arm = rb0["arms"][arm_id]
+        assert "latency_ms_per_decision" in arm
+        assert "clean_latency_ms_per_decision" in arm
+        axes = arm["all_cases"]["g2_by_axis"]
+        assert set(axes.keys()) >= {"pair_cache_g2", "pair_inv_g2", "pair_law_g2", "pair_para_g2"}
+        for axis_key in ("pair_cache_g2", "pair_inv_g2", "pair_law_g2", "pair_para_g2"):
+            assert axes[axis_key]["total"] == 2
+            assert 0.0 <= axes[axis_key]["rate"] <= 1.0
+        assert rb0["g2_by_axis"][arm_id] == axes
+
+    be_lat = rb0["breakeven_latency_ms_c_over_s_vs_raw_history"]
+    assert "setup_latency_ms" in be_lat
+    assert "marginal_latency_savings_ms" in be_lat
+    assert "break_even_decisions_latency" in be_lat
+    assert be_lat["setup_latency_ms"] == pytest.approx(
+        summary["setup_cost_summary"]["setup_latency_ms"], abs=1e-3
+    )
+    assert be_lat["status"] in {"positive_savings", "no_marginal_savings"}
+
+
+def test_verify_transfer_determinism_fail_closed_and_same_payload_diffs() -> None:
+    """verify_transfer_determinism rejects 0 decisions/mismatches and tracks same-payload diffs."""
+
+    from resonance_world.experimental_runtime.gi_v05_arena import verify_transfer_determinism
+
+    # 1. Zero decisions raises ValueError
+    with pytest.raises(ValueError, match="Zero transfer decisions"):
+        verify_transfer_determinism([], [], arm_id="RAW_HISTORY_LLM", reasoning_budget_tokens=0)
+
+    row_a1 = {
+        "arm_id": "RAW_HISTORY_LLM",
+        "reasoning_budget_tokens": 0,
+        "world_id": "w1",
+        "case_id": "c1",
+        "action": "act_alpha",
+        "model_credited_succeeded": True,
+        "effective_payload_digest": "dig-1",
+        "prompt_digest": "p-1",
+    }
+    row_a2 = {
+        "arm_id": "RAW_HISTORY_LLM",
+        "reasoning_budget_tokens": 0,
+        "world_id": "w1",
+        "case_id": "c2",
+        "action": "act_beta",
+        "model_credited_succeeded": False,
+        "effective_payload_digest": "dig-2",
+        "prompt_digest": "p-2",
+    }
+
+    # 2. Mismatched (world_id, case_id) sets raise ValueError
+    with pytest.raises(ValueError, match="Mismatched"):
+        verify_transfer_determinism([row_a1, row_a2], [row_a1], arm_id="RAW_HISTORY_LLM")
+
+    # 3. Exact match
+    exact = verify_transfer_determinism(
+        [row_a1, row_a2], [row_a1, row_a2], arm_id="RAW_HISTORY_LLM"
+    )
+    assert exact["exact_match"] is True
+    assert exact["n_decisions"] == 2
+    assert exact["action_matches"] == 2
+    assert exact["action_diffs"] == 0
+    assert exact["same_payload_action_diffs"] == 0
+
+    # 4. One same-payload action diff + one different-payload action diff
+    row_b1 = dict(row_a1, action="act_gamma", model_credited_succeeded=False)  # same payload!
+    row_b2 = dict(row_a2, action="act_delta", effective_payload_digest="dig-2-other")
+    diff_res = verify_transfer_determinism(
+        [row_a1, row_a2], [row_b1, row_b2], arm_id="RAW_HISTORY_LLM"
+    )
+    assert diff_res["exact_match"] is False
+    assert diff_res["n_decisions"] == 2
+    assert diff_res["action_matches"] == 0
+    assert diff_res["action_diffs"] == 2
+    assert diff_res["same_payload_action_diffs"] == 1
+    assert len(diff_res["diff_cases"]) == 2
+
+    # 5. Codex P2 regression: receipts missing or with empty/non-string 'action' fail closed
+    no_action_row = {
+        "arm_id": "RAW_HISTORY_LLM",
+        "reasoning_budget_tokens": 0,
+        "world_id": "w1",
+        "case_id": "c1",
+    }
+    with pytest.raises(ValueError, match="missing usable 'action'"):
+        verify_transfer_determinism([no_action_row], [no_action_row], arm_id="RAW_HISTORY_LLM")
+
+    empty_action_row = dict(no_action_row, action="   ")
+    with pytest.raises(ValueError, match="missing usable 'action'"):
+        verify_transfer_determinism([row_a1], [empty_action_row], arm_id="RAW_HISTORY_LLM")
+
+
+def test_legacy_frozen_book_without_setup_latency_suppresses_latency_breakeven(
+    tmp_path: Path,
+) -> None:
+    """Codex P2 regression: legacy frozen books without setup_latency_ms do not fabricate 0ms."""
+
+    src_dir = tmp_path / "src_for_legacy"
+    run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=MockLLMM5ProposerBackend(),
+        include_fragility_probe=False,
+        include_adaptation=False,
+        custody_dir=src_dir,
+    )
+    legacy_doc = json.loads((src_dir / "frozen-m5-books.json").read_text(encoding="utf-8"))
+    for entry in legacy_doc["books"].values():
+        entry.pop("setup_latency_ms", None)
+    legacy_path = tmp_path / "legacy-frozen-m5-books.json"
+    legacy_path.write_text(json.dumps(legacy_doc, indent=2, sort_keys=True), encoding="utf-8")
+
+    out_dir = tmp_path / "legacy_swap_out"
+    swap_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        frozen_m5_books_path=legacy_path,
+        executor_backend=AdaptiveNeutralMockBackend(degrade_raw_history_g2=True),
+        include_fragility_probe=False,
+        include_adaptation=False,
+        custody_dir=out_dir,
+    )
+    assert swap_sum["status"] == "OK"
+    assert swap_sum["setup_cost_summary"]["setup_latency_ms"] is None
+    be_lat = swap_sum["transfer_by_reasoning_budget"]["rb0"][
+        "breakeven_latency_ms_c_over_s_vs_raw_history"
+    ]
+    assert be_lat["status"] == "unavailable_missing_setup_latency"
+    assert be_lat["setup_latency_ms"] is None
+    assert be_lat["break_even_decisions"] is None
+    assert be_lat["break_even_decisions_latency"] is None
+    assert "missing_inherited_setup_latency_ms" in be_lat["invalidation_reasons"]
+
+    reexported = json.loads((out_dir / "frozen-m5-books.json").read_text(encoding="utf-8"))
+    assert all(entry["setup_latency_ms"] is None for entry in reexported["books"].values())
