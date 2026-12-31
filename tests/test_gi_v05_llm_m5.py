@@ -1074,3 +1074,85 @@ def test_openai_compat_proposer_custody_and_thinking_toggle(
     assert rep["effective_payload_digest"] is not None
     assert rep["effective_payload_digest"] != rep["prompt_digest"]
     assert captured_payloads[0]["chat_template_kwargs"] == {"enable_thinking": True}
+
+
+def test_raw_to_activation_calibration_penalizes_pre_gen2_rejections() -> None:
+    """Overconfident proposer (0.9) with 1/4 active has raw_brier > 0.55."""
+
+    from resonance_world.experimental_runtime.gi_v04_m5 import _extract_direction_signature
+    from resonance_world.experimental_runtime.gi_v05_llm_m5 import CANONICAL_PUBLIC_PATTERNS
+
+    world = build_gi_v04_world(seed=20270401, law_polarity="normal")
+    ledger = build_neutral_source_ledger(world)
+    g1 = [r for r in ledger if r.generation == 1]
+    bad_seq = next(r.seq for r in g1 if not r.succeeded)
+    good_rec = next(r for r in g1 if r.succeeded and _extract_direction_signature(r.report_text))
+    good_pat = _extract_direction_signature(good_rec.report_text)[0]
+    other_pats = [p for p in CANONICAL_PUBLIC_PATTERNS if p != good_pat]
+    expected_dig = compute_precedent_digest(())
+
+    class _OverconfidentPartialProposer:
+        model_id = "overconfident-partial-mock"
+
+        def propose(self, *, prompt: str, seed: int) -> LLMProposalCallResult:
+            del prompt, seed
+            proposals = [
+                {
+                    "failure_pattern": good_pat,
+                    "applies_if": [good_pat],
+                    "excluded_if": [],
+                    "verified_action": good_rec.chosen_action,
+                    "source_alias": good_rec.service_alias,
+                    "evidence_seq": good_rec.seq,
+                    "predicted_effect": "stabilize",
+                    "falsifier": "fails",
+                    "hypothesis": "grounded",
+                    "expected_effect": "gen2_pass",
+                    "abort_if": "gen2_fail",
+                    "predicted_pass_prob": 0.9,
+                    "precedent_digest": expected_dig,
+                }
+            ]
+            for pat in other_pats:
+                proposals.append(
+                    {
+                        "failure_pattern": pat,
+                        "applies_if": [pat],
+                        "excluded_if": [],
+                        "verified_action": good_rec.chosen_action,
+                        "source_alias": good_rec.service_alias,
+                        "evidence_seq": bad_seq,
+                        "predicted_effect": "stabilize",
+                        "falsifier": "fails",
+                        "hypothesis": "ungrounded",
+                        "expected_effect": "gen2_pass",
+                        "abort_if": "gen2_fail",
+                        "predicted_pass_prob": 0.9,
+                        "precedent_digest": expected_dig,
+                    }
+                )
+            return LLMProposalCallResult(
+                raw_text=json.dumps(proposals),
+                model_id=self.model_id,
+                input_tokens=100,
+                output_tokens=100,
+                latency_ms=5.0,
+            )
+
+    _, rep = induce_and_validate_m5_with_llm(
+        ledger,
+        proposer_backend=_OverconfidentPartialProposer(),
+        require_calibration_fields=True,
+        seed=20270401,
+    )
+    assert rep["active_count"] == 1
+    assert rep["setup_malformed_reasons"].get("g1_grounding_mismatch", 0) == 3
+    # Conditional Gen-2 Brier sees only the 1 grounded proposal -> (0.9 - 1.0)^2 = 0.01
+    assert rep["calibration_summary"]["brier_score"] == pytest.approx(0.01, abs=1e-6)
+    # Unconditional raw-to-activation Brier penalizes all 3 pre-Gen-2 rejections -> 0.61 > 0.55
+    raw_cal = rep["raw_to_activation_calibration"]
+    assert raw_cal["n_raw_proposals"] == 4
+    assert raw_cal["mean_predicted_prob"] == pytest.approx(0.9, abs=1e-6)
+    assert raw_cal["empirical_activation_rate"] == pytest.approx(0.25, abs=1e-6)
+    assert raw_cal["brier_score"] == pytest.approx(0.61, abs=1e-6)
+    assert raw_cal["brier_score"] > 0.55

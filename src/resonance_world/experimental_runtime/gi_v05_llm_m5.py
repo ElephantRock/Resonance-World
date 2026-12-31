@@ -431,6 +431,8 @@ def parse_llm_m5_proposals(
     opaque_ref_mode: bool = False,
     max_proposals: int | None = len(CANONICAL_PUBLIC_PATTERNS),
     malformed_reasons_out: dict[str, int] | None = None,
+    raw_proposals_with_prob_out: list[tuple[int, float]] | None = None,
+    valid_raw_indices_out: list[int] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Parse structured JSON proposals strictly after checking/stripping <think> tags.
 
@@ -482,6 +484,16 @@ def parse_llm_m5_proposals(
     malformed = 0
 
     for idx, item in enumerate(raw_items):
+        if isinstance(item, dict) and raw_proposals_with_prob_out is not None:
+            raw_p = item.get("predicted_pass_prob")
+            if (
+                not isinstance(raw_p, bool)
+                and isinstance(raw_p, (int, float))
+                and math.isfinite(float(raw_p))
+                and 0.0 <= float(raw_p) <= 1.0
+            ):
+                raw_proposals_with_prob_out.append((idx, round(float(raw_p), 6)))
+
         if max_proposals is not None and idx >= max_proposals:
             malformed += 1
             _bump("too_many_proposals")
@@ -630,6 +642,8 @@ def parse_llm_m5_proposals(
         seen_exact.add(exact_key)
         seen_pattern_action.setdefault(pat, act)
         valid.append(entry)
+        if valid_raw_indices_out is not None:
+            valid_raw_indices_out.append(idx)
 
     return valid, malformed
 
@@ -1056,6 +1070,8 @@ def induce_and_validate_m5_with_llm(
 
     call_res = proposer_backend.propose(prompt=prompt, seed=seed)
     malformed_reasons: dict[str, int] = {}
+    raw_proposals_with_prob: list[tuple[int, float]] = []
+    valid_raw_indices: list[int] = []
     parsed_proposals, malformed_count = parse_llm_m5_proposals(
         call_res.raw_text,
         allowed_actions=allowed_actions,
@@ -1063,6 +1079,8 @@ def induce_and_validate_m5_with_llm(
         expected_precedent_digest=(expected_prec_digest if require_calibration_fields else None),
         opaque_ref_mode=blind_order_and_refs,
         malformed_reasons_out=malformed_reasons,
+        raw_proposals_with_prob_out=raw_proposals_with_prob,
+        valid_raw_indices_out=valid_raw_indices,
     )
 
     opaque_ref_to_seq: dict[str, int] = dict(blinding_meta.get("opaque_ref_to_seq", {}))
@@ -1074,10 +1092,11 @@ def induce_and_validate_m5_with_llm(
     pid_to_public_action: dict[str, str] = {}
     pid_to_predicted_prob: dict[str, float] = {}
     pid_to_filled_by_harness: dict[str, list[str]] = {}
+    pid_to_raw_idx: dict[str, int] = {}
     duplicate_rejected_blocked = 0
     accepted_pairs: set[tuple[str, str]] = set()
 
-    for cand in parsed_proposals:
+    for cand_idx, cand in enumerate(parsed_proposals):
         pat = str(cand["failure_pattern"])
         act = str(cand["verified_action"])
         if (pat, act) in precedent_blocked:
@@ -1136,6 +1155,8 @@ def induce_and_validate_m5_with_llm(
         proposed_ids.append(pid)
         pid_to_public_action[pid] = act
         pid_to_filled_by_harness[pid] = list(cand.get("filled_by_harness", ()))
+        if cand_idx < len(valid_raw_indices):
+            pid_to_raw_idx[pid] = valid_raw_indices[cand_idx]
         if "predicted_pass_prob" in cand:
             pid_to_predicted_prob[pid] = float(cand["predicted_pass_prob"])
 
@@ -1228,6 +1249,27 @@ def induce_and_validate_m5_with_llm(
         calibration_pairs,
         historical_baseline_rate=historical_baseline_rate,
     )
+    active_raw_indices = {
+        pid_to_raw_idx[p.principle_id]
+        for p in book.principles
+        if p.status == "active" and p.principle_id in pid_to_raw_idx
+    }
+    raw_outcomes = [
+        (prob, raw_idx in active_raw_indices) for raw_idx, prob in raw_proposals_with_prob
+    ]
+    raw_cal = compute_brier_calibration_summary(
+        raw_outcomes,
+        historical_baseline_rate=historical_baseline_rate,
+    )
+    raw_to_activation_calibration = {
+        "n_raw_proposals": raw_cal["n_evaluated"],
+        "brier_score": raw_cal["brier_score"],
+        "baseline_brier": raw_cal["baseline_brier"],
+        "brier_skill_score": raw_cal["brier_skill_score"],
+        "mean_predicted_prob": raw_cal["mean_predicted_prob"],
+        "empirical_activation_rate": raw_cal["empirical_pass_rate"],
+        "beats_historical_baseline": raw_cal["beats_historical_baseline"],
+    }
     cost_report = {
         "world_scope_id": scope_tag,
         "induction_status": "OK" if active_n > 0 else "INDUCTION_FAILED",
@@ -1258,6 +1300,7 @@ def induce_and_validate_m5_with_llm(
         "require_calibration_fields": require_calibration_fields,
         "proposal_outcomes": proposal_outcomes,
         "calibration_summary": calibration_summary,
+        "raw_to_activation_calibration": raw_to_activation_calibration,
         "abstained_precedents_emitted": abstained_precedents_emitted,
         "proposed_count": len(proposed_ids),
         "active_count": active_n,

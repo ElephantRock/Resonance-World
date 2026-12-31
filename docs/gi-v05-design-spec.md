@@ -119,3 +119,21 @@ Closing the structural loopholes uncovered during adversarial stress testing whi
    - `DeterministicCeilingM5ProposerBackend` (`--proposer-mode deterministic-ceiling`) provides a zero-token public-Gen-1-only ceiling proposer (`setup_tokens = 0`) that defaults to `normalize_excluded_if=True` (emitting `excluded_if=[]` to match live `A/B` cards, with `normalize_excluded_if=False` available for diagnostic `_OPPOSITE_CUES` injection), sorts proposals deterministically by displayed pattern order, and stamps `m5_book_source="deterministic_ceiling"` in both the summary and `frozen-m5-books.json`.
    - Every non-aborted pilot exports `frozen-m5-books.json` (sealed into `CUSTODY_SHA256SUMS.json`) keyed by `"{seed}:{law_polarity}"` with `world_id`, `seed`, `law_polarity`, `action_mode`, `source_ledger_sha256`, `canonical_to_public`, `card_template_version` (`"gi-v05-card-template-v1"`), `proposer_model_id`, `setup_total_tokens`, and `cards`.
    - Loading `--proposer-mode load-frozen-books --load-m5-books-from <path>` validates all 7 bindings fail-closed (`ValueError`) before any executor call, records `m5_book_source="loaded_frozen_books"`, `loaded_books_sha256`, and `setup_cost_inherited_from_book`, and charges the inherited setup cost in economic break-even.
+
+---
+
+## 7. Confirmatory-Prep Hardening (`canonicalize_v05_cards_for_display`, Anchored Book Lock, `raw_brier`, Latency Break-Even & Determinism Audit)
+
+Closing the five methodological audit items surfaced during the exploratory closeout (`docs/gi-v05-pilot-closeout.md`) prior to freezing any `GI-v0.5` confirmatory preregistration:
+
+1. **Canonical Card Display Ordering & Display IDs (`canonicalize_v05_cards_for_display`):**
+   - Deterministically orders active M5 cards by the world's `displayed_pattern_order` (fallback `CANONICAL_PUBLIC_PATTERNS`, secondary tie-break `(failure_pattern, recommended_action)`), preserves the historical acceptance ID in `original_principle_id`, and assigns canonical display IDs `p-v05-0000..` by final display position.
+   - Applied both in `_book_to_v05_cards` and when loading `frozen-m5-books.json`, guaranteeing `84/84` `prompt_digest` parity across any two content-identical books (such as Arm `B` and Arm `C`) regardless of proposer output permutation.
+2. **Cryptographic Anchor Lock on Frozen M5 Books (`--expected-books-sha256` + Sibling `CUSTODY_SHA256SUMS.json`):**
+   - `run_gi_v05_pilot_suite(..., expected_books_sha256=...)` (CLI `--expected-books-sha256`) rejects any mismatch against `loaded_books_sha256` with `ValueError` before issuing executor calls.
+   - Whenever a sibling `CUSTODY_SHA256SUMS.json` exists next to `frozen-m5-books.json`, its recorded SHA-256 entry is verified fail-closed (`ValueError` on tampering to card actions or `setup_total_tokens`), recording `books_sha256_verified_against_anchor: bool` and inheriting `setup_latency_ms` alongside `setup_total_tokens`.
+3. **Unconditional Proposer Calibration (`raw_to_activation_calibration`), Latency Break-Even & 4-Axis `G2` Summary:**
+   - `induce_and_validate_m5_with_llm` retains `calibration_summary` (Gen-2 conditional) for backward compatibility and adds `raw_to_activation_calibration` over **all** readable raw proposals carrying `predicted_pass_prob` (scoring pre-Gen-2 rejections as `0.0` and only `active` principles as `1.0`), aggregated in `setup_cost_summary` (`mean_proposer_raw_brier_score`, `mean_proposer_raw_confidence`, `mean_proposer_activation_rate`).
+   - Each RB transfer summary adds per-arm `latency_ms_per_decision`, `clean_latency_ms_per_decision`, `breakeven_latency_ms_c_over_s_vs_raw_history` (with identical degenerate-arm guards), and explicit 4-axis `g2_by_axis` (`pair_cache_g2`, `pair_inv_g2`, `pair_law_g2`, `pair_para_g2`).
+4. **Fail-Closed Transfer Determinism Auditor (`verify_transfer_determinism`):**
+   - Exported from `gi_v05_arena.py`, verifies decision-level action agreement on `(world_id, case_id)` using canonical receipt keys (`arm_id`, `reasoning_budget_tokens`, `action`, `model_credited_succeeded`, `effective_payload_digest`, `prompt_digest`), raises `ValueError` on zero-denominator or mismatched case sets, and isolates `same_payload_action_diffs`.

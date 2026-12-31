@@ -1148,9 +1148,198 @@ def run_gi_v05_adaptation_episode(
 # ---------------------------------------------------------------------------
 
 
+_G2_CANONICAL_PAIR_IDS: tuple[str, ...] = (
+    "pair_cache_g2",
+    "pair_inv_g2",
+    "pair_law_g2",
+    "pair_para_g2",
+)
+
+
+def _resolve_world_displayed_pattern_order(
+    *,
+    seed: int,
+    scope_tag: str,
+    blind_order_and_refs: bool,
+) -> list[str]:
+    order = list(CANONICAL_PUBLIC_PATTERNS)
+    if blind_order_and_refs:
+        rng = random.Random(f"gi-v05-pat-order:{seed}:{scope_tag}")
+        rng.shuffle(order)
+    return order
+
+
+def canonicalize_v05_cards_for_display(
+    cards: Sequence[Mapping[str, Any]],
+    *,
+    pattern_order: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Deterministically order active M5 cards and normalize display principle IDs.
+
+    Preserves the historical acceptance ID in ``original_principle_id`` while
+    assigning canonical display IDs ``p-v05-0000..`` according to final display
+    position so content-identical books yield 100% identical ``prompt_digest``
+    regardless of proposer output permutation.
+    """
+
+    order = list(pattern_order) if pattern_order else list(CANONICAL_PUBLIC_PATTERNS)
+    rank = {str(p): idx for idx, p in enumerate(order)}
+    copied = [dict(c) for c in cards]
+    copied.sort(
+        key=lambda c: (
+            rank.get(str(c.get("failure_pattern", "")), len(rank)),
+            str(c.get("failure_pattern", "")),
+            str(c.get("recommended_action", "")),
+        )
+    )
+    result: list[dict[str, Any]] = []
+    for idx, card in enumerate(copied):
+        orig_id = str(card.get("original_principle_id") or card.get("principle_id") or "")
+        card["original_principle_id"] = orig_id
+        card["principle_id"] = f"p-v05-{idx:04d}"
+        result.append(card)
+    return result
+
+
+def _summarize_g2_by_axis(receipts: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    by_pair: dict[tuple[str, str], dict[str, bool]] = {}
+    for r in receipts:
+        if str(r.get("schema_level", "")) != "G2":
+            continue
+        pid = str(r.get("pair_id", ""))
+        side = str(r.get("pair_side", ""))
+        if not pid or not side:
+            continue
+        base_world_key = str(r.get("world_id", "")).rsplit("-", 1)[0]
+        key = (base_world_key, pid)
+        credited = (
+            not str(r.get("used_layer", "")).startswith("llm_malformed:")
+            and not bool(r.get("malformed", False))
+            and bool(r.get("succeeded", False))
+        )
+        by_pair.setdefault(key, {})[side] = credited
+
+    pair_ids = list(_G2_CANONICAL_PAIR_IDS)
+    for _, pid in sorted(by_pair.keys()):
+        if pid not in pair_ids:
+            pair_ids.append(pid)
+
+    summary: dict[str, dict[str, Any]] = {}
+    for pid in pair_ids:
+        matching = [
+            (sides["A"] and sides["B"])
+            for (_, k_pid), sides in by_pair.items()
+            if k_pid == pid and set(sides.keys()) == {"A", "B"}
+        ]
+        tot = len(matching)
+        ok = sum(1 for v in matching if v)
+        summary[pid] = {
+            "correct": ok,
+            "total": tot,
+            "rate": round(ok / tot, 4) if tot else 0.0,
+        }
+    return summary
+
+
+def verify_transfer_determinism(
+    receipts_a: Sequence[Mapping[str, Any]],
+    receipts_b: Sequence[Mapping[str, Any]],
+    *,
+    arm_id: str,
+    reasoning_budget_tokens: int = 0,
+) -> dict[str, Any]:
+    """Audit decision-level determinism between two transfer-receipt sequences.
+
+    Fails closed (raises ``ValueError``) on zero matched decisions or mismatched
+    ``(world_id, case_id)`` sets, and explicitly distinguishes action diffs that
+    occurred despite identical ``effective_payload_digest``.
+    """
+
+    def _index(
+        rows: Sequence[Mapping[str, Any]], label: str
+    ) -> dict[tuple[str, str], Mapping[str, Any]]:
+        indexed: dict[tuple[str, str], Mapping[str, Any]] = {}
+        for row in rows:
+            if str(row.get("arm_id", "")) != arm_id:
+                continue
+            if int(row.get("reasoning_budget_tokens", 0)) != int(reasoning_budget_tokens):
+                continue
+            if "world_id" not in row or "case_id" not in row:
+                raise ValueError(f"{label} receipt missing world_id/case_id for arm {arm_id!r}")
+            key = (str(row["world_id"]), str(row["case_id"]))
+            if key in indexed:
+                raise ValueError(f"Duplicate receipt key {key!r} in {label} for arm {arm_id!r}")
+            indexed[key] = row
+        return indexed
+
+    map_a = _index(receipts_a, "receipts_a")
+    map_b = _index(receipts_b, "receipts_b")
+    if not map_a or not map_b:
+        raise ValueError(
+            f"Zero transfer decisions found for arm_id={arm_id!r}, "
+            f"reasoning_budget_tokens={int(reasoning_budget_tokens)} "
+            f"(a={len(map_a)}, b={len(map_b)})"
+        )
+    keys_a = set(map_a.keys())
+    keys_b = set(map_b.keys())
+    if keys_a != keys_b:
+        only_a = sorted(keys_a - keys_b)[:5]
+        only_b = sorted(keys_b - keys_a)[:5]
+        raise ValueError(
+            f"Mismatched (world_id, case_id) sets for arm_id={arm_id!r}: "
+            f"only_in_a={only_a}, only_in_b={only_b}"
+        )
+
+    action_matches = 0
+    action_diffs = 0
+    same_payload_action_diffs = 0
+    diff_cases: list[dict[str, Any]] = []
+    for key in sorted(keys_a):
+        ra = map_a[key]
+        rb = map_b[key]
+        act_a = str(ra.get("action", ""))
+        act_b = str(rb.get("action", ""))
+        if act_a == act_b:
+            action_matches += 1
+        else:
+            action_diffs += 1
+            eff_a = ra.get("effective_payload_digest")
+            eff_b = rb.get("effective_payload_digest")
+            same_eff = eff_a is not None and eff_a == eff_b
+            if same_eff:
+                same_payload_action_diffs += 1
+            pd_a = ra.get("prompt_digest")
+            pd_b = rb.get("prompt_digest")
+            diff_cases.append(
+                {
+                    "world_id": key[0],
+                    "case_id": key[1],
+                    "action_a": act_a,
+                    "action_b": act_b,
+                    "succeeded_a": bool(ra.get("model_credited_succeeded", False)),
+                    "succeeded_b": bool(rb.get("model_credited_succeeded", False)),
+                    "same_effective_payload_digest": same_eff,
+                    "same_prompt_digest": pd_a is not None and pd_a == pd_b,
+                }
+            )
+
+    return {
+        "arm_id": arm_id,
+        "reasoning_budget_tokens": int(reasoning_budget_tokens),
+        "n_decisions": len(keys_a),
+        "action_matches": action_matches,
+        "action_diffs": action_diffs,
+        "same_payload_action_diffs": same_payload_action_diffs,
+        "exact_match": action_diffs == 0,
+        "diff_cases": diff_cases,
+    }
+
+
 def _book_to_v05_cards(
     book: Any,
     public_actions: Mapping[str, str],
+    *,
+    pattern_order: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     cards: list[dict[str, Any]] = []
     for p in book.principles:
@@ -1172,7 +1361,7 @@ def _book_to_v05_cards(
                 "is_placebo_cross_domain": False,
             }
         )
-    return cards
+    return canonicalize_v05_cards_for_display(cards, pattern_order=pattern_order)
 
 
 def run_gi_v05_pilot_suite(
@@ -1186,6 +1375,7 @@ def run_gi_v05_pilot_suite(
     require_calibration_fields: bool = True,
     blind_order_and_refs: bool = True,
     frozen_m5_books_path: Path | None = None,
+    expected_books_sha256: str | None = None,
     precedents: Sequence[Mapping[str, Any]] = (),
     include_fragility_probe: bool = True,
     include_adaptation: bool = True,
@@ -1218,6 +1408,7 @@ def run_gi_v05_pilot_suite(
 
     loaded_books_map: dict[str, Any] | None = None
     loaded_books_sha256: str | None = None
+    books_sha256_verified_against_anchor = False
     m5_book_source = (
         "deterministic_ceiling"
         if isinstance(proposer, DeterministicCeilingM5ProposerBackend)
@@ -1228,6 +1419,31 @@ def run_gi_v05_pilot_suite(
         book_path = Path(frozen_m5_books_path)
         raw_bytes = book_path.read_bytes()
         loaded_books_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        if expected_books_sha256 is not None:
+            exp_norm = str(expected_books_sha256).strip().lower()
+            if loaded_books_sha256.lower() != exp_norm:
+                raise ValueError(
+                    f"Frozen M5 books SHA-256 mismatch for {book_path}: "
+                    f"actual={loaded_books_sha256} != expected={exp_norm}"
+                )
+            books_sha256_verified_against_anchor = True
+        sibling_manifest = book_path.parent / "CUSTODY_SHA256SUMS.json"
+        if sibling_manifest.is_file():
+            try:
+                manifest_doc = json.loads(sibling_manifest.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise ValueError(
+                    f"Failed to parse sibling custody manifest {sibling_manifest}: {exc}"
+                ) from exc
+            manifest_files = manifest_doc.get("files") if isinstance(manifest_doc, dict) else None
+            if isinstance(manifest_files, dict) and book_path.name in manifest_files:
+                recorded_sha = str(manifest_files[book_path.name]).strip().lower()
+                if loaded_books_sha256.lower() != recorded_sha:
+                    raise ValueError(
+                        f"Frozen M5 books SHA-256 tamper detected against {sibling_manifest}: "
+                        f"actual={loaded_books_sha256} != manifest={recorded_sha}"
+                    )
+                books_sha256_verified_against_anchor = True
         loaded_doc = json.loads(raw_bytes.decode("utf-8"))
         if not isinstance(loaded_doc, dict) or not isinstance(loaded_doc.get("books"), dict):
             raise ValueError(
@@ -1300,8 +1516,22 @@ def run_gi_v05_pilot_suite(
                 raw_cards = entry.get("cards")
                 if not isinstance(raw_cards, list):
                     raise ValueError(f"Frozen M5 book cards must be a list for {wp_key}")
-                cards = [dict(c) for c in raw_cards]
+                display_order = (
+                    list(entry["displayed_pattern_order"])
+                    if isinstance(entry.get("displayed_pattern_order"), list)
+                    and entry["displayed_pattern_order"]
+                    else _resolve_world_displayed_pattern_order(
+                        seed=seed,
+                        scope_tag=w.world_id,
+                        blind_order_and_refs=bool(blind_order_and_refs),
+                    )
+                )
+                cards = canonicalize_v05_cards_for_display(
+                    raw_cards,
+                    pattern_order=display_order,
+                )
                 inherited_tokens = int(entry.get("setup_total_tokens", 0))
+                inherited_latency_ms = round(float(entry.get("setup_latency_ms", 0.0)), 3)
                 assert setup_cost_inherited_from_book is not None
                 setup_cost_inherited_from_book += inherited_tokens
                 active_n = len(cards)
@@ -1312,17 +1542,24 @@ def run_gi_v05_pilot_suite(
                     "proposer_model_id": str(entry.get("proposer_model_id", "loaded-frozen-book")),
                     "m5_book_source": "loaded_frozen_books",
                     "loaded_books_sha256": loaded_books_sha256,
+                    "displayed_pattern_order": display_order,
                     "source_ledger_sha256": ledger_sha,
                     "card_template_version": GI_V05_CARD_TEMPLATE_VERSION,
                     "setup_calls": 0,
                     "setup_input_tokens": 0,
                     "setup_output_tokens": 0,
                     "setup_total_tokens": inherited_tokens,
-                    "setup_latency_ms": 0.0,
+                    "setup_latency_ms": inherited_latency_ms,
                     "setup_malformed_proposals": 0,
                     "setup_malformed_reasons": {},
                     "duplicate_rejected_proposals_blocked": 0,
                     "calibration_summary": {"brier_score": None},
+                    "raw_to_activation_calibration": {
+                        "n_raw_proposals": 0,
+                        "brier_score": None,
+                        "mean_predicted_prob": None,
+                        "empirical_activation_rate": None,
+                    },
                     "proposed_count": active_n,
                     "active_count": active_n,
                     "abstained_count": 0,
@@ -1373,7 +1610,11 @@ def run_gi_v05_pilot_suite(
                 precedents_by_world.setdefault(w.world_id, []).extend(
                     rep.get("abstained_precedents_emitted", [])
                 )
-                cards = _book_to_v05_cards(book, rep["principle_public_actions"])
+                cards = _book_to_v05_cards(
+                    book,
+                    rep["principle_public_actions"],
+                    pattern_order=rep.get("displayed_pattern_order"),
+                )
 
             frozen_books_entries[wp_key] = {
                 "world_id": w.world_id,
@@ -1382,9 +1623,13 @@ def run_gi_v05_pilot_suite(
                 "action_mode": action_mode,
                 "source_ledger_sha256": ledger_sha,
                 "canonical_to_public": dict(w.canonical_to_public),
+                "displayed_pattern_order": list(
+                    rep.get("displayed_pattern_order", CANONICAL_PUBLIC_PATTERNS)
+                ),
                 "card_template_version": GI_V05_CARD_TEMPLATE_VERSION,
                 "proposer_model_id": str(rep.get("proposer_model_id", proposer.model_id)),
                 "setup_total_tokens": int(rep.get("setup_total_tokens", 0)),
+                "setup_latency_ms": round(float(rep.get("setup_latency_ms", 0.0)), 3),
                 "cards": cards,
             }
             m5_cards_by_wp[(seed, pol)] = cards
@@ -1428,13 +1673,35 @@ def run_gi_v05_pilot_suite(
         round(worlds_with_zero_active / worlds_total, 6) if worlds_total else 0.0
     )
 
-    # Aggregate Brier calibration across all induction calls
+    # Aggregate Brier calibration across all induction calls (Gen-2 conditional & raw-to-activation)
     brier_scores = [
         r["calibration_summary"]["brier_score"]
         for r in setup_reports
         if r["calibration_summary"]["brier_score"] is not None
     ]
     mean_brier = round(sum(brier_scores) / len(brier_scores), 6) if brier_scores else None
+
+    raw_briers = [
+        r["raw_to_activation_calibration"]["brier_score"]
+        for r in setup_reports
+        if isinstance(r.get("raw_to_activation_calibration"), dict)
+        and r["raw_to_activation_calibration"].get("brier_score") is not None
+    ]
+    raw_confs = [
+        r["raw_to_activation_calibration"]["mean_predicted_prob"]
+        for r in setup_reports
+        if isinstance(r.get("raw_to_activation_calibration"), dict)
+        and r["raw_to_activation_calibration"].get("mean_predicted_prob") is not None
+    ]
+    raw_act_rates = [
+        r["raw_to_activation_calibration"]["empirical_activation_rate"]
+        for r in setup_reports
+        if isinstance(r.get("raw_to_activation_calibration"), dict)
+        and r["raw_to_activation_calibration"].get("empirical_activation_rate") is not None
+    ]
+    mean_raw_brier = round(sum(raw_briers) / len(raw_briers), 6) if raw_briers else None
+    mean_raw_conf = round(sum(raw_confs) / len(raw_confs), 6) if raw_confs else None
+    mean_raw_act_rate = round(sum(raw_act_rates) / len(raw_act_rates), 6) if raw_act_rates else None
 
     setup_cost_summary: dict[str, Any] = {
         "setup_calls_total": c_calls_total,
@@ -1444,10 +1711,14 @@ def run_gi_v05_pilot_suite(
         "setup_malformed_reasons": dict(sorted(malformed_reasons_total.items())),
         "duplicate_rejected_proposals_blocked": c_dup_blocked,
         "mean_proposer_brier_score": mean_brier,
+        "mean_proposer_raw_brier_score": mean_raw_brier,
+        "mean_proposer_raw_confidence": mean_raw_conf,
+        "mean_proposer_activation_rate": mean_raw_act_rate,
         "require_calibration_fields": require_calibration_fields,
         "blind_order_and_refs": bool(blind_order_and_refs),
         "m5_book_source": m5_book_source,
         "loaded_books_sha256": loaded_books_sha256,
+        "books_sha256_verified_against_anchor": books_sha256_verified_against_anchor,
         "setup_cost_inherited_from_book": setup_cost_inherited_from_book,
         "worlds_total": worlds_total,
         "worlds_with_zero_active": worlds_with_zero_active,
@@ -1545,6 +1816,7 @@ def run_gi_v05_pilot_suite(
             "blind_order_and_refs": bool(blind_order_and_refs),
             "m5_book_source": m5_book_source,
             "loaded_books_sha256": loaded_books_sha256,
+            "books_sha256_verified_against_anchor": books_sha256_verified_against_anchor,
             "setup_cost_inherited_from_book": setup_cost_inherited_from_book,
             "action_mode": action_mode,
             "seeds": list(seeds),
@@ -1727,12 +1999,17 @@ def run_gi_v05_pilot_suite(
                         all_transfer_receipts.append(rec_row)
 
         arm_summaries: dict[str, Any] = {}
+        g2_by_axis_by_arm: dict[str, dict[str, dict[str, Any]]] = {}
         clean_arm_scores: dict[str, dict[str, Any]] = {}
         clean_tok_per_dec_by_arm: dict[str, float] = {}
+        clean_lat_per_dec_by_arm: dict[str, float] = {}
         clean_malformed_rate_by_arm: dict[str, float] = {}
         truncated_thinking_count = 0
         for arm_id in GI_V05_TRANSFER_ARMS:
-            sc_all = _score_arm_receipts(arm_recs[arm_id])
+            sc_all = dict(_score_arm_receipts(arm_recs[arm_id]))
+            g2_axes = _summarize_g2_by_axis(arm_recs[arm_id])
+            sc_all["g2_by_axis"] = g2_axes
+            g2_by_axis_by_arm[arm_id] = g2_axes
             clean_rows = arm_clean_recs[arm_id] if arm_clean_recs[arm_id] else arm_recs[arm_id]
             sc_clean = _score_arm_receipts(clean_rows)
             clean_arm_scores[arm_id] = sc_clean
@@ -1741,6 +2018,8 @@ def run_gi_v05_pilot_suite(
             )
             n_dec = sc_all["decisions_total"]
             tok_per_dec = arm_tokens[arm_id] / n_dec if n_dec else 0.0
+            lat_sum_all = sum(float(r["latency_ms"]) for r in arm_recs[arm_id])
+            lat_per_dec = lat_sum_all / n_dec if n_dec else 0.0
             malf_all = sum(int(bool(r["malformed"])) for r in arm_recs[arm_id])
             malf_rate = round(malf_all / n_dec, 6) if n_dec else 0.0
             clean_tok_sum = sum(
@@ -1748,6 +2027,9 @@ def run_gi_v05_pilot_suite(
             )
             clean_tok_per_dec = clean_tok_sum / len(clean_rows) if clean_rows else 0.0
             clean_tok_per_dec_by_arm[arm_id] = round(clean_tok_per_dec, 4)
+            clean_lat_sum = sum(float(r["latency_ms"]) for r in clean_rows)
+            clean_lat_per_dec = clean_lat_sum / len(clean_rows) if clean_rows else 0.0
+            clean_lat_per_dec_by_arm[arm_id] = round(clean_lat_per_dec, 4)
             clean_malf_cnt = sum(int(bool(r["malformed"])) for r in clean_rows)
             clean_malformed_rate_by_arm[arm_id] = (
                 round(clean_malf_cnt / len(clean_rows), 6) if clean_rows else 0.0
@@ -1773,6 +2055,8 @@ def run_gi_v05_pilot_suite(
                 "total_tokens": arm_tokens[arm_id],
                 "tokens_per_decision": round(tok_per_dec, 4),
                 "clean_tokens_per_decision": clean_tok_per_dec_by_arm[arm_id],
+                "latency_ms_per_decision": round(lat_per_dec, 4),
+                "clean_latency_ms_per_decision": clean_lat_per_dec_by_arm[arm_id],
                 "successes_per_1k_output_tokens": (
                     round(1000.0 * sc_all["decisions_correct"] / arm_out_tokens[arm_id], 2)
                     if arm_out_tokens[arm_id]
@@ -1784,16 +2068,6 @@ def run_gi_v05_pilot_suite(
         rh_sc = clean_arm_scores["RAW_HISTORY_LLM"]
         pl_sc = clean_arm_scores["PLACEBO_CROSS_DOMAIN_M5"]
         beats_placebo_g2 = float(a9_sc["g2_pair_rate"]) > float(pl_sc["g2_pair_rate"])
-        be_vs_rh = dict(
-            compute_economic_breakeven(
-                setup_cost_c=float(c_tokens_total),
-                arm_marginal_cost=float(clean_tok_per_dec_by_arm["A9_LLM_INDUCED_M5"]),
-                baseline_marginal_cost=float(clean_tok_per_dec_by_arm["RAW_HISTORY_LLM"]),
-                arm_accuracy=float(a9_sc["decision_rate"]),
-                baseline_accuracy=float(rh_sc["decision_rate"]),
-            )
-        )
-        be_vs_rh["setup_cost_includes_excluded_worlds"] = bool(induction_failed_world_ids)
         invalidation_reasons: list[str] = []
         a9_malf_rate = clean_malformed_rate_by_arm["A9_LLM_INDUCED_M5"]
         rh_malf_rate = clean_malformed_rate_by_arm["RAW_HISTORY_LLM"]
@@ -1807,24 +2081,62 @@ def run_gi_v05_pilot_suite(
             invalidation_reasons.append("a9_failed_to_beat_placebo_g2")
         if float(a9_sc["g2_pair_rate"]) < float(rh_sc["g2_pair_rate"]):
             invalidation_reasons.append("a9_g2_pair_below_raw_history")
-        if invalidation_reasons:
-            be_vs_rh["break_even_decisions"] = None
-            degenerate_set = {
-                "a9_malformed_rate_exceeded",
-                "raw_history_malformed_rate_exceeded",
-                "a9_g2_pair_rate_zero",
-                "a9_failed_to_beat_placebo_g2",
-            }
-            if any(reason in degenerate_set for reason in invalidation_reasons):
-                be_vs_rh["status"] = "invalid_degenerate_arm"
-            else:
-                be_vs_rh["status"] = "lower_quality_than_baseline"
-        be_vs_rh["invalidation_reasons"] = invalidation_reasons
+
+        def _apply_breakeven_guards(
+            be_dict: dict[str, Any], reasons: Sequence[str]
+        ) -> dict[str, Any]:
+            be_dict["setup_cost_includes_excluded_worlds"] = bool(induction_failed_world_ids)
+            if reasons:
+                be_dict["break_even_decisions"] = None
+                degenerate_set = {
+                    "a9_malformed_rate_exceeded",
+                    "raw_history_malformed_rate_exceeded",
+                    "a9_g2_pair_rate_zero",
+                    "a9_failed_to_beat_placebo_g2",
+                }
+                if any(reason in degenerate_set for reason in reasons):
+                    be_dict["status"] = "invalid_degenerate_arm"
+                else:
+                    be_dict["status"] = "lower_quality_than_baseline"
+            be_dict["invalidation_reasons"] = list(reasons)
+            return be_dict
+
+        be_vs_rh = _apply_breakeven_guards(
+            dict(
+                compute_economic_breakeven(
+                    setup_cost_c=float(c_tokens_total),
+                    arm_marginal_cost=float(clean_tok_per_dec_by_arm["A9_LLM_INDUCED_M5"]),
+                    baseline_marginal_cost=float(clean_tok_per_dec_by_arm["RAW_HISTORY_LLM"]),
+                    arm_accuracy=float(a9_sc["decision_rate"]),
+                    baseline_accuracy=float(rh_sc["decision_rate"]),
+                )
+            ),
+            invalidation_reasons,
+        )
+        a9_clean_lat = float(clean_lat_per_dec_by_arm["A9_LLM_INDUCED_M5"])
+        rh_clean_lat = float(clean_lat_per_dec_by_arm["RAW_HISTORY_LLM"])
+        be_lat_vs_rh = _apply_breakeven_guards(
+            dict(
+                compute_economic_breakeven(
+                    setup_cost_c=float(c_lat_total),
+                    arm_marginal_cost=a9_clean_lat,
+                    baseline_marginal_cost=rh_clean_lat,
+                    arm_accuracy=float(a9_sc["decision_rate"]),
+                    baseline_accuracy=float(rh_sc["decision_rate"]),
+                )
+            ),
+            invalidation_reasons,
+        )
+        be_lat_vs_rh["setup_latency_ms"] = round(float(c_lat_total), 3)
+        be_lat_vs_rh["marginal_latency_savings_ms"] = round(rh_clean_lat - a9_clean_lat, 4)
+        be_lat_vs_rh["break_even_decisions_latency"] = be_lat_vs_rh["break_even_decisions"]
+
         rb_results[f"rb{int(rb)}"] = {
             "reasoning_budget_tokens": int(rb),
             "applied_request_options": wrapped.build_budget_request_options(),
             "truncated_thinking_count": truncated_thinking_count,
             "arms": arm_summaries,
+            "g2_by_axis": g2_by_axis_by_arm,
             "contrasts_g2": {
                 "delta_a9_minus_raw_history": round(
                     float(a9_sc["g2_pair_rate"]) - float(rh_sc["g2_pair_rate"]), 6
@@ -1836,6 +2148,7 @@ def run_gi_v05_pilot_suite(
                 "excluded_induction_failed_worlds": induction_failed_world_ids,
             },
             "breakeven_tokens_c_over_s_vs_raw_history": be_vs_rh,
+            "breakeven_latency_ms_c_over_s_vs_raw_history": be_lat_vs_rh,
         }
 
     # Optional hardened GI-v0.5 adaptation suite (bursty noise + order-independent shift + relapse)
@@ -1894,6 +2207,7 @@ def run_gi_v05_pilot_suite(
         "blind_order_and_refs": bool(blind_order_and_refs),
         "m5_book_source": m5_book_source,
         "loaded_books_sha256": loaded_books_sha256,
+        "books_sha256_verified_against_anchor": books_sha256_verified_against_anchor,
         "setup_cost_inherited_from_book": setup_cost_inherited_from_book,
         "action_mode": action_mode,
         "seeds": list(seeds),
@@ -1929,7 +2243,9 @@ __all__ = [
     "build_gi_v05_world",
     "build_placebo_cross_domain_m5_cards",
     "build_v05_transfer_prompt",
+    "canonicalize_v05_cards_for_display",
     "resolve_v05_shifted_action",
     "run_gi_v05_adaptation_episode",
     "run_gi_v05_pilot_suite",
+    "verify_transfer_determinism",
 ]
