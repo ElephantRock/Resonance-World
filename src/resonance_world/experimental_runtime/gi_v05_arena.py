@@ -1446,14 +1446,24 @@ def run_gi_v05_pilot_suite(
                     f"Failed to parse sibling custody manifest {sibling_manifest}: {exc}"
                 ) from exc
             manifest_files = manifest_doc.get("files") if isinstance(manifest_doc, dict) else None
-            if isinstance(manifest_files, dict) and book_path.name in manifest_files:
-                recorded_sha = str(manifest_files[book_path.name]).strip().lower()
-                if loaded_books_sha256.lower() != recorded_sha:
-                    raise ValueError(
-                        f"Frozen M5 books SHA-256 tamper detected against {sibling_manifest}: "
-                        f"actual={loaded_books_sha256} != manifest={recorded_sha}"
-                    )
-                books_sha256_verified_against_anchor = True
+            if not isinstance(manifest_files, dict) or book_path.name not in manifest_files:
+                raise ValueError(
+                    f"Sibling custody manifest {sibling_manifest} missing checksum entry "
+                    f"for {book_path.name!r}"
+                )
+            recorded_raw = manifest_files[book_path.name]
+            if not isinstance(recorded_raw, str) or not recorded_raw.strip():
+                raise ValueError(
+                    f"Sibling custody manifest {sibling_manifest} has empty/invalid checksum "
+                    f"for {book_path.name!r}"
+                )
+            recorded_sha = recorded_raw.strip().lower()
+            if loaded_books_sha256.lower() != recorded_sha:
+                raise ValueError(
+                    f"Frozen M5 books SHA-256 tamper detected against {sibling_manifest}: "
+                    f"actual={loaded_books_sha256} != manifest={recorded_sha}"
+                )
+            books_sha256_verified_against_anchor = True
         loaded_doc = json.loads(raw_bytes.decode("utf-8"))
         if not isinstance(loaded_doc, dict) or not isinstance(loaded_doc.get("books"), dict):
             raise ValueError(

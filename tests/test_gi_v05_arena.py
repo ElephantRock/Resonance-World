@@ -1360,6 +1360,32 @@ def test_frozen_books_cryptographic_anchor_rejects_card_and_cost_tampering(tmp_p
             include_adaptation=False,
         )
 
+    # 4. Codex P2 regression: incomplete sibling CUSTODY_SHA256SUMS.json fails closed
+    for idx, bad_manifest in enumerate(
+        (
+            {},
+            {"files": {"other-file.json": "a" * 64}},
+            {"files": {"frozen-m5-books.json": ""}},
+        )
+    ):
+        inc_dir = tmp_path / f"incomplete_manifest_{idx}"
+        inc_dir.mkdir()
+        (inc_dir / "CUSTODY_SHA256SUMS.json").write_text(
+            json.dumps(bad_manifest), encoding="utf-8"
+        )
+        inc_book = inc_dir / "frozen-m5-books.json"
+        inc_book.write_text(frozen_path.read_text(encoding="utf-8"), encoding="utf-8")
+        with pytest.raises(ValueError, match="Sibling custody manifest"):
+            run_gi_v05_pilot_suite(
+                seeds=(20270401,),
+                polarities=("normal", "inverted"),
+                action_mode="neutral",
+                reasoning_budgets=(0,),
+                frozen_m5_books_path=inc_book,
+                include_fragility_probe=False,
+                include_adaptation=False,
+            )
+
 
 def test_latency_breakeven_and_g2_by_axis_summary() -> None:
     """Transfer summary reports latency break-even and explicit 4-axis G2 breakdown."""
