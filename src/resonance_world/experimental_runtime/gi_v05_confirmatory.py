@@ -787,6 +787,19 @@ def run_gi_v05_confirmatory_campaign(
     if len(set(seed_list)) != len(seed_list):
         raise ValueError("Duplicate seeds provided to confirmatory campaign")
 
+    eff_s8_seed: int | None = None
+    if include_s8:
+        eff_s8_seed = (
+            int(s8_seed)
+            if s8_seed is not None
+            else int(plan.get("holdout", {}).get("s8_candidate_only", 20270799))
+        )
+        if eff_s8_seed in set(seed_list):
+            raise ValueError(
+                f"S8 characterization seed {eff_s8_seed} overlaps with confirmatory holdout "
+                f"seeds; S8 must be strictly disjoint from the holdout."
+            )
+
     ceiling_backend = proposer_c_ceiling or DeterministicCeilingM5ProposerBackend(
         normalize_excluded_if=True
     )
@@ -798,18 +811,6 @@ def run_gi_v05_confirmatory_campaign(
         base_backend=executor_g,
         reasoning_budget_tokens=0,
     )
-
-    # Fail closed if custody_dir already holds a sealed campaign (no-retry contract).
-    # If _checkpoints still exists without CUSTODY_SHA256SUMS.json, a prior consolidation
-    # failed before durable sealing finished, so resuming from _checkpoints remains allowed.
-    if (custody_dir / "CUSTODY_SHA256SUMS.json").exists() or (
-        (custody_dir / "gi-v05-confirmatory-manifest.json").exists()
-        and not (custody_dir / "_checkpoints").exists()
-    ):
-        raise FileExistsError(
-            f"Refusing to rerun or overwrite an already sealed confirmatory campaign in "
-            f"{custody_dir}; choose a fresh output directory."
-        )
 
     campaign_config = {
         "plan_sha256": hashlib.sha256(
@@ -827,13 +828,94 @@ def run_gi_v05_confirmatory_campaign(
         "include_fragility": bool(include_fragility),
         "include_secondary_2x2": bool(include_secondary_2x2),
         "include_s8": bool(include_s8),
-        "s8_seed": int(s8_seed) if s8_seed is not None else None,
+        "s8_seed": eff_s8_seed,
         "proposer_id": str(proposer_id),
         "claim_status": str(claim_status),
     }
     config_fingerprint = hashlib.sha256(
         json.dumps(campaign_config, sort_keys=True).encode("utf-8")
     ).hexdigest()
+
+    # Fail closed if custody_dir already holds a sealed campaign (no-retry contract).
+    # Recovery path: if CUSTODY_SHA256SUMS.json and _checkpoints both exist on resume=True,
+    # a prior run was interrupted during post-seal checkpoint cleanup; verify the sealed files
+    # and finish checkpoint cleanup with zero model calls.
+    sums_path = custody_dir / "CUSTODY_SHA256SUMS.json"
+    manifest_path_existing = custody_dir / "gi-v05-confirmatory-manifest.json"
+    ckpt_dir = custody_dir / "_checkpoints"
+    if sums_path.exists():
+        if resume and ckpt_dir.is_dir():
+            cfg_path_existing = ckpt_dir / "campaign_config.json"
+            if not cfg_path_existing.is_file():
+                raise ValueError(
+                    "Incompatible checkpoint resume: interrupted seal recovery missing "
+                    "_checkpoints/campaign_config.json"
+                )
+            stored_cfg = json.loads(cfg_path_existing.read_text(encoding="utf-8"))
+            if (
+                stored_cfg.get("fingerprint") != config_fingerprint
+                or stored_cfg.get("config") != campaign_config
+            ):
+                raise ValueError(
+                    "Incompatible checkpoint resume: campaign configuration fingerprint "
+                    "does not match interrupted seal in _checkpoints/campaign_config.json"
+                )
+            sums_doc = json.loads(sums_path.read_text(encoding="utf-8"))
+            expected_files = sums_doc.get("files") or {}
+            if not expected_files:
+                raise RuntimeError("Interrupted seal recovery failed: empty CUSTODY_SHA256SUMS")
+            for rel_path, expected_sha in expected_files.items():
+                fpath = custody_dir / rel_path
+                if not fpath.is_file() or sha256_file(fpath) != expected_sha:
+                    raise RuntimeError(
+                        f"Interrupted seal recovery failed: checksum mismatch for {rel_path!r}"
+                    )
+            shutil.rmtree(ckpt_dir)
+            chk_rec = verify_custody_checksum_manifest(custody_dir)
+            if not chk_rec["verified"]:
+                raise RuntimeError(
+                    f"Custody verification failed after seal recovery: {chk_rec['mismatches']}"
+                )
+            rec_manifest = json.loads(manifest_path_existing.read_text(encoding="utf-8"))
+            rec_archives: dict[str, Any] = {}
+            rec_archive_name = f"{custody_dir.name}.tar.gz"
+            if archive_dir is not None:
+                rec_archives["primary"] = _export_custody_archive(
+                    custody_dir, archive_dir, rec_archive_name
+                )
+            if secondary_archive_dir is not None:
+                rec_archives["secondary"] = _export_custody_archive(
+                    custody_dir, secondary_archive_dir, rec_archive_name
+                )
+            rec_result: dict[str, Any] = {
+                "schema": GI_V05_CONFIRMATORY_MANIFEST_SCHEMA,
+                "status": "SEALED",
+                "proposer_id": str(rec_manifest["proposer_id"]),
+                "claim_status": str(rec_manifest["claim_status"]),
+                "seeds": [int(s) for s in rec_manifest["seeds"]],
+                "arm_decision_counts": dict(rec_manifest["arm_decision_counts"]),
+                "frozen_books_sha256": str(rec_manifest["frozen_books_sha256"]),
+                "custody_checksums_verified": True,
+                "bundle_sha256": str(chk_rec["bundle_sha256"]),
+                "archives": rec_archives,
+                "custody_dir": str(custody_dir),
+            }
+            if acceptor_id is not None:
+                rec_result["evaluation"] = evaluate_gi_v05_confirmatory_bundle(
+                    custody_dir,
+                    acceptor_id=acceptor_id,
+                    plan=plan,
+                )
+            return rec_result
+        raise FileExistsError(
+            f"Refusing to rerun or overwrite an already sealed confirmatory campaign in "
+            f"{custody_dir}; choose a fresh output directory."
+        )
+    if manifest_path_existing.exists() and not ckpt_dir.exists():
+        raise FileExistsError(
+            f"Refusing to rerun or overwrite an already sealed confirmatory campaign in "
+            f"{custody_dir}; choose a fresh output directory."
+        )
 
     custody_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir = custody_dir / "_checkpoints"
@@ -929,11 +1011,7 @@ def run_gi_v05_confirmatory_campaign(
 
     s8_report: dict[str, Any] | None = None
     if include_s8:
-        eff_s8_seed = (
-            int(s8_seed)
-            if s8_seed is not None
-            else int(plan.get("holdout", {}).get("s8_candidate_only", 20270799))
-        )
+        assert eff_s8_seed is not None
         s8_cfg = plan.get("holdout", {}).get("s8_per_model", {})
         s8_report = _run_s8_characterization(
             s8_seed=eff_s8_seed,
@@ -1039,7 +1117,7 @@ def run_gi_v05_confirmatory_campaign(
         raise
 
     shutil.rmtree(stage_dir, ignore_errors=True)
-    shutil.rmtree(ckpt_dir, ignore_errors=True)
+    shutil.rmtree(ckpt_dir)
     chk = verify_custody_checksum_manifest(custody_dir)
     if not chk["verified"]:
         raise RuntimeError(f"Custody verification failed after sealing: {chk['mismatches']}")
@@ -1740,9 +1818,16 @@ def evaluate_gi_v05_confirmatory_bundle(
 
         s8_path = bundle_dir / "s8-characterization.json"
         if s8_path.is_file():
-            secondary_summaries["s8_characterization"] = json.loads(
-                s8_path.read_text(encoding="utf-8")
-            )
+            s8_doc = json.loads(s8_path.read_text(encoding="utf-8"))
+            raw_s8_seed = s8_doc.get("s8_seed")
+            if isinstance(raw_s8_seed, bool) or not isinstance(raw_s8_seed, int):
+                raise ValueError(f"Invalid s8_seed in s8-characterization.json: {raw_s8_seed!r}")
+            if raw_s8_seed in set(seeds):
+                raise ValueError(
+                    f"Disjoint S8 violation: s8_seed {raw_s8_seed} overlaps with confirmatory "
+                    f"holdout seeds."
+                )
+            secondary_summaries["s8_characterization"] = s8_doc
 
         all_primary_passed = all(v["passed"] for v in gate_verdicts.values())
         overall_passed = bool(operational_guards_passed and all_primary_passed)

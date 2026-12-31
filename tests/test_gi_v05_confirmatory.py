@@ -727,3 +727,119 @@ def test_checkpoints_preserved_when_consolidation_write_fails(
     assert exec_q.call_count == 0
     assert not ckpt_dir.exists()
     assert resumed["evaluation"]["audit_passed"] is True
+
+
+def test_interrupted_checkpoint_cleanup_recovers_seal_with_zero_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex P2 regression: interrupted _checkpoints cleanup recovers cleanly with 0 calls."""
+
+    plan = _load_plan()
+    seeds = _four_balanced_seeds()
+    custody_dir = tmp_path / "interrupted_cleanup"
+    ckpt_dir = custody_dir / "_checkpoints"
+
+    orig_rmtree = shutil.rmtree
+
+    def _fail_ckpt_rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == ckpt_dir:
+            raise PermissionError("Simulated locked _checkpoints directory")
+        orig_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", _fail_ckpt_rmtree)
+    with pytest.raises(PermissionError, match="Simulated locked _checkpoints"):
+        run_gi_v05_confirmatory_campaign(
+            plan=plan,
+            seeds=seeds,
+            custody_dir=custody_dir,
+            proposer_q_fast=MockLLMM5ProposerBackend(
+                model_id="mock-q-fast", inject_malformed=True
+            ),
+            proposer_q_think=MockLLMM5ProposerBackend(model_id="mock-q-think"),
+            executor_q=AdaptiveNeutralMockBackend(
+                model_id="mock-exec-q", degrade_raw_history_g2=True
+            ),
+            executor_g=AdaptiveNeutralMockBackend(
+                model_id="mock-exec-g", degrade_raw_history_g2=True
+            ),
+            proposer_id="runner-cleanup",
+            resume=True,
+        )
+
+    assert (custody_dir / "CUSTODY_SHA256SUMS.json").is_file()
+    assert ckpt_dir.is_dir()
+
+    # Restore shutil.rmtree and resume: recovers seal and cleans _checkpoints with 0 calls
+    monkeypatch.setattr(shutil, "rmtree", orig_rmtree)
+    prop_b = _CountingProposer(model_id="mock-q-think")
+    exec_q = _CountingExecutor(model_id="mock-exec-q", degrade_raw_history_g2=True)
+    recovered = run_gi_v05_confirmatory_campaign(
+        plan=plan,
+        seeds=seeds,
+        custody_dir=custody_dir,
+        proposer_q_fast=MockLLMM5ProposerBackend(model_id="mock-q-fast", inject_malformed=True),
+        proposer_q_think=prop_b,
+        executor_q=exec_q,
+        executor_g=AdaptiveNeutralMockBackend(model_id="mock-exec-g", degrade_raw_history_g2=True),
+        proposer_id="runner-cleanup",
+        acceptor_id="acceptor-cleanup",
+        resume=True,
+    )
+    assert recovered["status"] == "SEALED"
+    assert recovered["custody_checksums_verified"] is True
+    assert prop_b.call_count == 0
+    assert exec_q.call_count == 0
+    assert not ckpt_dir.exists()
+    assert recovered["evaluation"]["audit_passed"] is True
+
+
+def test_s8_overlap_rejected_before_run_and_in_evaluator(tmp_path: Path) -> None:
+    """Codex P2 regression: overlapping S8 seed is rejected pre-run and during evaluation."""
+
+    plan = _load_plan()
+    seeds = _four_balanced_seeds()
+
+    # 1. Pre-run rejection with 0 model calls
+    prop_b = _CountingProposer(model_id="mock-q-think")
+    exec_q = _CountingExecutor(model_id="mock-exec-q", degrade_raw_history_g2=True)
+    with pytest.raises(ValueError, match="overlaps with confirmatory holdout"):
+        run_gi_v05_confirmatory_campaign(
+            plan=plan,
+            seeds=seeds,
+            custody_dir=tmp_path / "s8_overlap_prerun",
+            proposer_q_fast=MockLLMM5ProposerBackend(
+                model_id="mock-q-fast", inject_malformed=True
+            ),
+            proposer_q_think=prop_b,
+            executor_q=exec_q,
+            executor_g=AdaptiveNeutralMockBackend(
+                model_id="mock-exec-g", degrade_raw_history_g2=True
+            ),
+            include_s8=True,
+            s8_seed=seeds[0],
+            proposer_id="runner-s8",
+        )
+    assert prop_b.call_count == 0
+    assert exec_q.call_count == 0
+
+    # 2. Evaluator rejection when s8-characterization.json overlaps holdout seeds
+    valid_dir = tmp_path / "s8_valid_then_tampered"
+    run_gi_v05_confirmatory_campaign(
+        plan=plan,
+        seeds=seeds,
+        custody_dir=valid_dir,
+        proposer_q_fast=MockLLMM5ProposerBackend(model_id="mock-q-fast", inject_malformed=True),
+        proposer_q_think=MockLLMM5ProposerBackend(model_id="mock-q-think"),
+        executor_q=AdaptiveNeutralMockBackend(model_id="mock-exec-q", degrade_raw_history_g2=True),
+        executor_g=AdaptiveNeutralMockBackend(model_id="mock-exec-g", degrade_raw_history_g2=True),
+        include_s8=True,
+        s8_seed=20270799,
+        proposer_id="runner-s8-ok",
+    )
+    s8_path = valid_dir / "s8-characterization.json"
+    s8_doc = json.loads(s8_path.read_text(encoding="utf-8"))
+    s8_doc["s8_seed"] = seeds[0]
+    s8_path.write_text(json.dumps(s8_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    write_custody_checksum_manifest(valid_dir)
+    with pytest.raises(ValueError, match="Disjoint S8 violation"):
+        evaluate_gi_v05_confirmatory_bundle(valid_dir, acceptor_id="acceptor-s8", plan=plan)
