@@ -1284,10 +1284,17 @@ def evaluate_gi_v05_confirmatory_bundle(
                     "exact preregistered holdout.seeds and planned_seed_count"
                 )
 
+        seed_set = set(seeds)
+
         # Index proposer setup receipts by (book_arm, seed, pol)
         prop_by_key: dict[tuple[str, int, str], dict[str, Any]] = {}
         for r in proposer_rows:
-            key = (str(r["book_arm"]), int(r["seed"]), str(r["law_polarity"]))
+            r_seed = int(r["seed"])
+            if r_seed not in seed_set:
+                raise ValueError(
+                    f"Unexpected proposer setup receipt for undeclared seed {r_seed}"
+                )
+            key = (str(r["book_arm"]), r_seed, str(r["law_polarity"]))
             if key in prop_by_key:
                 raise ValueError(f"Duplicate proposer setup receipt for {key!r}")
             prop_by_key[key] = r
@@ -1315,6 +1322,8 @@ def evaluate_gi_v05_confirmatory_bundle(
         for raw in transfer_rows:
             arm_id = str(raw["arm_id"])
             seed = int(raw["seed"])
+            if seed not in seed_set:
+                raise ValueError(f"Unexpected transfer receipt for undeclared seed {seed}")
             pol = str(raw["law_polarity"])
             case_id = str(raw["case_id"])
             eff_pol = _effective_polarity_for_receipt(raw)
@@ -1797,6 +1806,12 @@ def evaluate_gi_v05_confirmatory_bundle(
                 for line in frag_path.read_text(encoding="utf-8").splitlines()
                 if line.strip()
             ]
+            for r in frag_rows:
+                r_seed = int(r["seed"])
+                if r_seed not in seed_set:
+                    raise ValueError(
+                        f"Unexpected fragility receipt for undeclared seed {r_seed}"
+                    )
             frag_by_arm: dict[str, dict[str, Any]] = {}
             for f_arm in ("B", "Y"):
                 sub = [r for r in frag_rows if r["arm_id"] == f_arm]

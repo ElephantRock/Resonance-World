@@ -843,3 +843,39 @@ def test_s8_overlap_rejected_before_run_and_in_evaluator(tmp_path: Path) -> None
     write_custody_checksum_manifest(valid_dir)
     with pytest.raises(ValueError, match="Disjoint S8 violation"):
         evaluate_gi_v05_confirmatory_bundle(valid_dir, acceptor_id="acceptor-s8", plan=plan)
+
+
+def test_evaluator_rejects_receipts_from_undeclared_seeds(tmp_path: Path) -> None:
+    """Codex P2 regression: out-of-holdout receipts cannot dilute malformed denominators."""
+
+    plan = _load_plan()
+    seeds = _four_balanced_seeds()
+    custody_dir = tmp_path / "undeclared_seed_receipts"
+    run_gi_v05_confirmatory_campaign(
+        plan=plan,
+        seeds=seeds,
+        custody_dir=custody_dir,
+        proposer_q_fast=MockLLMM5ProposerBackend(model_id="mock-q-fast", inject_malformed=True),
+        proposer_q_think=MockLLMM5ProposerBackend(model_id="mock-q-think"),
+        executor_q=AdaptiveNeutralMockBackend(model_id="mock-exec-q", degrade_raw_history_g2=True),
+        executor_g=AdaptiveNeutralMockBackend(model_id="mock-exec-g", degrade_raw_history_g2=True),
+        proposer_id="runner-undec",
+    )
+
+    trans_path = custody_dir / "receipts" / "transfer-receipts.jsonl"
+    rows = [
+        json.loads(line)
+        for line in trans_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    extra = copy.deepcopy(next(r for r in rows if r["arm_id"] == "Dq"))
+    extra["seed"] = 20270499  # Not in manifest.seeds
+    rows.append(extra)
+    trans_path.write_text(
+        "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows),
+        encoding="utf-8",
+    )
+    write_custody_checksum_manifest(custody_dir)
+
+    with pytest.raises(ValueError, match="undeclared seed"):
+        evaluate_gi_v05_confirmatory_bundle(custody_dir, acceptor_id="acceptor-undec", plan=plan)
