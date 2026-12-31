@@ -1259,7 +1259,11 @@ def run_gi_v05_confirmatory_campaign(
         _atomic_write_json(ckpt_dir / f"phase1_q_seed_{seed}.json", p1_out)
         phase1_by_seed[seed] = p1_out
 
-    if include_s8 and s8_q_data is None and (max_seeds_this_run is None or active_seeds):
+    if (
+        include_s8
+        and s8_q_data is None
+        and (max_seeds_this_run is None or int(max_seeds_this_run) > 0)
+    ):
         assert eff_s8_seed is not None
         s8_q_data = _run_s8_single_model(
             s8_seed=eff_s8_seed,
@@ -1288,7 +1292,11 @@ def run_gi_v05_confirmatory_campaign(
         _atomic_write_json(ckpt_dir / f"phase2_g_seed_{seed}.json", p2_out)
         phase2_by_seed[seed] = p2_out
 
-    if include_s8 and s8_g_data is None and (max_seeds_this_run is None or active_seeds):
+    if (
+        include_s8
+        and s8_g_data is None
+        and (max_seeds_this_run is None or int(max_seeds_this_run) > 0)
+    ):
         assert eff_s8_seed is not None
         s8_g_data = _run_s8_single_model(
             s8_seed=eff_s8_seed,

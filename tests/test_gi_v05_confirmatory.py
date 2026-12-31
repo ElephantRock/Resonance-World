@@ -1100,3 +1100,78 @@ def test_legacy_seed_checkpoints_rejected_on_resume_with_zero_calls(tmp_path: Pa
     assert prop_b.call_count == 0
     assert exec_q.call_count == 0
 
+
+def test_interrupted_s8_g_resumes_with_positive_max_seeds_this_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex P2 regression: interrupted S8_G resumes cleanly with max_seeds_this_run=1."""
+
+    import resonance_world.experimental_runtime.gi_v05_confirmatory as conf_mod
+
+    plan = _load_plan()
+    seeds = _four_balanced_seeds()
+    custody_dir = tmp_path / "interrupted_s8_g"
+
+    orig_run_s8 = conf_mod._run_s8_single_model
+
+    def _fail_s8_g(*, label: str, **kwargs: Any) -> dict[str, Any]:
+        if label == "G":
+            raise RuntimeError("Simulated interruption during S8_G")
+        return orig_run_s8(label=label, **kwargs)
+
+    monkeypatch.setattr(conf_mod, "_run_s8_single_model", _fail_s8_g)
+    with pytest.raises(RuntimeError, match="Simulated interruption during S8_G"):
+        run_gi_v05_confirmatory_campaign(
+            plan=plan,
+            seeds=seeds,
+            custody_dir=custody_dir,
+            proposer_q_fast=MockLLMM5ProposerBackend(
+                model_id="mock-q-fast", inject_malformed=True
+            ),
+            proposer_q_think=MockLLMM5ProposerBackend(model_id="mock-q-think"),
+            executor_q=AdaptiveNeutralMockBackend(
+                model_id="mock-exec-q", degrade_raw_history_g2=True
+            ),
+            executor_g=AdaptiveNeutralMockBackend(
+                model_id="mock-exec-g", degrade_raw_history_g2=True
+            ),
+            include_s8=True,
+            s8_seed=20270799,
+            proposer_id="runner-s8-resume",
+            resume=True,
+        )
+
+    ckpt_dir = custody_dir / "_checkpoints"
+    assert (ckpt_dir / "s8_q.json").is_file()
+    assert not (ckpt_dir / "s8_g.json").exists()
+    for s in seeds:
+        assert (ckpt_dir / f"phase1_q_seed_{s}.json").is_file()
+        assert (ckpt_dir / f"phase2_g_seed_{s}.json").is_file()
+
+    # Restore S8 and resume with max_seeds_this_run=1: must complete S8_G & seal with 0 seed reruns
+    monkeypatch.setattr(conf_mod, "_run_s8_single_model", orig_run_s8)
+    prop_b = _CountingProposer(model_id="mock-q-think")
+    exec_q = _CountingExecutor(model_id="mock-exec-q", degrade_raw_history_g2=True)
+    resumed = run_gi_v05_confirmatory_campaign(
+        plan=plan,
+        seeds=seeds,
+        custody_dir=custody_dir,
+        proposer_q_fast=MockLLMM5ProposerBackend(model_id="mock-q-fast", inject_malformed=True),
+        proposer_q_think=prop_b,
+        executor_q=exec_q,
+        executor_g=AdaptiveNeutralMockBackend(model_id="mock-exec-g", degrade_raw_history_g2=True),
+        include_s8=True,
+        s8_seed=20270799,
+        proposer_id="runner-s8-resume",
+        acceptor_id="acceptor-s8-resume",
+        resume=True,
+        max_seeds_this_run=1,
+    )
+    assert resumed["status"] == "SEALED"
+    assert resumed["custody_checksums_verified"] is True
+    assert prop_b.call_count == 0
+    assert exec_q.call_count == 0
+    assert (custody_dir / "s8-characterization.json").is_file()
+    assert resumed["evaluation"]["audit_passed"] is True
+
+
