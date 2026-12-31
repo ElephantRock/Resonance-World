@@ -22,6 +22,7 @@ or historical pilot output:
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import math
@@ -258,14 +259,42 @@ def holm_step_down(
 # ---------------------------------------------------------------------------
 
 
+def _normalize_tarinfo(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo:
+    tarinfo.mtime = 0
+    tarinfo.uid = 0
+    tarinfo.gid = 0
+    tarinfo.uname = ""
+    tarinfo.gname = ""
+    return tarinfo
+
+
 def _export_custody_archive(
     bundle_dir: Path, archive_dir: Path, archive_name: str
 ) -> dict[str, Any]:
     archive_dir.mkdir(parents=True, exist_ok=True)
     archive_path = archive_dir / archive_name
     tmp_path = archive_dir / f".{archive_name}.tmp"
-    with tarfile.open(tmp_path, "w:gz") as tar:
-        tar.add(bundle_dir, arcname=bundle_dir.name)
+    entries = sorted(
+        bundle_dir.rglob("*"),
+        key=lambda p: p.relative_to(bundle_dir).as_posix(),
+    )
+    with tmp_path.open("wb") as raw_fp:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fp, mtime=0) as gz_fp:
+            with tarfile.open(fileobj=gz_fp, mode="w") as tar:
+                tar.add(
+                    bundle_dir,
+                    arcname=bundle_dir.name,
+                    recursive=False,
+                    filter=_normalize_tarinfo,
+                )
+                for entry in entries:
+                    rel_posix = entry.relative_to(bundle_dir).as_posix()
+                    tar.add(
+                        entry,
+                        arcname=f"{bundle_dir.name}/{rel_posix}",
+                        recursive=False,
+                        filter=_normalize_tarinfo,
+                    )
     tmp_path.replace(archive_path)
     return {
         "path": str(archive_path),

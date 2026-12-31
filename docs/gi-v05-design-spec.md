@@ -142,6 +142,8 @@ Closing the five methodological audit items surfaced during the exploratory clos
 
 ## 8. Confirmatory Track A (Option A, Frozen `N = 40`)
 
+> **Campaign Status (Closed — `FAIL`, no registry promotion):** The preregistered `N = 40` live confirmatory campaign on `main @ 190b02f` (`20270801..20270840` + `s8_seed = 20270799`) completed and sealed on 2027-01-01 with official verdict **`FAIL`** (`overall_passed = false`). See the [official confirmatory closeout](gi-v05-confirmatory-202708-closeout.md) for custody anchors, gate verdicts, and the post-hoc forensic analysis closing the `GI-v0.5` arena. The frozen preregistration rules below remain unchanged for historical auditability.
+
 **Frozen preregistration (`status = "frozen_preregistered"`).** The [machine-readable plan](../configs/gi-v05-confirmatory-plan.json) covers the four known patterns and the two tested model families under **Option A** (`planned_seed_count = 40`, pinned holdout `20270801..20270840` balanced `4 × 10` across the four law indices, plus disjoint `s8_seed = 20270799`). Zero confirmatory LLM calls were executed on these seeds prior to freeze. The [pilot closeout](gi-v05-pilot-closeout.md) remains exploratory. The following rules govern prospective scoring, leaving historical pilot summaries unchanged.
 
 ### Comparisons and scoring
