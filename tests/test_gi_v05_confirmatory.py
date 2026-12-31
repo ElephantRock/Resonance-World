@@ -32,8 +32,16 @@ if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
 
-def _load_plan() -> dict[str, Any]:
+def _load_repo_plan() -> dict[str, Any]:
     return json.loads(PLAN_PATH.read_text(encoding="utf-8"))
+
+
+def _load_plan() -> dict[str, Any]:
+    """Return an offline-scoped copy of the plan for 4-seed synthetic Zero-GPU tests."""
+
+    plan = _load_repo_plan()
+    plan["status"] = "draft_offline_only"
+    return plan
 
 
 def _four_balanced_seeds() -> list[int]:
@@ -179,13 +187,24 @@ def test_live_mode_fail_closed_before_freeze(tmp_path: Path) -> None:
 
     from run_gi_v05_confirmatory import main as cli_main
 
-    # 1. Repository draft plan (status=draft_offline_only, seeds=[]) -> exit code 2
+    # 0. Real repository plan is officially frozen and passes live validation
+    repo_plan = _load_repo_plan()
+    assert repo_plan["status"] == "frozen_preregistered"
+    validate_confirmatory_plan_for_live(repo_plan)
+
+    # 1. Synthetic draft plan (status=draft_offline_only, seeds=[]) -> exit code 2
+    base = _load_plan()
+    p_draft = copy.deepcopy(base)
+    p_draft["status"] = "draft_offline_only"
+    p_draft["holdout"]["seeds"] = []
+    draft_plan_path = tmp_path / "draft_plan.json"
+    draft_plan_path.write_text(json.dumps(p_draft), encoding="utf-8")
     rc = cli_main(
         [
             "--mode",
             "live",
             "--plan",
-            str(PLAN_PATH),
+            str(draft_plan_path),
             "--output-dir",
             str(tmp_path / "live_draft"),
             "--endpoint",
@@ -195,22 +214,23 @@ def test_live_mode_fail_closed_before_freeze(tmp_path: Path) -> None:
     assert rc == 2
 
     # 2. Frozen status but seeds=[] -> fails closed
-    base = _load_plan()
-    p_empty = dict(base, status="frozen_preregistered")
+    p_empty = copy.deepcopy(base)
+    p_empty["status"] = "frozen_preregistered"
+    p_empty["holdout"]["seeds"] = []
     with pytest.raises(ValueError, match="holdout.seeds"):
         validate_confirmatory_plan_for_live(p_empty)
 
     # 3. Excluded seed ranges (20270401, 20270501, 20270605) -> each fails closed
     valid_40 = list(range(20270801, 20270841))  # 40 consecutive seeds => 10 per law index!
     for bad_seed in (20270401, 20270501, 20270605):
-        p_excl = json.loads(json.dumps(base))
+        p_excl = copy.deepcopy(base)
         p_excl["status"] = "frozen_preregistered"
         p_excl["holdout"]["seeds"] = [bad_seed] + valid_40[1:]
         with pytest.raises(ValueError, match="excluded range"):
             validate_confirmatory_plan_for_live(p_excl)
 
     # 4. Unbalanced law indices (40 seeds stepping by 2 => only 2 law indices) -> fails closed
-    p_unbal = json.loads(json.dumps(base))
+    p_unbal = copy.deepcopy(base)
     p_unbal["status"] = "frozen_preregistered"
     p_unbal["holdout"]["seeds"] = [20270801 + 2 * i for i in range(40)]
     p_unbal_path = tmp_path / "unbalanced_plan.json"
@@ -229,8 +249,19 @@ def test_live_mode_fail_closed_before_freeze(tmp_path: Path) -> None:
     )
     assert rc_unbal == 2
 
-    # 5. Valid frozen balanced 40-seed plan passes validate_confirmatory_plan_for_live
-    p_ok = json.loads(json.dumps(base))
+    # 5. S8 seed overlapping excluded ranges or holdout.seeds -> fails closed
+    p_s8_excl = copy.deepcopy(repo_plan)
+    p_s8_excl["holdout"]["s8_seed"] = 20270605
+    with pytest.raises(ValueError, match="s8_seed.*excluded range"):
+        validate_confirmatory_plan_for_live(p_s8_excl)
+
+    p_s8_overlap = copy.deepcopy(repo_plan)
+    p_s8_overlap["holdout"]["s8_seed"] = valid_40[0]
+    with pytest.raises(ValueError, match="s8_seed.*overlaps"):
+        validate_confirmatory_plan_for_live(p_s8_overlap)
+
+    # 6. Valid frozen balanced 40-seed plan passes validate_confirmatory_plan_for_live
+    p_ok = copy.deepcopy(base)
     p_ok["status"] = "frozen_preregistered"
     p_ok["holdout"]["seeds"] = valid_40
     validate_confirmatory_plan_for_live(p_ok)
@@ -702,7 +733,8 @@ def test_checkpoints_preserved_when_consolidation_write_fails(
     assert ckpt_dir.is_dir()
     assert (ckpt_dir / "campaign_config.json").is_file()
     for s in seeds:
-        assert (ckpt_dir / f"seed_{s}.json").is_file()
+        assert (ckpt_dir / f"phase1_q_seed_{s}.json").is_file()
+        assert (ckpt_dir / f"phase2_g_seed_{s}.json").is_file()
     assert not (custody_dir / "CUSTODY_SHA256SUMS.json").exists()
 
     # Restore write_text and resume: must seal with ZERO proposer or executor calls!
@@ -879,3 +911,155 @@ def test_evaluator_rejects_receipts_from_undeclared_seeds(tmp_path: Path) -> Non
 
     with pytest.raises(ValueError, match="undeclared seed"):
         evaluate_gi_v05_confirmatory_bundle(custody_dir, acceptor_id="acceptor-undec", plan=plan)
+
+
+# ---------------------------------------------------------------------------
+# 7. PR #330: 3-Phase Model Batching Swap Count & claim_status Prefix Lock
+# ---------------------------------------------------------------------------
+
+
+class _TrackingProposer(MockLLMM5ProposerBackend):
+    """Records model_id on every proposer call into a shared sequence log."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str,
+        call_log: list[str],
+        inject_malformed: bool = False,
+    ) -> None:
+        super().__init__(model_id=model_id, inject_malformed=inject_malformed)
+        self._call_log = call_log
+
+    def propose(self, *, prompt: str, seed: int) -> LLMProposalCallResult:
+        self._call_log.append(self.model_id)
+        return super().propose(prompt=prompt, seed=seed)
+
+
+class _TrackingExecutor(AdaptiveNeutralMockBackend):
+    """Records model_id on every executor call into a shared sequence log."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str,
+        call_log: list[str],
+        degrade_raw_history_g2: bool = True,
+    ) -> None:
+        super().__init__(model_id=model_id, degrade_raw_history_g2=degrade_raw_history_g2)
+        self._call_log = call_log
+
+    def complete(
+        self,
+        *,
+        prompt: str,
+        allowed_actions: tuple[str, ...],
+        seed: int,
+    ) -> LLMCallResult:
+        self._call_log.append(self.model_id)
+        return super().complete(prompt=prompt, allowed_actions=allowed_actions, seed=seed)
+
+
+def _count_model_transitions(seq: list[str]) -> tuple[int, list[str]]:
+    """Return (transition_count, collapsed_run_order) for a sequence of model_ids."""
+
+    collapsed: list[str] = []
+    for m in seq:
+        if not collapsed or collapsed[-1] != m:
+            collapsed.append(m)
+    return max(0, len(collapsed) - 1), collapsed
+
+
+def test_three_phase_model_batching_minimizes_model_swaps(tmp_path: Path) -> None:
+    """3-phase batching executes exactly 1 swap (core) and 2 swaps (with 2x2) incl. S8+fragility."""
+
+    plan = _load_plan()
+    seeds = _four_balanced_seeds()
+
+    # Case 1: Core + fragility + S8 (no 2x2) -> EXACTLY 1 model transition (Q -> G)
+    log_core: list[str] = []
+    res_core = run_gi_v05_confirmatory_campaign(
+        plan=plan,
+        seeds=seeds,
+        custody_dir=tmp_path / "batch_core",
+        proposer_q_fast=_TrackingProposer(model_id="Q", call_log=log_core, inject_malformed=True),
+        proposer_q_think=_TrackingProposer(model_id="Q", call_log=log_core),
+        executor_q=_TrackingExecutor(model_id="Q", call_log=log_core),
+        executor_g=_TrackingExecutor(model_id="G", call_log=log_core),
+        include_fragility=True,
+        include_secondary_2x2=False,
+        include_s8=True,
+        s8_seed=20270799,
+        proposer_id="runner-batch-core",
+        acceptor_id="acceptor-batch-core",
+    )
+    assert res_core["status"] == "SEALED"
+    assert res_core["evaluation"]["audit_passed"] is True
+    swaps_core, runs_core = _count_model_transitions(log_core)
+    assert swaps_core == 1
+    assert runs_core == ["Q", "G"]
+
+    # Case 2: Core + fragility + S8 + secondary 2x2 -> EXACTLY 2 transitions (Q -> G -> Q)
+    log_2x2: list[str] = []
+    res_2x2 = run_gi_v05_confirmatory_campaign(
+        plan=plan,
+        seeds=seeds,
+        custody_dir=tmp_path / "batch_2x2",
+        proposer_q_fast=_TrackingProposer(model_id="Q", call_log=log_2x2, inject_malformed=True),
+        proposer_q_think=_TrackingProposer(model_id="Q", call_log=log_2x2),
+        proposer_g_fast=_TrackingProposer(model_id="G", call_log=log_2x2),
+        executor_q=_TrackingExecutor(model_id="Q", call_log=log_2x2),
+        executor_g=_TrackingExecutor(model_id="G", call_log=log_2x2),
+        include_fragility=True,
+        include_secondary_2x2=True,
+        include_s8=True,
+        s8_seed=20270799,
+        proposer_id="runner-batch-2x2",
+        acceptor_id="acceptor-batch-2x2",
+    )
+    assert res_2x2["status"] == "SEALED"
+    assert res_2x2["evaluation"]["audit_passed"] is True
+    swaps_2x2, runs_2x2 = _count_model_transitions(log_2x2)
+    assert swaps_2x2 == 2
+    assert runs_2x2 == ["Q", "G", "Q"]
+
+
+def test_evaluator_claim_status_preregistered_prefix_enforces_live_lock(tmp_path: Path) -> None:
+    """Evaluator enforces live lock for claim_status='gi_v05_confirmatory_live_preregistered'."""
+
+    draft_plan = _load_plan()
+    seeds = _four_balanced_seeds()
+    custody_dir = tmp_path / "live_prefix_lock"
+    run_gi_v05_confirmatory_campaign(
+        plan=draft_plan,
+        seeds=seeds,
+        custody_dir=custody_dir,
+        proposer_q_fast=MockLLMM5ProposerBackend(model_id="mock-q-fast", inject_malformed=True),
+        proposer_q_think=MockLLMM5ProposerBackend(model_id="mock-q-think"),
+        executor_q=AdaptiveNeutralMockBackend(model_id="mock-exec-q", degrade_raw_history_g2=True),
+        executor_g=AdaptiveNeutralMockBackend(model_id="mock-exec-g", degrade_raw_history_g2=True),
+        proposer_id="runner-prefix",
+    )
+
+    # Mutate claim_status to the live CLI prefix and reseal custody checksums
+    m_path = custody_dir / "gi-v05-confirmatory-manifest.json"
+    manifest = json.loads(m_path.read_text(encoding="utf-8"))
+    manifest["claim_status"] = "gi_v05_confirmatory_live_preregistered"
+    m_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    write_custody_checksum_manifest(custody_dir)
+
+    # Against draft plan -> blocked because plan is not frozen_preregistered
+    with pytest.raises(ValueError, match="Live confirmatory run blocked"):
+        evaluate_gi_v05_confirmatory_bundle(
+            custody_dir,
+            acceptor_id="acceptor-prefix-draft",
+            plan=draft_plan,
+        )
+
+    # Against real frozen 40-seed plan -> blocked because 4 seeds != 40 holdout.seeds
+    with pytest.raises(ValueError, match="Live confirmatory evaluation blocked"):
+        evaluate_gi_v05_confirmatory_bundle(
+            custody_dir,
+            acceptor_id="acceptor-prefix-frozen",
+            plan=_load_repo_plan(),
+        )

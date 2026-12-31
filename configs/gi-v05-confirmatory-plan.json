@@ -1,16 +1,35 @@
 {
   "schema": "rw-gi-v0.5-confirmatory-plan-v1",
   "plan_id": "gi-v05-track-a",
-  "status": "draft_offline_only",
+  "status": "frozen_preregistered",
+  "frozen_at_utc": "2026-12-31T12:20:56Z",
+  "pre_execution_confirmation": "Zero confirmatory LLM calls have been executed on seeds 20270801..20270840 or S8 seed 20270799 prior to this freeze.",
+  "code_provenance": {
+    "repository": "ElephantRock/Resonance-World",
+    "base_main_commit_sha": "d4d154db8fed76a0ec683356aed2df810dc5e192",
+    "base_main_pr": 329,
+    "runner_script": "scripts/run_gi_v05_confirmatory.py",
+    "sizing_script": "scripts/plan_gi_v05_confirmatory.py",
+    "python_version": "3.12.10"
+  },
   "planned_seed_count": 40,
   "governance_contract": "docs/mechanism-governance-v0.1.md",
   "design": "docs/gi-v05-design-spec.md#8-confirmatory-track-a",
   "sizing_script": "scripts/plan_gi_v05_confirmatory.py",
   "holdout": {
-    "seeds": [],
+    "seeds": [
+      20270801, 20270802, 20270803, 20270804, 20270805,
+      20270806, 20270807, 20270808, 20270809, 20270810,
+      20270811, 20270812, 20270813, 20270814, 20270815,
+      20270816, 20270817, 20270818, 20270819, 20270820,
+      20270821, 20270822, 20270823, 20270824, 20270825,
+      20270826, 20270827, 20270828, 20270829, 20270830,
+      20270831, 20270832, 20270833, 20270834, 20270835,
+      20270836, 20270837, 20270838, 20270839, 20270840
+    ],
     "excluded_ranges_inclusive": [[20270401, 20270499], [20270501, 20270503], [20270600, 20270613]],
-    "selection": "Check prior use, draw fresh seeds equally across four law indices (4 x 10 = 40) and pin before execution.",
-    "s8_candidate_only": 20270799,
+    "selection": "Pinned 40 fresh consecutive seeds (20270801..20270840) balanced equally across four law indices (4 x 10 = 40), disjoint from all prior exploratory/confirmatory ranges and S8 seed 20270799.",
+    "s8_seed": 20270799,
     "s8_per_model": {"prompts": 12, "independent_repeats": 5}
   },
   "executor": {
@@ -67,7 +86,7 @@
     "confidence_interval_method": "Invert the same test for marginal 95% lower bounds, report Holm-adjusted decisions separately.",
     "sample_size_justification": "Option A selects planned_seed_count = 40 above design candidate_n = 28 to secure high joint power under partial_20 and cluster_stress with balanced 4 x 10 law-index allocation.",
     "target_power": 0.8,
-    "minimum_analyzable_n": "All 40 seeds of the final frozen size. No holdout until freeze.",
+    "minimum_analyzable_n": "All 40 seeds of the final frozen size (20270801..20270840).",
     "expected_information_structure": "Joint matched seed profiles with shared books, tied complete roles, partial loss and whole-book failure sensitivity.",
     "SESOI_or_materiality_gate": "minimum fields are observed floors. Negative null values are non-inferiority boundaries.",
     "SESOI_type": "conventional",

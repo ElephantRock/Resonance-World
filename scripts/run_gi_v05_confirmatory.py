@@ -215,6 +215,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             degrade_raw_history_g2=True,
         )
         claim_status = "gi_v05_confirmatory_offline_mock_only"
+        plan_doc = {**plan_doc, "status": "offline_mock_dry_run"}
 
     res = run_gi_v05_confirmatory_campaign(
         plan=plan_doc,

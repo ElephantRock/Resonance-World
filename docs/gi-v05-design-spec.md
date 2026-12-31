@@ -140,9 +140,9 @@ Closing the five methodological audit items surfaced during the exploratory clos
 
 ---
 
-## 8. Confirmatory Track A (Option A, Planned `N = 40`)
+## 8. Confirmatory Track A (Option A, Frozen `N = 40`)
 
-**Offline draft.** The [machine-readable plan](../configs/gi-v05-confirmatory-plan.json) covers the four known patterns and the two tested model families under **Option A** (`planned_seed_count = 40`, balanced `4 × 10` across the four law indices). The [pilot closeout](gi-v05-pilot-closeout.md) remains exploratory. The confirmatory seed list is empty (`status = "draft_offline_only"`). The following rules govern prospective scoring, leaving historical pilot summaries unchanged.
+**Frozen preregistration (`status = "frozen_preregistered"`).** The [machine-readable plan](../configs/gi-v05-confirmatory-plan.json) covers the four known patterns and the two tested model families under **Option A** (`planned_seed_count = 40`, pinned holdout `20270801..20270840` balanced `4 × 10` across the four law indices, plus disjoint `s8_seed = 20270799`). Zero confirmatory LLM calls were executed on these seeds prior to freeze. The [pilot closeout](gi-v05-pilot-closeout.md) remains exploratory. The following rules govern prospective scoring, leaving historical pilot summaries unchanged.
 
 ### Comparisons and scoring
 
@@ -199,6 +199,6 @@ The script draws an entire paired seed profile at once, preserving shared books 
 
 Under Option A, `candidate_n = 28` first clears the `80%` Hoeffding lower bound under `design`, and **`planned_seed_count = 40`** (balanced `4 × 10` across the four law indices) secures `99.90%` under `design`, `94.50%` under `partial_20`, and `84.30%` under `cluster_stress`.
 
-### Selective runner & before a live freeze
+### Selective 3-phase model-batched runner & live freeze
 
-The selective confirmatory runner (`src/resonance_world/experimental_runtime/gi_v05_confirmatory.py` and `scripts/run_gi_v05_confirmatory.py`) shares `Dq/Eq` and `Dg/Eg` once per executor, supports atomic per-seed checkpoint/resume with strict zero-peeking (no p-values or gate verdicts computed until all `N` seeds complete), exports dual `.tar.gz` custody archives, and enforces a fail-closed `--mode live` lock (exit code `2`) until a dedicated freeze PR pins `status = "frozen_preregistered"`, `len(holdout.seeds) == planned_seed_count`, disjointness from `excluded_ranges_inclusive`, and exact 4-law-index balance. Restore custody archives and independently rescore (`--evaluate-only` with `acceptor_id != proposer_id`) before any registry decision.
+The selective confirmatory runner (`src/resonance_world/experimental_runtime/gi_v05_confirmatory.py` and `scripts/run_gi_v05_confirmatory.py`) shares `Dq/Eq` and `Dg/Eg` once per executor and schedules execution in **3 model-batched phases** (`phase1_q` on `Q` including `B` fragility and `S8_Q`; `phase2_g` on `G` including `Y` fragility, `S8_G`, and optional `G_fast`/`G_on_G`; and optional `phase3_x` on `Q` for `X_G_ON_Q`), reducing single-GPU model reloads from `6,720` swaps to **`1` swap** (or **`2` swaps** with `include_secondary_2x2=True`). It persists atomic per-(phase, seed) checkpoints under `_checkpoints/` with campaign-config fingerprinting, strict zero-peeking (no p-values or gate verdicts computed until all phases and `N` seeds complete), staged custody sealing before checkpoint removal, dual `.tar.gz` custody archives, and fail-closed `--mode live` validation (`status = "frozen_preregistered"`, exact `40` balanced seeds, and disjoint `s8_seed`). Restore custody archives and independently rescore (`--evaluate-only` with `acceptor_id != proposer_id`) before any registry decision.

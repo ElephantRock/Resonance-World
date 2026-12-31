@@ -176,6 +176,27 @@ def validate_confirmatory_plan_for_live(plan: Mapping[str, Any]) -> None:
             f"indices (expected {expected_per_law} each, got {dict(sorted(law_counts.items()))})"
         )
 
+    raw_s8_seed = holdout.get("s8_seed", holdout.get("s8_candidate_only"))
+    if isinstance(raw_s8_seed, bool) or not isinstance(raw_s8_seed, int):
+        raise ValueError(
+            f"Live confirmatory run blocked: holdout.s8_seed must be an integer, "
+            f"got {raw_s8_seed!r}"
+        )
+    if raw_s8_seed in set(seeds):
+        raise ValueError(
+            f"Live confirmatory run blocked: holdout.s8_seed ({raw_s8_seed}) overlaps "
+            f"with holdout.seeds"
+        )
+    for rng in excluded:
+        if not isinstance(rng, Sequence) or len(rng) != 2:
+            raise ValueError(f"Invalid excluded_ranges_inclusive entry: {rng!r}")
+        lo, hi = int(rng[0]), int(rng[1])
+        if lo <= raw_s8_seed <= hi:
+            raise ValueError(
+                f"Live confirmatory run blocked: holdout.s8_seed ({raw_s8_seed}) falls "
+                f"inside excluded range [{lo}, {hi}]"
+            )
+
 
 def bounded_test(
     deltas: Sequence[float],
@@ -337,89 +358,115 @@ def _run_executor_decision(
     }
 
 
-def _run_s8_characterization(
+def _run_s8_single_model(
     *,
     s8_seed: int,
     n_prompts: int,
     n_repeats: int,
-    wrapped_q: BoundedReasoningTransferBackend,
-    base_q: GIV04LLMBackend,
-    wrapped_g: BoundedReasoningTransferBackend,
-    base_g: GIV04LLMBackend,
+    label: str,
+    wrapped: BoundedReasoningTransferBackend,
+    base: GIV04LLMBackend,
 ) -> dict[str, Any]:
     w = build_gi_v05_world(seed=int(s8_seed), law_polarity="normal", action_mode="neutral")
     cases = list(w.transfer_cases[: max(1, min(int(n_prompts), len(w.transfer_cases)))])
-    out_models: dict[str, Any] = {}
-    for label, wrapped, base in (("Q", wrapped_q, base_q), ("G", wrapped_g, base_g)):
-        repeat_receipts: list[list[dict[str, Any]]] = []
-        for rep_idx in range(int(n_repeats)):
-            rows: list[dict[str, Any]] = []
-            for case in cases:
-                row = _run_executor_decision(
-                    wrapped_exec=wrapped,
-                    base_exec=base,
-                    arm_id=f"S8_{label}",
-                    prompt_arm_id="RAW_HISTORY_LLM",
-                    world=w,
-                    report=case,
-                    source_ledger=w.source_ledger,
-                    cards=(),
-                    eff_pol="normal",
-                )
-                row["s8_repeat_index"] = rep_idx
-                rows.append(row)
-            repeat_receipts.append(rows)
-        pairwise_audits: list[dict[str, Any]] = []
-        for r_idx in range(1, len(repeat_receipts)):
-            audit = verify_transfer_determinism(
-                repeat_receipts[0],
-                repeat_receipts[r_idx],
+    repeat_receipts: list[list[dict[str, Any]]] = []
+    for rep_idx in range(int(n_repeats)):
+        rows: list[dict[str, Any]] = []
+        for case in cases:
+            row = _run_executor_decision(
+                wrapped_exec=wrapped,
+                base_exec=base,
                 arm_id=f"S8_{label}",
-                reasoning_budget_tokens=0,
+                prompt_arm_id="RAW_HISTORY_LLM",
+                world=w,
+                report=case,
+                source_ledger=w.source_ledger,
+                cards=(),
+                eff_pol="normal",
             )
-            pairwise_audits.append(
-                {
-                    "repeat_a": 0,
-                    "repeat_b": r_idx,
-                    **audit,
-                }
-            )
-        out_models[label] = {
-            "model_id": base.model_id,
-            "n_prompts": len(cases),
-            "n_repeats": int(n_repeats),
-            "all_exact_match": all(a["exact_match"] for a in pairwise_audits),
-            "total_same_payload_action_diffs": sum(
-                int(a["same_payload_action_diffs"]) for a in pairwise_audits
-            ),
-            "pairwise_audits": pairwise_audits,
-        }
+            row["s8_repeat_index"] = rep_idx
+            rows.append(row)
+        repeat_receipts.append(rows)
+    pairwise_audits: list[dict[str, Any]] = []
+    for r_idx in range(1, len(repeat_receipts)):
+        audit = verify_transfer_determinism(
+            repeat_receipts[0],
+            repeat_receipts[r_idx],
+            arm_id=f"S8_{label}",
+            reasoning_budget_tokens=0,
+        )
+        pairwise_audits.append(
+            {
+                "repeat_a": 0,
+                "repeat_b": r_idx,
+                **audit,
+            }
+        )
     return {
-        "schema": GI_V05_CONFIRMATORY_S8_SCHEMA,
-        "s8_seed": int(s8_seed),
-        "models": out_models,
+        "model_id": base.model_id,
+        "n_prompts": len(cases),
+        "n_repeats": int(n_repeats),
+        "all_exact_match": all(a["exact_match"] for a in pairwise_audits),
+        "total_same_payload_action_diffs": sum(
+            int(a["same_payload_action_diffs"]) for a in pairwise_audits
+        ),
+        "pairwise_audits": pairwise_audits,
     }
 
 
-def _execute_single_seed(
+def _seal_seed_books_anchor(books_map: Mapping[str, Any]) -> tuple[str, bytes]:
+    doc = {
+        "schema": "rw-gi-v0.5-frozen-m5-books-v1",
+        "card_template_version": GI_V05_CARD_TEMPLATE_VERSION,
+        "action_mode": "neutral",
+        "blind_order_and_refs": True,
+        "m5_book_source": "induced_this_run",
+        "books": books_map,
+    }
+    raw_bytes = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    return hashlib.sha256(raw_bytes).hexdigest(), raw_bytes
+
+
+def _verify_and_canonicalize_seed_books(
+    *,
+    seed: int,
+    arm_label: str,
+    books_map: Mapping[str, Any],
+    expected_sha256: str,
+) -> dict[str, list[dict[str, Any]]]:
+    actual_sha, raw_bytes = _seal_seed_books_anchor(books_map)
+    if actual_sha != expected_sha256:
+        raise ValueError(
+            f"Anchored frozen {arm_label} book SHA-256 verification failed for seed {seed}: "
+            f"actual={actual_sha} expected={expected_sha256}"
+        )
+    loaded_doc = json.loads(raw_bytes.decode("utf-8"))
+    verified_cards: dict[str, list[dict[str, Any]]] = {}
+    for pol in _POLARITIES:
+        entry = loaded_doc["books"][f"{seed}:{pol}"]
+        verified_cards[pol] = canonicalize_v05_cards_for_display(
+            entry["cards"],
+            pattern_order=entry["displayed_pattern_order"],
+        )
+    return verified_cards
+
+
+def _execute_phase1_q_seed(
     *,
     seed: int,
     proposer_q_fast: M5ProposerBackend,
     proposer_q_think: M5ProposerBackend,
     proposer_c_ceiling: M5ProposerBackend,
-    proposer_g_fast: M5ProposerBackend | None,
     wrapped_q: BoundedReasoningTransferBackend,
     base_q: GIV04LLMBackend,
-    wrapped_g: BoundedReasoningTransferBackend,
-    base_g: GIV04LLMBackend,
     include_fragility: bool,
-    include_secondary_2x2: bool,
 ) -> dict[str, Any]:
+    """Phase 1 (Model Q only): extract A/B/C, anchor B books, run Q transfer & B fragility."""
+
     worlds: dict[str, GIV05WorldBundle] = {
         pol: build_gi_v05_world(seed=seed, law_polarity=pol, action_mode="neutral")
         for pol in _POLARITIES
     }
-
     proposer_specs: list[tuple[str, M5ProposerBackend, str]] = [
         ("A", proposer_q_fast, "induced_this_run"),
         ("B", proposer_q_think, "induced_this_run"),
@@ -433,10 +480,6 @@ def _execute_single_seed(
             ),
         ),
     ]
-    if include_secondary_2x2:
-        if proposer_g_fast is None:
-            raise ValueError("proposer_g_fast is required when include_secondary_2x2=True")
-        proposer_specs.append(("G_fast", proposer_g_fast, "induced_this_run"))
 
     proposer_receipts: list[dict[str, Any]] = []
     cards_by_arm_pol: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -516,28 +559,7 @@ def _execute_single_seed(
                     )
                 )
 
-    # Seal and verify B's frozen books anchor for this seed before loading on G (Y / Y_noex)
-    seed_b_doc = {
-        "schema": "rw-gi-v0.5-frozen-m5-books-v1",
-        "card_template_version": GI_V05_CARD_TEMPLATE_VERSION,
-        "action_mode": "neutral",
-        "blind_order_and_refs": True,
-        "m5_book_source": "induced_this_run",
-        "books": book_entries_by_arm["B"],
-    }
-    seed_b_bytes = (json.dumps(seed_b_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    seed_b_sha = hashlib.sha256(seed_b_bytes).hexdigest()
-    loaded_b_doc = json.loads(seed_b_bytes.decode("utf-8"))
-    if hashlib.sha256(seed_b_bytes).hexdigest() != seed_b_sha:
-        raise ValueError(f"Anchored frozen book SHA-256 verification failed for seed {seed}")
-    verified_b_cards_by_pol: dict[str, list[dict[str, Any]]] = {}
-    for pol in _POLARITIES:
-        entry = loaded_b_doc["books"][f"{seed}:{pol}"]
-        verified_b_cards_by_pol[pol] = canonicalize_v05_cards_for_display(
-            entry["cards"],
-            pattern_order=entry["displayed_pattern_order"],
-        )
-
+    seed_b_sha, _ = _seal_seed_books_anchor(book_entries_by_arm["B"])
     transfer_receipts: list[dict[str, Any]] = []
     fragility_receipts: list[dict[str, Any]] = []
 
@@ -551,7 +573,6 @@ def _execute_single_seed(
             eff_ledger = opp_w.source_ledger if use_opp else w.source_ledger
             eff_plac = placebo_by_pol[eff_pol]
 
-            # Shared controls: ONCE on Q (Dq, Eq) and ONCE on G (Dg, Eg)
             transfer_receipts.append(
                 _run_executor_decision(
                     wrapped_exec=wrapped_q,
@@ -578,34 +599,6 @@ def _execute_single_seed(
                     eff_pol=eff_pol,
                 )
             )
-            transfer_receipts.append(
-                _run_executor_decision(
-                    wrapped_exec=wrapped_g,
-                    base_exec=base_g,
-                    arm_id="Dg",
-                    prompt_arm_id="RAW_HISTORY_LLM",
-                    world=w,
-                    report=rep,
-                    source_ledger=eff_ledger,
-                    cards=(),
-                    eff_pol=eff_pol,
-                )
-            )
-            transfer_receipts.append(
-                _run_executor_decision(
-                    wrapped_exec=wrapped_g,
-                    base_exec=base_g,
-                    arm_id="Eg",
-                    prompt_arm_id="PLACEBO_CROSS_DOMAIN_M5",
-                    world=w,
-                    report=rep,
-                    source_ledger=eff_ledger,
-                    cards=eff_plac,
-                    eff_pol=eff_pol,
-                )
-            )
-
-            # Core book arms: A, B, C on Q; Y and Y_noex on G
             row_a = _run_executor_decision(
                 wrapped_exec=wrapped_q,
                 base_exec=base_q,
@@ -640,6 +633,203 @@ def _execute_single_seed(
                 cards=cards_by_arm_pol[("C", eff_pol)],
                 eff_pol=eff_pol,
             )
+            transfer_receipts.extend([row_a, row_b, row_c])
+
+            if include_fragility:
+                twin = w.fragility_twins[rep.case_id]
+                twin_row = _run_executor_decision(
+                    wrapped_exec=wrapped_q,
+                    base_exec=base_q,
+                    arm_id="B",
+                    prompt_arm_id="A9_LLM_INDUCED_M5",
+                    world=w,
+                    report=twin,
+                    source_ledger=eff_ledger,
+                    cards=cards_by_arm_pol[("B", eff_pol)],
+                    eff_pol=eff_pol,
+                    effective_book_sha256=seed_b_sha,
+                )
+                flipped = (twin_row["action"] != row_b["action"]) or (
+                    bool(twin_row["malformed"]) != bool(row_b["malformed"])
+                )
+                fragility_receipts.append(
+                    {
+                        "world_id": w.world_id,
+                        "seed": int(seed),
+                        "law_polarity": pol,
+                        "effective_book_polarity": eff_pol,
+                        "arm_id": "B",
+                        "case_id": rep.case_id,
+                        "schema_level": rep.schema_level,
+                        "axis": rep.axis,
+                        "pair_id": rep.pair_id,
+                        "pair_side": rep.pair_side,
+                        "original_action": row_b["action"],
+                        "original_malformed": bool(row_b["malformed"]),
+                        "twin_action": twin_row["action"],
+                        "twin_raw_text": twin_row["raw_text"],
+                        "twin_malformed": bool(twin_row["malformed"]),
+                        "fragility_flipped": bool(flipped),
+                        "input_tokens": twin_row["input_tokens"],
+                        "output_tokens": twin_row["output_tokens"],
+                        "latency_ms": twin_row["latency_ms"],
+                    }
+                )
+
+    return {
+        "phase": "phase1_q",
+        "seed": int(seed),
+        "seed_b_books_sha256": seed_b_sha,
+        "proposer_receipts": proposer_receipts,
+        "transfer_receipts": transfer_receipts,
+        "fragility_receipts": fragility_receipts,
+        "book_entries_by_arm": book_entries_by_arm,
+        "placebo_audits": placebo_audits,
+    }
+
+
+def _execute_phase2_g_seed(
+    *,
+    seed: int,
+    phase1_data: Mapping[str, Any],
+    proposer_g_fast: M5ProposerBackend | None,
+    wrapped_g: BoundedReasoningTransferBackend,
+    base_g: GIV04LLMBackend,
+    include_fragility: bool,
+    include_secondary_2x2: bool,
+) -> dict[str, Any]:
+    """Phase 2 (Model G only): verify B books, run G transfer, Y fragility & optional G_fast."""
+
+    seed_b_sha = str(phase1_data["seed_b_books_sha256"])
+    verified_b_cards_by_pol = _verify_and_canonicalize_seed_books(
+        seed=seed,
+        arm_label="B",
+        books_map=phase1_data["book_entries_by_arm"]["B"],
+        expected_sha256=seed_b_sha,
+    )
+    worlds: dict[str, GIV05WorldBundle] = {
+        pol: build_gi_v05_world(seed=seed, law_polarity=pol, action_mode="neutral")
+        for pol in _POLARITIES
+    }
+    placebo_by_pol: dict[str, list[dict[str, Any]]] = {
+        pol: build_placebo_cross_domain_m5_cards(
+            action_catalog=worlds[pol].action_catalog,
+            seed=seed,
+        )
+        for pol in _POLARITIES
+    }
+
+    proposer_receipts: list[dict[str, Any]] = []
+    book_entries_by_arm: dict[str, dict[str, dict[str, Any]]] = {}
+    verified_g_cards_by_pol: dict[str, list[dict[str, Any]]] = {}
+    seed_g_sha: str | None = None
+
+    if include_secondary_2x2:
+        if proposer_g_fast is None:
+            raise ValueError("proposer_g_fast is required when include_secondary_2x2=True")
+        g_entries: dict[str, dict[str, Any]] = {}
+        for pol in _POLARITIES:
+            w = worlds[pol]
+            ledger_sha = compute_source_ledger_sha256(w.source_ledger)
+            wp_key = f"{seed}:{pol}"
+            book, rep = induce_and_validate_m5_with_llm(
+                w.source_ledger,
+                proposer_backend=proposer_g_fast,
+                seed=seed,
+                allowed_actions=w.action_catalog,
+                action_to_canonical=w.public_to_canonical,
+                precedents=(),
+                require_calibration_fields=True,
+                world_scope_id=w.world_id,
+                blind_order_and_refs=True,
+            )
+            cards = _book_to_v05_cards(
+                book,
+                rep["principle_public_actions"],
+                pattern_order=rep.get("displayed_pattern_order"),
+            )
+            g_entries[wp_key] = {
+                "world_id": w.world_id,
+                "seed": int(seed),
+                "law_polarity": pol,
+                "action_mode": "neutral",
+                "source_ledger_sha256": ledger_sha,
+                "canonical_to_public": dict(w.canonical_to_public),
+                "displayed_pattern_order": list(
+                    rep.get("displayed_pattern_order", CANONICAL_PUBLIC_PATTERNS)
+                ),
+                "card_template_version": GI_V05_CARD_TEMPLATE_VERSION,
+                "proposer_model_id": str(
+                    rep.get("proposer_model_id", proposer_g_fast.model_id)
+                ),
+                "m5_book_source": "induced_this_run",
+                "setup_total_tokens": int(rep.get("setup_total_tokens", 0)),
+                "setup_latency_ms": round(float(rep.get("setup_latency_ms", 0.0)), 3),
+                "cards": cards,
+            }
+            proposer_receipts.append(
+                {
+                    "book_arm": "G_fast",
+                    "m5_book_source": "induced_this_run",
+                    "world_id": w.world_id,
+                    "seed": int(seed),
+                    "law_polarity": pol,
+                    "action_mode": "neutral",
+                    "action_catalog": list(w.action_catalog),
+                    "canonical_to_public": dict(w.canonical_to_public),
+                    "source_ledger_sha256": ledger_sha,
+                    "card_template_version": GI_V05_CARD_TEMPLATE_VERSION,
+                    **rep,
+                }
+            )
+        book_entries_by_arm["G_fast"] = g_entries
+        seed_g_sha, _ = _seal_seed_books_anchor(g_entries)
+        verified_g_cards_by_pol = _verify_and_canonicalize_seed_books(
+            seed=seed,
+            arm_label="G_fast",
+            books_map=g_entries,
+            expected_sha256=seed_g_sha,
+        )
+
+    transfer_receipts: list[dict[str, Any]] = []
+    fragility_receipts: list[dict[str, Any]] = []
+
+    for pol in _POLARITIES:
+        w = worlds[pol]
+        opp_pol = "inverted" if pol == "normal" else "normal"
+        opp_w = worlds[opp_pol]
+        for rep in w.transfer_cases:
+            use_opp = rep.axis == "local_law_shift" and rep.pair_side == "B"
+            eff_pol = opp_pol if use_opp else pol
+            eff_ledger = opp_w.source_ledger if use_opp else w.source_ledger
+            eff_plac = placebo_by_pol[eff_pol]
+
+            transfer_receipts.append(
+                _run_executor_decision(
+                    wrapped_exec=wrapped_g,
+                    base_exec=base_g,
+                    arm_id="Dg",
+                    prompt_arm_id="RAW_HISTORY_LLM",
+                    world=w,
+                    report=rep,
+                    source_ledger=eff_ledger,
+                    cards=(),
+                    eff_pol=eff_pol,
+                )
+            )
+            transfer_receipts.append(
+                _run_executor_decision(
+                    wrapped_exec=wrapped_g,
+                    base_exec=base_g,
+                    arm_id="Eg",
+                    prompt_arm_id="PLACEBO_CROSS_DOMAIN_M5",
+                    world=w,
+                    report=rep,
+                    source_ledger=eff_ledger,
+                    cards=eff_plac,
+                    eff_pol=eff_pol,
+                )
+            )
             row_y = _run_executor_decision(
                 wrapped_exec=wrapped_g,
                 base_exec=base_g,
@@ -666,58 +856,51 @@ def _execute_single_seed(
                 effective_book_sha256=seed_b_sha,
                 loaded_books_sha256=seed_b_sha,
             )
-            transfer_receipts.extend([row_a, row_b, row_c, row_y, row_y_noex])
+            transfer_receipts.extend([row_y, row_y_noex])
 
-            # Optional fragility twins for B and Y only
             if include_fragility:
                 twin = w.fragility_twins[rep.case_id]
-                for f_arm, f_orig, f_wrapped, f_base, f_cards in (
-                    ("B", row_b, wrapped_q, base_q, cards_by_arm_pol[("B", eff_pol)]),
-                    ("Y", row_y, wrapped_g, base_g, verified_b_cards_by_pol[eff_pol]),
-                ):
-                    twin_row = _run_executor_decision(
-                        wrapped_exec=f_wrapped,
-                        base_exec=f_base,
-                        arm_id=f_arm,
-                        prompt_arm_id="A9_LLM_INDUCED_M5",
-                        world=w,
-                        report=twin,
-                        source_ledger=eff_ledger,
-                        cards=f_cards,
-                        eff_pol=eff_pol,
-                        effective_book_sha256=seed_b_sha,
-                        loaded_books_sha256=seed_b_sha if f_arm == "Y" else None,
-                    )
-                    flipped = (twin_row["action"] != f_orig["action"]) or (
-                        bool(twin_row["malformed"]) != bool(f_orig["malformed"])
-                    )
-                    fragility_receipts.append(
-                        {
-                            "world_id": w.world_id,
-                            "seed": int(seed),
-                            "law_polarity": pol,
-                            "effective_book_polarity": eff_pol,
-                            "arm_id": f_arm,
-                            "case_id": rep.case_id,
-                            "schema_level": rep.schema_level,
-                            "axis": rep.axis,
-                            "pair_id": rep.pair_id,
-                            "pair_side": rep.pair_side,
-                            "original_action": f_orig["action"],
-                            "original_malformed": bool(f_orig["malformed"]),
-                            "twin_action": twin_row["action"],
-                            "twin_raw_text": twin_row["raw_text"],
-                            "twin_malformed": bool(twin_row["malformed"]),
-                            "fragility_flipped": bool(flipped),
-                            "input_tokens": twin_row["input_tokens"],
-                            "output_tokens": twin_row["output_tokens"],
-                            "latency_ms": twin_row["latency_ms"],
-                        }
-                    )
+                twin_row = _run_executor_decision(
+                    wrapped_exec=wrapped_g,
+                    base_exec=base_g,
+                    arm_id="Y",
+                    prompt_arm_id="A9_LLM_INDUCED_M5",
+                    world=w,
+                    report=twin,
+                    source_ledger=eff_ledger,
+                    cards=verified_b_cards_by_pol[eff_pol],
+                    eff_pol=eff_pol,
+                    effective_book_sha256=seed_b_sha,
+                    loaded_books_sha256=seed_b_sha,
+                )
+                flipped = (twin_row["action"] != row_y["action"]) or (
+                    bool(twin_row["malformed"]) != bool(row_y["malformed"])
+                )
+                fragility_receipts.append(
+                    {
+                        "world_id": w.world_id,
+                        "seed": int(seed),
+                        "law_polarity": pol,
+                        "effective_book_polarity": eff_pol,
+                        "arm_id": "Y",
+                        "case_id": rep.case_id,
+                        "schema_level": rep.schema_level,
+                        "axis": rep.axis,
+                        "pair_id": rep.pair_id,
+                        "pair_side": rep.pair_side,
+                        "original_action": row_y["action"],
+                        "original_malformed": bool(row_y["malformed"]),
+                        "twin_action": twin_row["action"],
+                        "twin_raw_text": twin_row["raw_text"],
+                        "twin_malformed": bool(twin_row["malformed"]),
+                        "fragility_flipped": bool(flipped),
+                        "input_tokens": twin_row["input_tokens"],
+                        "output_tokens": twin_row["output_tokens"],
+                        "latency_ms": twin_row["latency_ms"],
+                    }
+                )
 
-            # Optional secondary 2x2 cells: G fast book on G and X (G -> Q)
             if include_secondary_2x2:
-                g_cards = cards_by_arm_pol[("G_fast", eff_pol)]
                 transfer_receipts.append(
                     _run_executor_decision(
                         wrapped_exec=wrapped_g,
@@ -727,32 +910,73 @@ def _execute_single_seed(
                         world=w,
                         report=rep,
                         source_ledger=eff_ledger,
-                        cards=g_cards,
+                        cards=verified_g_cards_by_pol[eff_pol],
                         eff_pol=eff_pol,
-                    )
-                )
-                transfer_receipts.append(
-                    _run_executor_decision(
-                        wrapped_exec=wrapped_q,
-                        base_exec=base_q,
-                        arm_id="X_G_ON_Q",
-                        prompt_arm_id="A9_LLM_INDUCED_M5",
-                        world=w,
-                        report=rep,
-                        source_ledger=eff_ledger,
-                        cards=g_cards,
-                        eff_pol=eff_pol,
+                        effective_book_sha256=seed_g_sha,
                     )
                 )
 
     return {
+        "phase": "phase2_g",
         "seed": int(seed),
         "seed_b_books_sha256": seed_b_sha,
+        "seed_g_books_sha256": seed_g_sha,
         "proposer_receipts": proposer_receipts,
         "transfer_receipts": transfer_receipts,
         "fragility_receipts": fragility_receipts,
         "book_entries_by_arm": book_entries_by_arm,
-        "placebo_audits": placebo_audits,
+    }
+
+
+def _execute_phase3_x_seed(
+    *,
+    seed: int,
+    phase2_data: Mapping[str, Any],
+    wrapped_q: BoundedReasoningTransferBackend,
+    base_q: GIV04LLMBackend,
+) -> dict[str, Any]:
+    """Phase 3 (Model Q only, secondary 2x2): verify G_fast books and run X_G_ON_Q."""
+
+    seed_g_sha = str(phase2_data["seed_g_books_sha256"])
+    verified_g_cards_by_pol = _verify_and_canonicalize_seed_books(
+        seed=seed,
+        arm_label="G_fast",
+        books_map=phase2_data["book_entries_by_arm"]["G_fast"],
+        expected_sha256=seed_g_sha,
+    )
+    worlds: dict[str, GIV05WorldBundle] = {
+        pol: build_gi_v05_world(seed=seed, law_polarity=pol, action_mode="neutral")
+        for pol in _POLARITIES
+    }
+    transfer_receipts: list[dict[str, Any]] = []
+    for pol in _POLARITIES:
+        w = worlds[pol]
+        opp_pol = "inverted" if pol == "normal" else "normal"
+        opp_w = worlds[opp_pol]
+        for rep in w.transfer_cases:
+            use_opp = rep.axis == "local_law_shift" and rep.pair_side == "B"
+            eff_pol = opp_pol if use_opp else pol
+            eff_ledger = opp_w.source_ledger if use_opp else w.source_ledger
+            transfer_receipts.append(
+                _run_executor_decision(
+                    wrapped_exec=wrapped_q,
+                    base_exec=base_q,
+                    arm_id="X_G_ON_Q",
+                    prompt_arm_id="A9_LLM_INDUCED_M5",
+                    world=w,
+                    report=rep,
+                    source_ledger=eff_ledger,
+                    cards=verified_g_cards_by_pol[eff_pol],
+                    eff_pol=eff_pol,
+                    effective_book_sha256=seed_g_sha,
+                    loaded_books_sha256=seed_g_sha,
+                )
+            )
+    return {
+        "phase": "phase3_x",
+        "seed": int(seed),
+        "seed_g_books_sha256": seed_g_sha,
+        "transfer_receipts": transfer_receipts,
     }
 
 
@@ -787,12 +1011,16 @@ def run_gi_v05_confirmatory_campaign(
     if len(set(seed_list)) != len(seed_list):
         raise ValueError("Duplicate seeds provided to confirmatory campaign")
 
+    if include_secondary_2x2 and proposer_g_fast is None:
+        raise ValueError("proposer_g_fast is required when include_secondary_2x2=True")
+
     eff_s8_seed: int | None = None
     if include_s8:
+        holdout_cfg = plan.get("holdout", {})
         eff_s8_seed = (
             int(s8_seed)
             if s8_seed is not None
-            else int(plan.get("holdout", {}).get("s8_candidate_only", 20270799))
+            else int(holdout_cfg.get("s8_seed", holdout_cfg.get("s8_candidate_only", 20270799)))
         )
         if eff_s8_seed in set(seed_list):
             raise ValueError(
@@ -922,16 +1150,25 @@ def run_gi_v05_confirmatory_campaign(
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     config_path = ckpt_dir / "campaign_config.json"
 
+    ckpt_patterns = (
+        "phase1_q_seed_*.json",
+        "phase2_g_seed_*.json",
+        "phase3_x_seed_*.json",
+        "s8_q.json",
+        "s8_g.json",
+        "seed_*.json",
+    )
     if not resume:
-        for stale in ckpt_dir.glob("seed_*.json"):
-            stale.unlink()
+        for pat in ckpt_patterns:
+            for stale in ckpt_dir.glob(pat):
+                stale.unlink()
         config_path.unlink(missing_ok=True)
         _atomic_write_json(
             config_path,
             {"fingerprint": config_fingerprint, "config": campaign_config},
         )
     else:
-        existing_seed_ckpts = list(ckpt_dir.glob("seed_*.json"))
+        existing_ckpts = [p for pat in ckpt_patterns for p in ckpt_dir.glob(pat)]
         if config_path.is_file():
             stored_cfg = json.loads(config_path.read_text(encoding="utf-8"))
             if (
@@ -942,7 +1179,7 @@ def run_gi_v05_confirmatory_campaign(
                     "Incompatible checkpoint resume: campaign configuration fingerprint "
                     "does not match existing checkpoints in _checkpoints/campaign_config.json"
                 )
-        elif existing_seed_ckpts:
+        elif existing_ckpts:
             raise ValueError(
                 "Incompatible checkpoint resume: found seed checkpoints without "
                 "_checkpoints/campaign_config.json"
@@ -953,41 +1190,133 @@ def run_gi_v05_confirmatory_campaign(
                 {"fingerprint": config_fingerprint, "config": campaign_config},
             )
 
-    completed_data: dict[int, dict[str, Any]] = {}
-    newly_executed = 0
+    phase1_by_seed: dict[int, dict[str, Any]] = {}
+    phase2_by_seed: dict[int, dict[str, Any]] = {}
+    phase3_by_seed: dict[int, dict[str, Any]] = {}
+    if resume:
+        for seed in seed_list:
+            p1_path = ckpt_dir / f"phase1_q_seed_{seed}.json"
+            if p1_path.is_file():
+                phase1_by_seed[seed] = json.loads(p1_path.read_text(encoding="utf-8"))
+            p2_path = ckpt_dir / f"phase2_g_seed_{seed}.json"
+            if p2_path.is_file():
+                phase2_by_seed[seed] = json.loads(p2_path.read_text(encoding="utf-8"))
+            if include_secondary_2x2:
+                p3_path = ckpt_dir / f"phase3_x_seed_{seed}.json"
+                if p3_path.is_file():
+                    phase3_by_seed[seed] = json.loads(p3_path.read_text(encoding="utf-8"))
 
-    for seed in seed_list:
-        ckpt_path = ckpt_dir / f"seed_{seed}.json"
-        if resume and ckpt_path.is_file():
-            completed_data[seed] = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    def _seed_is_complete(s: int) -> bool:
+        if s not in phase1_by_seed or s not in phase2_by_seed:
+            return False
+        if include_secondary_2x2 and s not in phase3_by_seed:
+            return False
+        return True
+
+    incomplete_seeds = [s for s in seed_list if not _seed_is_complete(s)]
+    if max_seeds_this_run is not None:
+        active_seeds = incomplete_seeds[: max(0, int(max_seeds_this_run))]
+    else:
+        active_seeds = list(incomplete_seeds)
+
+    s8_cfg = plan.get("holdout", {}).get("s8_per_model", {})
+    s8_n_prompts = int(s8_cfg.get("prompts", 12))
+    s8_n_repeats = int(s8_cfg.get("independent_repeats", 5))
+    s8_q_path = ckpt_dir / "s8_q.json"
+    s8_g_path = ckpt_dir / "s8_g.json"
+    s8_q_data: dict[str, Any] | None = (
+        json.loads(s8_q_path.read_text(encoding="utf-8"))
+        if (include_s8 and resume and s8_q_path.is_file())
+        else None
+    )
+    s8_g_data: dict[str, Any] | None = (
+        json.loads(s8_g_path.read_text(encoding="utf-8"))
+        if (include_s8 and resume and s8_g_path.is_file())
+        else None
+    )
+
+    # Phase 1 (Model Q only — 1 model load): A/B/C extraction + Q transfer + B fragility + S8_Q
+    for seed in active_seeds:
+        if seed in phase1_by_seed:
             continue
-        if max_seeds_this_run is not None and newly_executed >= int(max_seeds_this_run):
-            continue
-        seed_out = _execute_single_seed(
+        p1_out = _execute_phase1_q_seed(
             seed=seed,
             proposer_q_fast=proposer_q_fast,
             proposer_q_think=proposer_q_think,
             proposer_c_ceiling=ceiling_backend,
-            proposer_g_fast=proposer_g_fast,
             wrapped_q=wrapped_q,
             base_q=executor_q,
+            include_fragility=include_fragility,
+        )
+        _atomic_write_json(ckpt_dir / f"phase1_q_seed_{seed}.json", p1_out)
+        phase1_by_seed[seed] = p1_out
+
+    if include_s8 and s8_q_data is None and (max_seeds_this_run is None or active_seeds):
+        assert eff_s8_seed is not None
+        s8_q_data = _run_s8_single_model(
+            s8_seed=eff_s8_seed,
+            n_prompts=s8_n_prompts,
+            n_repeats=s8_n_repeats,
+            label="Q",
+            wrapped=wrapped_q,
+            base=executor_q,
+        )
+        _atomic_write_json(s8_q_path, s8_q_data)
+
+    # Phase 2 (Model G only — 1 model load): verify B books + G transfer + Y fragility
+    # + optional G_fast/G_on_G + S8_G
+    for seed in active_seeds:
+        if seed in phase2_by_seed:
+            continue
+        p2_out = _execute_phase2_g_seed(
+            seed=seed,
+            phase1_data=phase1_by_seed[seed],
+            proposer_g_fast=proposer_g_fast,
             wrapped_g=wrapped_g,
             base_g=executor_g,
             include_fragility=include_fragility,
             include_secondary_2x2=include_secondary_2x2,
         )
-        _atomic_write_json(ckpt_path, seed_out)
-        completed_data[seed] = seed_out
-        newly_executed += 1
+        _atomic_write_json(ckpt_dir / f"phase2_g_seed_{seed}.json", p2_out)
+        phase2_by_seed[seed] = p2_out
 
-    # Strict Zero-Peeking: if any seed remains incomplete, stop WITHOUT computing p-values
-    remaining_seeds = [s for s in seed_list if s not in completed_data]
-    if remaining_seeds:
+    if include_s8 and s8_g_data is None and (max_seeds_this_run is None or active_seeds):
+        assert eff_s8_seed is not None
+        s8_g_data = _run_s8_single_model(
+            s8_seed=eff_s8_seed,
+            n_prompts=s8_n_prompts,
+            n_repeats=s8_n_repeats,
+            label="G",
+            wrapped=wrapped_g,
+            base=executor_g,
+        )
+        _atomic_write_json(s8_g_path, s8_g_data)
+
+    # Phase 3 (Model Q only — only if include_secondary_2x2=True): verify G_fast books + X_G_ON_Q
+    if include_secondary_2x2:
+        for seed in active_seeds:
+            if seed in phase3_by_seed:
+                continue
+            p3_out = _execute_phase3_x_seed(
+                seed=seed,
+                phase2_data=phase2_by_seed[seed],
+                wrapped_q=wrapped_q,
+                base_q=executor_q,
+            )
+            _atomic_write_json(ckpt_dir / f"phase3_x_seed_{seed}.json", p3_out)
+            phase3_by_seed[seed] = p3_out
+
+    completed_seeds = [s for s in seed_list if _seed_is_complete(s)]
+    remaining_seeds = [s for s in seed_list if not _seed_is_complete(s)]
+    newly_executed = len(active_seeds)
+
+    # Strict Zero-Peeking: if any seed or S8 phase remains incomplete, stop WITHOUT p-values
+    if remaining_seeds or (include_s8 and (s8_q_data is None or s8_g_data is None)):
         return {
             "schema": GI_V05_CONFIRMATORY_MANIFEST_SCHEMA,
             "status": "CHECKPOINT_IN_PROGRESS",
             "zero_peeking_enforced": True,
-            "completed_seeds": [s for s in seed_list if s in completed_data],
+            "completed_seeds": completed_seeds,
             "remaining_seeds": remaining_seeds,
             "newly_executed_seeds": newly_executed,
             "custody_dir": str(custody_dir),
@@ -1001,27 +1330,33 @@ def run_gi_v05_confirmatory_campaign(
     books_by_arm: dict[str, dict[str, dict[str, Any]]] = {}
 
     for seed in seed_list:
-        sdata = completed_data[seed]
-        all_proposer_receipts.extend(sdata["proposer_receipts"])
-        all_transfer_receipts.extend(sdata["transfer_receipts"])
-        all_fragility_receipts.extend(sdata["fragility_receipts"])
-        all_placebo_audits.extend(sdata["placebo_audits"])
-        for arm_name, entries in sdata["book_entries_by_arm"].items():
+        p1 = phase1_by_seed[seed]
+        p2 = phase2_by_seed[seed]
+        all_proposer_receipts.extend(p1["proposer_receipts"])
+        all_proposer_receipts.extend(p2["proposer_receipts"])
+        all_transfer_receipts.extend(p1["transfer_receipts"])
+        all_transfer_receipts.extend(p2["transfer_receipts"])
+        if include_secondary_2x2:
+            all_transfer_receipts.extend(phase3_by_seed[seed]["transfer_receipts"])
+        all_fragility_receipts.extend(p1["fragility_receipts"])
+        all_fragility_receipts.extend(p2["fragility_receipts"])
+        all_placebo_audits.extend(p1["placebo_audits"])
+        for arm_name, entries in p1["book_entries_by_arm"].items():
+            books_by_arm.setdefault(arm_name, {}).update(entries)
+        for arm_name, entries in p2["book_entries_by_arm"].items():
             books_by_arm.setdefault(arm_name, {}).update(entries)
 
     s8_report: dict[str, Any] | None = None
     if include_s8:
-        assert eff_s8_seed is not None
-        s8_cfg = plan.get("holdout", {}).get("s8_per_model", {})
-        s8_report = _run_s8_characterization(
-            s8_seed=eff_s8_seed,
-            n_prompts=int(s8_cfg.get("prompts", 12)),
-            n_repeats=int(s8_cfg.get("independent_repeats", 5)),
-            wrapped_q=wrapped_q,
-            base_q=executor_q,
-            wrapped_g=wrapped_g,
-            base_g=executor_g,
-        )
+        assert eff_s8_seed is not None and s8_q_data is not None and s8_g_data is not None
+        s8_report = {
+            "schema": GI_V05_CONFIRMATORY_S8_SCHEMA,
+            "s8_seed": int(eff_s8_seed),
+            "models": {
+                "Q": s8_q_data,
+                "G": s8_g_data,
+            },
+        }
 
     # Stage and cryptographically seal the consolidated bundle while keeping _checkpoints intact.
     # Only remove _checkpoints after CUSTODY_SHA256SUMS.json is durably committed to custody_dir.
@@ -1271,7 +1606,7 @@ def evaluate_gi_v05_confirmatory_bundle(
             )
         if (
             str(plan_doc.get("status", "")) == "frozen_preregistered"
-            or str(manifest.get("claim_status", "")) == "gi_v05_confirmatory_live"
+            or str(manifest.get("claim_status", "")).startswith("gi_v05_confirmatory_live")
         ):
             validate_confirmatory_plan_for_live(plan_doc)
             expected_live_seeds = [int(s) for s in plan_doc["holdout"]["seeds"]]

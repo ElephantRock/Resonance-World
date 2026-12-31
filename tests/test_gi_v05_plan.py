@@ -15,11 +15,25 @@ def plan():
 
 
 def test_pre_execution_scope():
+    from resonance_world.experimental_runtime.gi_v05_confirmatory import (
+        law_index_for_seed,
+        validate_confirmatory_plan_for_live,
+    )
+
     assert PLAN.is_file()
     spec = json.loads(PLAN.read_text(encoding="utf-8"))
-    assert spec["status"] == "draft_offline_only"
+    assert spec["status"] == "frozen_preregistered"
     assert spec["planned_seed_count"] == 40
-    assert spec["holdout"]["seeds"] == []
+    seeds = spec["holdout"]["seeds"]
+    assert seeds == list(range(20270801, 20270841))
+    assert len(seeds) == 40
+    law_counts = {idx: sum(1 for s in seeds if law_index_for_seed(s) == idx) for idx in range(4)}
+    assert law_counts == {0: 10, 1: 10, 2: 10, 3: 10}
+    assert spec["holdout"]["s8_seed"] == 20270799
+    assert spec["holdout"]["s8_seed"] not in seeds
+    assert spec["pre_execution_confirmation"]
+    assert spec["code_provenance"]["base_main_pr"] == 329
+    validate_confirmatory_plan_for_live(spec)
     assert spec["adaptation"] == "deferred"
     assert spec["executor"]["reasoning_budget_tokens"] == 0
     assert spec["decisions_per_book"] == 14
