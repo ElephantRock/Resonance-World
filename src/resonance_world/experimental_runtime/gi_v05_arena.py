@@ -1297,8 +1297,18 @@ def verify_transfer_determinism(
     for key in sorted(keys_a):
         ra = map_a[key]
         rb = map_b[key]
-        act_a = str(ra.get("action", ""))
-        act_b = str(rb.get("action", ""))
+        raw_act_a = ra.get("action")
+        raw_act_b = rb.get("action")
+        if not isinstance(raw_act_a, str) or not raw_act_a.strip():
+            raise ValueError(
+                f"receipts_a missing usable 'action' for key {key!r}, arm {arm_id!r}"
+            )
+        if not isinstance(raw_act_b, str) or not raw_act_b.strip():
+            raise ValueError(
+                f"receipts_b missing usable 'action' for key {key!r}, arm {arm_id!r}"
+            )
+        act_a = raw_act_a.strip()
+        act_b = raw_act_b.strip()
         if act_a == act_b:
             action_matches += 1
         else:
@@ -1531,7 +1541,15 @@ def run_gi_v05_pilot_suite(
                     pattern_order=display_order,
                 )
                 inherited_tokens = int(entry.get("setup_total_tokens", 0))
-                inherited_latency_ms = round(float(entry.get("setup_latency_ms", 0.0)), 3)
+                raw_lat = entry.get("setup_latency_ms")
+                if raw_lat is None:
+                    inherited_latency_ms: float | None = None
+                elif isinstance(raw_lat, bool) or not isinstance(raw_lat, (int, float)):
+                    raise ValueError(
+                        f"Frozen M5 book setup_latency_ms must be numeric or null for {wp_key}"
+                    )
+                else:
+                    inherited_latency_ms = round(float(raw_lat), 3)
                 assert setup_cost_inherited_from_book is not None
                 setup_cost_inherited_from_book += inherited_tokens
                 active_n = len(cards)
@@ -1629,7 +1647,11 @@ def run_gi_v05_pilot_suite(
                 "card_template_version": GI_V05_CARD_TEMPLATE_VERSION,
                 "proposer_model_id": str(rep.get("proposer_model_id", proposer.model_id)),
                 "setup_total_tokens": int(rep.get("setup_total_tokens", 0)),
-                "setup_latency_ms": round(float(rep.get("setup_latency_ms", 0.0)), 3),
+                "setup_latency_ms": (
+                    round(float(rep["setup_latency_ms"]), 3)
+                    if rep.get("setup_latency_ms") is not None
+                    else None
+                ),
                 "cards": cards,
             }
             m5_cards_by_wp[(seed, pol)] = cards
@@ -1651,7 +1673,12 @@ def run_gi_v05_pilot_suite(
 
     c_tokens_total = sum(int(r["setup_total_tokens"]) for r in setup_reports)
     c_calls_total = sum(int(r["setup_calls"]) for r in setup_reports)
-    c_lat_total = round(sum(float(r["setup_latency_ms"]) for r in setup_reports), 3)
+    has_missing_setup_latency = any(r.get("setup_latency_ms") is None for r in setup_reports)
+    c_lat_total: float | None = (
+        None
+        if has_missing_setup_latency
+        else round(sum(float(r["setup_latency_ms"]) for r in setup_reports), 3)
+    )
     c_malf_total = sum(int(r["setup_malformed_proposals"]) for r in setup_reports)
     c_dup_blocked = sum(int(r["duplicate_rejected_proposals_blocked"]) for r in setup_reports)
     malformed_reasons_total: dict[str, int] = {}
@@ -2115,21 +2142,39 @@ def run_gi_v05_pilot_suite(
         )
         a9_clean_lat = float(clean_lat_per_dec_by_arm["A9_LLM_INDUCED_M5"])
         rh_clean_lat = float(clean_lat_per_dec_by_arm["RAW_HISTORY_LLM"])
-        be_lat_vs_rh = _apply_breakeven_guards(
-            dict(
-                compute_economic_breakeven(
-                    setup_cost_c=float(c_lat_total),
-                    arm_marginal_cost=a9_clean_lat,
-                    baseline_marginal_cost=rh_clean_lat,
-                    arm_accuracy=float(a9_sc["decision_rate"]),
-                    baseline_accuracy=float(rh_sc["decision_rate"]),
-                )
-            ),
-            invalidation_reasons,
-        )
-        be_lat_vs_rh["setup_latency_ms"] = round(float(c_lat_total), 3)
-        be_lat_vs_rh["marginal_latency_savings_ms"] = round(rh_clean_lat - a9_clean_lat, 4)
-        be_lat_vs_rh["break_even_decisions_latency"] = be_lat_vs_rh["break_even_decisions"]
+        if c_lat_total is None:
+            lat_reasons = list(invalidation_reasons)
+            if "missing_inherited_setup_latency_ms" not in lat_reasons:
+                lat_reasons.append("missing_inherited_setup_latency_ms")
+            be_lat_vs_rh = {
+                "setup_cost_c": None,
+                "arm_marginal_cost": round(a9_clean_lat, 4),
+                "baseline_marginal_cost": round(rh_clean_lat, 4),
+                "marginal_savings_s": round(rh_clean_lat - a9_clean_lat, 4),
+                "break_even_decisions": None,
+                "status": "unavailable_missing_setup_latency",
+                "setup_cost_includes_excluded_worlds": bool(induction_failed_world_ids),
+                "invalidation_reasons": lat_reasons,
+                "setup_latency_ms": None,
+                "marginal_latency_savings_ms": round(rh_clean_lat - a9_clean_lat, 4),
+                "break_even_decisions_latency": None,
+            }
+        else:
+            be_lat_vs_rh = _apply_breakeven_guards(
+                dict(
+                    compute_economic_breakeven(
+                        setup_cost_c=float(c_lat_total),
+                        arm_marginal_cost=a9_clean_lat,
+                        baseline_marginal_cost=rh_clean_lat,
+                        arm_accuracy=float(a9_sc["decision_rate"]),
+                        baseline_accuracy=float(rh_sc["decision_rate"]),
+                    )
+                ),
+                invalidation_reasons,
+            )
+            be_lat_vs_rh["setup_latency_ms"] = round(float(c_lat_total), 3)
+            be_lat_vs_rh["marginal_latency_savings_ms"] = round(rh_clean_lat - a9_clean_lat, 4)
+            be_lat_vs_rh["break_even_decisions_latency"] = be_lat_vs_rh["break_even_decisions"]
 
         rb_results[f"rb{int(rb)}"] = {
             "reasoning_budget_tokens": int(rb),

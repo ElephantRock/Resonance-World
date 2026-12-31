@@ -1452,3 +1452,66 @@ def test_verify_transfer_determinism_fail_closed_and_same_payload_diffs() -> Non
     assert diff_res["action_diffs"] == 2
     assert diff_res["same_payload_action_diffs"] == 1
     assert len(diff_res["diff_cases"]) == 2
+
+    # 5. Codex P2 regression: receipts missing or with empty/non-string 'action' fail closed
+    no_action_row = {
+        "arm_id": "RAW_HISTORY_LLM",
+        "reasoning_budget_tokens": 0,
+        "world_id": "w1",
+        "case_id": "c1",
+    }
+    with pytest.raises(ValueError, match="missing usable 'action'"):
+        verify_transfer_determinism([no_action_row], [no_action_row], arm_id="RAW_HISTORY_LLM")
+
+    empty_action_row = dict(no_action_row, action="   ")
+    with pytest.raises(ValueError, match="missing usable 'action'"):
+        verify_transfer_determinism([row_a1], [empty_action_row], arm_id="RAW_HISTORY_LLM")
+
+
+def test_legacy_frozen_book_without_setup_latency_suppresses_latency_breakeven(
+    tmp_path: Path,
+) -> None:
+    """Codex P2 regression: legacy frozen books without setup_latency_ms do not fabricate 0ms."""
+
+    src_dir = tmp_path / "src_for_legacy"
+    run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        proposer_backend=MockLLMM5ProposerBackend(),
+        include_fragility_probe=False,
+        include_adaptation=False,
+        custody_dir=src_dir,
+    )
+    legacy_doc = json.loads((src_dir / "frozen-m5-books.json").read_text(encoding="utf-8"))
+    for entry in legacy_doc["books"].values():
+        entry.pop("setup_latency_ms", None)
+    legacy_path = tmp_path / "legacy-frozen-m5-books.json"
+    legacy_path.write_text(json.dumps(legacy_doc, indent=2, sort_keys=True), encoding="utf-8")
+
+    out_dir = tmp_path / "legacy_swap_out"
+    swap_sum = run_gi_v05_pilot_suite(
+        seeds=(20270401,),
+        polarities=("normal", "inverted"),
+        action_mode="neutral",
+        reasoning_budgets=(0,),
+        frozen_m5_books_path=legacy_path,
+        executor_backend=AdaptiveNeutralMockBackend(degrade_raw_history_g2=True),
+        include_fragility_probe=False,
+        include_adaptation=False,
+        custody_dir=out_dir,
+    )
+    assert swap_sum["status"] == "OK"
+    assert swap_sum["setup_cost_summary"]["setup_latency_ms"] is None
+    be_lat = swap_sum["transfer_by_reasoning_budget"]["rb0"][
+        "breakeven_latency_ms_c_over_s_vs_raw_history"
+    ]
+    assert be_lat["status"] == "unavailable_missing_setup_latency"
+    assert be_lat["setup_latency_ms"] is None
+    assert be_lat["break_even_decisions"] is None
+    assert be_lat["break_even_decisions_latency"] is None
+    assert "missing_inherited_setup_latency_ms" in be_lat["invalidation_reasons"]
+
+    reexported = json.loads((out_dir / "frozen-m5-books.json").read_text(encoding="utf-8"))
+    assert all(entry["setup_latency_ms"] is None for entry in reexported["books"].values())
